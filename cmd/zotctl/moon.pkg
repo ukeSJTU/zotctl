@@ -1,0 +1,20 @@
+import {
+  "ukeSJTU/zotctl" @sdk,
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbit-community/clap",
+  "hustcer/tabular",
+  "moonrockz/directories",
+}
+
+import {
+  "moonbitlang/core/json",
+} for "wbtest"
+
+supported_targets = "+native"
+
+pkgtype(kind: "executable")
+
+options(
+  "allow-experimental-packages": true,
+)
