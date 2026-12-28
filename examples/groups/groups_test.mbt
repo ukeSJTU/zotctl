@@ -307,3 +307,39 @@ async test "independent Native SDK consumer searches a group and resolves a chil
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer exports selected group items as BibTeX" {
+  let preflight = "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&itemKey=ABCD2345"
+  let conversion = "/api/groups/7/items/top?itemKey=ABCD2345&format=bibtex"
+  let text = "@book{groupGuide,title={Group Guide}}\n"
+  with_group_example(
+    "group-export-example",
+    (req, conn) => {
+      match req.path {
+        path if path == preflight => {
+          conn.send_response(200, "OK", extra_headers={
+            "Total-Results": "2",
+            "Last-Modified-Version": "4",
+          })
+          let body =
+            #|[{"key":"NATE2345","version":2,"library":{"type":"group","id":7},"data":{"itemType":"note","parentItem":"ABCD2345"}},{"key":"ABCD2345","version":3,"library":{"type":"group","id":7},"data":{"itemType":"book","title":"Group Guide"}}]
+          conn.text.write(body)
+        }
+        path if path == conversion => {
+          conn.send_response(200, "OK", extra_headers={
+            "Content-Type": "text/plain; charset=utf-8",
+          })
+          conn.text.write(text)
+        }
+        _ => fail("unexpected group export request")
+      }
+    },
+    (client, paths) => {
+      let items = client.group_library(@sdk.GroupId::parse("7")).items()
+      let key = @sdk.ItemKey::parse("ABCD2345")
+      assert_eq(items.export_items([key], BibTeX), text)
+      assert_eq(paths, ["/api/", preflight, conversion])
+    },
+  )
+}

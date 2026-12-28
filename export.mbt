@@ -7,12 +7,15 @@ pub(all) enum ExportFormat {
 const EXPORT_ITEMS = "items.export_items"
 
 ///|
-/// Return one native BibTeX document for a nonempty selection.
-/// Validation finishes before any text is returned.
+/// Return one native BibTeX document for a nonempty selection of top-level
+/// bibliographic items in the selected personal or group library.
+/// Missing and non-bibliographic inputs produce `ExportInputError`.
+/// See `export_keys` for preflight and conversion guarantees.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let group = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(group).items()
 ///   let run : async () -> String = () => {
 ///     items.export_items([@zotctl.ItemKey::parse("ABCD2345")], BibTeX)
 ///   }
@@ -24,7 +27,6 @@ pub async fn Items::export_items(
   keys : Array[ItemKey],
   format : ExportFormat,
 ) -> String {
-  self.library.require_personal(EXPORT_ITEMS)
   self.export_keys(keys.map(k => k.0), format)
 }
 
@@ -48,8 +50,16 @@ pub suberror ExportInputError {
 }
 
 ///|
-/// Validate raw keys together, including malformed inputs. ExportInputError
-/// reports each distinct invalid selection at its first zero-based index.
+/// Validate raw keys in the selected personal or group library. An empty
+/// selection produces `ExportInputError` with no issues; otherwise it reports
+/// each distinct malformed, missing, or non-bibliographic selection at its
+/// first zero-based index. No conversion is requested if preflight fails.
+///
+/// The SDK requests one native conversion for the whole selection on the
+/// bound instance and returns the original text only after validation.
+/// This is not a snapshot: version changes across preflight pages do not
+/// prevent conversion. An absent response instance header cannot prove the
+/// source, and the text cannot prove which object produced each record.
 ///
 /// ```mbt check
 /// test {
@@ -65,7 +75,6 @@ pub async fn Items::export_keys(
   keys : Array[String],
   format : ExportFormat,
 ) -> String {
-  self.library.require_personal(EXPORT_ITEMS)
   if keys.is_empty() {
     raise ExportInputError(EXPORT_ITEMS, [])
   }
@@ -88,13 +97,14 @@ pub async fn Items::export_keys(
     raise ExportInputError(EXPORT_ITEMS, errors)
   }
   let selection = report.entries.map(e => e.key).join(",")
-  let (_, headers) = self.library.client.bound_headers()
+  let client = self.library.client
+  let (_, headers) = client.bound_headers()
+  let library = self.library.target_id().api_path()
   let name = match format {
     BibTeX => "bibtex"
   }
-  let reply = self.library.client.read({
-    url: self.library.client.url +
-    "users/0/items/top?itemKey=\{selection}&format=\{name}",
+  let reply = client.read({
+    url: client.url + library + "/items/top?itemKey=\{selection}&format=\{name}",
     headers,
     operation: EXPORT_ITEMS,
     require_instance_on_success: false,

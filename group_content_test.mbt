@@ -12,39 +12,6 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Items::export_items is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    let key = @zotctl.ItemKey::parse("ABCD2345")
-    expect_library_input("items.export_items", () => {
-      ignore(group.items().export_items([key], BibTeX))
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
-async test "group Items::export_keys is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    expect_library_input("items.export_items", () => {
-      ignore(group.items().export_keys(["ABCD2345"], BibTeX))
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
-async test "group Items::export_keys rejects the library before an empty selection" {
-  with_group_content((_, group, requests) => {
-    expect_library_input("items.export_items", () => {
-      ignore(group.items().export_keys([], BibTeX))
-    })
-    assert_true(requests.is_empty())
-  })
-}
-
-///|
 async test "group Items::preview_create is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())

@@ -676,14 +676,20 @@ as a conditional list cache. A failure returns no partial page. A missing
 ancestor reports the usual item `NotFound`, which does not establish that
 the group itself is absent.
 
-Group exports, previews, and write submissions remain unsupported
-(`InputError`). A rejected submission does not spend a grant. Group selection
-remains SDK-only.
+### Export selected group bibliographies
+
+Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
+keys, or use `export_keys` for raw strings. Preflight and native conversion use
+only that group and the client's bound instance. See
+[Export selected books and articles](#export-selected-books-and-articles)
+for selection and validation rules. Group selection remains SDK-only; group
+previews and write submissions still fail locally (`InputError`), and a
+rejected submission does not spend a grant.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
 for group metadata, single-item and multi-key reads, top-level pages with
-conditional 304, and search that finds a book through a matching child note.
-It uses a synthetic loopback service:
+conditional 304, search through a child note, and BibTeX export. It uses a
+synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)
@@ -816,12 +822,21 @@ zotctl export ABCD2345 EFGH5678 --format bibtex
 zotctl export ABCD2345 EFGH5678 -o references.bib
 ```
 
-The SDK's `Items::export_items` takes parsed keys and `BibTeX`.
-`Items::export_keys` accepts strings and reports malformed keys alongside
-missing and non-bibliographic selections. Both request one native conversion
-after checking all distinct keys. Zotero controls the final order and citation
-keys. The SDK checks record boundaries, count and key uniqueness, not LaTeX
-syntax. Selection errors use zero-based indices and exit 2 in the CLI.
+In the selected personal or group library, the SDK's `Items::export_items`
+takes parsed keys and `BibTeX`. `Items::export_keys` accepts strings and
+reports malformed keys alongside missing or non-bibliographic selections
+in `ExportInputError`, using each distinct input's first zero-based index.
+Only top-level bibliographic items are eligible. An empty selection has no
+per-key issues; any selection issue or failed request during preflight stops
+before conversion. Selection errors exit 2 in the CLI.
+
+After preflight, the SDK requests one native conversion for the whole
+selection on the bound instance. This is not a snapshot: changes in library
+version between preflight pages do not prevent conversion. Zotero controls
+final order and citation keys. The SDK checks record boundaries, count and
+key uniqueness before returning the native text unchanged. It does not check
+LaTeX syntax or infer which object produced each record. A response without
+an instance header is accepted but cannot establish its source.
 
 Without `-o`, stdout contains only the validated text. Use `-o` rather than
 shell redirection to protect existing output: the CLI writes an exclusive
