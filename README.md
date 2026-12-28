@@ -152,6 +152,26 @@ in `after`. It neither requests permission nor writes. It does not
 reserve the target: check again before submitting. The example tests
 use a synthetic loopback service for this step. Run `moon test --target native ./preview` from `examples/writing`.
 
+## Preview replacing an existing note from the SDK
+
+Use `client.personal_library().notes().preview_update(key, Text("Revised summary"))`
+from an async function. Each call discovers the service and reads only
+that note. It must be a live personal-library note with a positive
+object version. The preview reports the observed instance, library,
+key, parent (if any), and version. It does not move the note, request
+permission, or write. A preview is not a reservation or authorization:
+any later submission must check the target again.
+
+`before` is the exact stored HTML, even when empty. `after` is the escaped
+`Text` or the exact `Html` you supplied. `changed` compares the two strings,
+not their appearance. Only pass `Html` you already trust. Both fields are
+sensitive and unsanitized HTML: do not log them or render them without
+checking trust.
+
+Run the [independent loopback example](examples/writing/preview/note_update_test.mbt)
+from `examples/writing` with
+`moon test --target native ./preview --filter 'preview unchanged and changed note bodies without writing'`.
+
 ## Preview a note from the terminal
 
 ```sh

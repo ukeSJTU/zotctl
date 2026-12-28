@@ -172,6 +172,7 @@ pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all?
 
 type Library
 pub fn Library::items(Self) -> Items
+pub fn Library::notes(Self) -> Notes
 
 pub enum LibraryId {
   Personal
@@ -206,6 +207,20 @@ pub(all) enum NoteBody {
   Text(String)
   Html(String)
 }
+
+pub struct NoteUpdatePreview {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  parent : ItemKey?
+  version : ObjectVersion
+  before : String
+  after : String
+  changed : Bool
+}
+
+type Notes
+pub async fn Notes::preview_update(Self, ItemKey, NoteBody) -> NoteUpdatePreview
 
 pub struct ObjectVersion(Int64)
 

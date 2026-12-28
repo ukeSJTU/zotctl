@@ -27,7 +27,12 @@ async fn CreateBatchOperation::reconcile_batch(
   for start = 0, bounds = None {
     let path = query.path(false, start, 100, None)
     let operation = "items.create_batch.check"
-    let reply = client.read({ url: client.url + path, headers, operation, })
+    let reply = client.read({
+      url: client.url + path,
+      headers,
+      operation,
+      require_instance_on_success: false,
+    })
     guard reply.headers.get("Zotero-Server-ID") == Some(id.0) else { break }
     let page = decode_page(path, reply, id, start, 100, operation)
     for item in page.entries {

@@ -1,5 +1,5 @@
 ///|
-/// Content for a new note.
+/// Plain text or caller-trusted HTML for a note.
 pub(all) enum NoteBody {
   Text(String)
   Html(String)
@@ -27,14 +27,22 @@ pub fn NewItem::note(
   body : NoteBody,
   parent? : ItemKey,
 ) -> NewItem raise ClientError {
+  { html: body.to_html("new_note"), parent, }
+}
+
+///|
+fn NoteBody::to_html(
+  body : NoteBody,
+  operation : String,
+) -> String raise ClientError {
   let text = match body {
     Html(v) | Text(v) => v
   }
   if text.contains("\u0000") || text.iter().all(c => c.is_whitespace()) {
-    raise diagnostic(InputError, operation="new_note")
+    raise diagnostic(InputError, operation~)
   }
   if body is Html(html) {
-    return { html, parent, }
+    return html
   }
   let escaped = text
     .replace_all(old="&", new="&amp;")
@@ -45,7 +53,7 @@ pub fn NewItem::note(
     .replace_all(old="\r\n", new="\n")
     .replace_all(old="\r", new="\n")
     .replace_all(old="\n", new="<br>")
-  { html: "<p>" + escaped + "</p>", parent, }
+  "<p>" + escaped + "</p>"
 }
 
 ///|

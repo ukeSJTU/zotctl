@@ -82,7 +82,16 @@ pub struct Item {
 /// }
 /// ```
 pub async fn Items::get(self : Items, key : ItemKey) -> Item {
-  match self.read_detail(key, None, GET_ITEM) {
+  self.get_detail(key, require_instance_on_success=false)
+}
+
+///|
+async fn Items::get_detail(
+  self : Items,
+  key : ItemKey,
+  require_instance_on_success~ : Bool,
+) -> Item {
+  match self.read_detail(key, None, GET_ITEM, require_instance_on_success~) {
     Modified(item) => item
     NotModified =>
       raise diagnostic(InvalidResponse, status=304, operation=GET_ITEM)
@@ -145,6 +154,7 @@ async fn Items::read_detail(
   key : ItemKey,
   cached : Item?,
   operation : String,
+  require_instance_on_success~ : Bool = false,
 ) -> ConditionalRead[Item] {
   let client = self.0
   let (id, headers) = client.bound_headers()
@@ -158,6 +168,7 @@ async fn Items::read_detail(
     url: client.url + "users/0/items/" + key.0,
     operation,
     headers,
+    require_instance_on_success,
   }) catch {
     ClientError(f) if f.reason is HttpError =>
       raise ClientError({ ..f, item_key: Some(key), })

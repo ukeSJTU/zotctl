@@ -94,6 +94,7 @@ pub async fn Items::export_keys(
     url: self.0.url + "users/0/items/top?itemKey=\{selection}&format=\{name}",
     headers,
     operation: EXPORT_ITEMS,
+    require_instance_on_success: false,
   })
   reply.require_collection_success(EXPORT_ITEMS)
   guard reply.headers.get("Content-Type") is Some(media) &&

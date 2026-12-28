@@ -41,6 +41,7 @@ pub async fn Client::schema(self : Client) -> Schema {
     url: self.url + "schema",
     headers,
     operation: "schema",
+    require_instance_on_success: false,
   })
   guard reply.status == 200 else {
     let reason = match reply.status {

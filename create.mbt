@@ -103,6 +103,7 @@ pub async fn CreateOperation::submit(
     url: client.url + "users/0/items",
     operation: "items.create",
     headers,
+    require_instance_on_success: false,
   }
   let before = async fn() -> Unit {
     // Never wait for a read, including its cooldown, with the submission

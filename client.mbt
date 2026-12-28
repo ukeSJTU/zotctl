@@ -21,6 +21,7 @@ priv struct Request {
   url : String
   operation : String
   headers : Map[@http.CaseInsensitiveString, String]
+  require_instance_on_success : Bool
 }
 
 ///|
@@ -69,6 +70,11 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       header.headers.get("Zotero-Server-ID") is Some(actual) &&
       req.conflicts(actual, expected) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
+    }
+    if header.code == 200 &&
+      req.require_instance_on_success &&
+      header.headers.get("Zotero-Server-ID") is None {
+      raise diagnostic(InvalidResponse, status?, operation=req.operation)
     }
     {
       status: header.code,
@@ -256,7 +262,11 @@ async fn Client::read(self : Client, req : Request) -> Reply {
         if @async.is_being_cancelled() {
           raise e
         }
-        if e is ClientError({ reason: InstanceChanged | HttpError, .. }) {
+        if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
+          (
+            req.require_instance_on_success &&
+            e is ClientError({ reason: InvalidResponse, .. })
+          ) {
           raise e
         }
         if exhausted {
@@ -320,6 +330,7 @@ pub async fn Client::server_info(self : Client) -> ServerInfo {
     url: self.url,
     operation: "server_info",
     headers: {},
+    require_instance_on_success: false,
   })
   guard reply.status == 200 else {
     let reason = match reply.status {

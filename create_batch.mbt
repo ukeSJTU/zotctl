@@ -133,6 +133,7 @@ async fn CreateBatchOperation::submit_batch(
   let request : Request = {
     url: client.url + "users/0/items",
     operation: CREATE_BATCH,
+    require_instance_on_success: false,
     headers: {
       "Zotero-Server-ID": grant.server_id.0,
       "Zotero-API-Version": "3",

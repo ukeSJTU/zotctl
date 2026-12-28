@@ -310,7 +310,12 @@ async fn Items::read_page(
     }
     headers["If-Modified-Since-Version"] = p.version.0.to_string()
   }
-  let reply = client.read({ url: client.url + path, operation, headers, })
+  let reply = client.read({
+    url: client.url + path,
+    operation,
+    headers,
+    require_instance_on_success: false,
+  })
   if reply.status == 304 && cached is Some(_) {
     return NotModified
   }

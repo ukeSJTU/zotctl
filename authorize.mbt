@@ -130,6 +130,7 @@ pub async fn Client::authorize(
     url: self.url + "local/authorize",
     headers,
     operation: "authorize",
+    require_instance_on_success: false,
   }
   let response = self.dispatch(request, None, () => {
     serialize_submission(server_id, () => {
