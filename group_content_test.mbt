@@ -12,17 +12,31 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Notes::preview_update is rejected without requests" {
+async test "group Notes::preview_update rejects blank and NUL bodies before and after binding" {
   with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    expect_library_input("notes.preview_update", () => {
-      ignore(
-        group
-        .notes()
-        .preview_update(@zotctl.ItemKey::parse("ABCD2345"), Text("replacement")),
-      )
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
+    let notes = group.notes()
+    let key = @zotctl.ItemKey::parse("ABCD2345")
+    for bound in [false, true] {
+      if bound {
+        ignore(client.server_info())
+        assert_eq(requests.map(req => req.path), ["/api/"])
+        requests.clear()
+      }
+      for text in [" \t\r\n\u3000\u00a0", "DraftMarker\u0000tail"] {
+        for body in [@zotctl.NoteBody::Text(text), @zotctl.NoteBody::Html(text)] {
+          let failure = expect_failure(() => {
+            ignore(notes.preview_update(key, body))
+          })
+          check_note_failure(
+            failure,
+            reason => reason is InputError,
+            status=None,
+            key=None,
+          )
+          assert_true(requests.is_empty())
+        }
+      }
+    }
   })
 }
 

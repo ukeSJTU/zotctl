@@ -49,7 +49,8 @@ struct NoteUpdateOperation {
 }
 
 ///|
-/// Prepare a strict replacement from a preview without connecting. The
+/// Prepare a strict replacement from a preview without connecting or changing
+/// the selected library. Only personal replacements can be submitted. The
 /// preview is neither a reservation nor authorization; its bodies are sensitive.
 ///
 /// ```mbt check
@@ -95,10 +96,12 @@ pub fn NoteUpdateOperation::outcome(
 const NOTE_UPDATE = "notes.update"
 
 ///|
-/// Recheck the live note and attempt one versioned replacement using `grant`.
-/// The service may normalize HTML. Whole-request refusals raise `ClientError`
-/// and are retained as `Rejected`. After possible dispatch or a terminal
-/// result, the operation cannot be submitted again.
+/// Recheck the live personal-library note and attempt one versioned replacement
+/// using `grant`. A group handle raises `InputError` and a group preview on a
+/// personal handle raises `LibraryMismatch`, before any request or use of the
+/// grant. The service may normalize HTML. Whole-request refusals raise
+/// `ClientError` and are retained as `Rejected`. After possible dispatch or a
+/// terminal result, the operation cannot be submitted again.
 ///
 /// ```mbt check
 /// test {
@@ -117,6 +120,9 @@ pub async fn NoteUpdateOperation::submit(
 ) -> NoteUpdateOutcome {
   self.notes.library.require_personal(NOTE_UPDATE)
   let preview = self.preview
+  guard self.notes.library.target_id().same_library(preview.library) else {
+    raise diagnostic(LibraryMismatch, operation=NOTE_UPDATE)
+  }
   let client = self.notes.library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=NOTE_UPDATE)

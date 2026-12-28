@@ -5,8 +5,9 @@ struct Notes {
 
 ///|
 /// Obtain a note handle sharing the client's binding without connecting.
-/// Note update previews and submissions are personal-only. For single-note
-/// creation in a group, use `Items::preview_create` and `Items::create`.
+/// Preview a replacement in the selected personal or group library.
+/// Only personal replacements can be submitted. For note creation use
+/// `Items::preview_create` and `Items::create`.
 ///
 /// ```mbt check
 /// test {
@@ -35,14 +36,16 @@ pub struct NoteUpdatePreview {
 const PREVIEW_NOTE_UPDATE = "notes.preview_update"
 
 ///|
-/// Read a live personal-library note with a positive object version and compare
-/// its stored HTML with the proposed replacement. The parent does not change.
+/// Rediscover the instance and read only the selected personal or group note.
+/// A successful detail response must include the matching instance header.
+/// The note must be live and have a positive object version. The preview
+/// compares its stored HTML with the proposed replacement without moving it.
 /// Text is escaped; pass Html only if you already trust it. `before` is
 /// unsanitized: do not render it directly or log either body. `changed`
 /// compares the strings, not how they render.
 ///
 /// This read neither requests permission nor writes. It does not reserve the
-/// observed version; any later submission must check the target again.
+/// observed version or guarantee later state. Group previews cannot be submitted.
 ///
 /// ```mbt check
 /// test {
@@ -59,7 +62,6 @@ pub async fn Notes::preview_update(
   key : ItemKey,
   body : NoteBody,
 ) -> NoteUpdatePreview {
-  self.library.require_personal(PREVIEW_NOTE_UPDATE)
   let after = body.to_html(PREVIEW_NOTE_UPDATE)
   ignore(self.library.client.server_info())
   let item = self.library

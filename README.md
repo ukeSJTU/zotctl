@@ -157,9 +157,9 @@ the service; it does not establish that a group exists. A parent read accepts
 a missing response instance header, as `Items::get` does; this is not proof
 of origin. Preview does not request permission, write, reserve the target, or
 guarantee that a subsequent write will succeed. The SDK can create group
-notes individually or in successive batches, but does not support group
-note updates or their previews. CLI `note create` still rejects group
-targets even with `--dry-run`.
+notes individually or in successive batches, and can preview replacements
+separately. It cannot submit group note replacements. CLI `note create`
+still rejects group targets even with `--dry-run`.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -167,13 +167,15 @@ For a personal-library example using a synthetic loopback service, run
 
 ## Preview replacing an existing note from the SDK
 
-Use `client.personal_library().notes().preview_update(key, Text("Revised summary"))`
-from an async function. Each call discovers the service and reads only
-that note. It must be a live personal-library note with a positive
-object version. The preview reports the observed instance, library,
-key, parent (if any), and version. It does not move the note, request
-permission, or write. A preview is not a reservation or authorization:
-any later submission must check the target again.
+Use `client.personal_library().notes()` or `client.group_library(id).notes()`,
+then call `notes.preview_update(key, Text("Revised summary"))` from an async
+function. Each call rediscovers the service and reads only that note in the
+selected library. It must be a live note with a positive object version.
+Unlike an ordinary `Items::get`, a successful detail response must include a
+matching `Zotero-Server-ID`. The preview reports the observed instance,
+library, key, parent (if any), and version. It does not move the note,
+request permission, or write. It is not a reservation, authorization, or
+guarantee of the note's later state.
 
 `before` is the exact stored HTML, even when empty. `after` is the escaped
 `Text` or the exact `Html` you supplied. `changed` compares the two strings,
@@ -181,9 +183,12 @@ not their appearance. Only pass `Html` you already trust. Both fields are
 sensitive and unsanitized HTML: do not log them or render them without
 checking trust.
 
-Run the [independent loopback example](examples/writing/preview/note_update_test.mbt)
+Run the [personal loopback example](examples/writing/preview/note_update_test.mbt)
 from `examples/writing` with
 `moon test --target native ./preview --filter 'preview unchanged and changed note bodies without writing'`.
+Run the [group loopback example](examples/groups/group_note_update_test.mbt)
+from `examples/groups` with
+`moon test --target native . --filter '*previews changed and unchanged group note replacements'`.
 
 ## Replace a previewed note from the SDK
 
@@ -211,8 +216,13 @@ async fn revise(client : @sdk.Client, key : @sdk.ItemKey) -> Unit {
 }
 ```
 
-`notes.update(preview)` is offline. Call `submit` with explicit permission
-for the same service and instance. Submission reads the note again and
+`notes.update(preview)` is offline. Only personal-library replacements can be
+submitted. Before any request, `submit` rejects a group handle with
+`InputError` or a group preview passed to a personal handle with
+`LibraryMismatch`, without spending the grant or changing the operation's
+outcome. A preview never switches the target library. For a personal
+replacement, call `submit` with explicit permission for the same service
+and instance. Submission reads the note again and
 changes only its body at the original positive version. This does not
 reserve the note or close the race with another writer: Zotero can reject
 it as changed or deleted, and zotctl will never recreate it. A confirmed
@@ -672,7 +682,8 @@ async fn read_group(client : @sdk.Client) -> @sdk.Group {
 
 To select a group library, use `Client::group_library(id)`. This is offline,
 shares the same instance binding and cooldown as the client, and leaves any
-personal-library handle unchanged. `Library::group_info` uses the shorthand
+personal-library handle unchanged. Use `Library::notes` to preview a note
+replacement in that group; the preview cannot be submitted. `Library::group_info` uses the shorthand
 `GET /api/groups/{id}` and does not fall back to another route. It rejects a
 personal-library handle with `InputError` before contacting Zotero.
 
@@ -849,8 +860,8 @@ for CLI examples and selection rules. The SDK supports
 [previewing and submitting one group note](#submit-one-note-with-the-sdk)
 and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
 [successive group batches](#submit-successive-batches-of-notes-with-the-sdk).
-Group `Notes` update previews and submissions still fail locally
-(`InputError`); CLI `note create` remains personal-only.
+Group `Notes` can [preview replacements](#preview-replacing-an-existing-note-from-the-sdk)
+without writing, but cannot submit them. CLI `note create` remains personal-only.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group

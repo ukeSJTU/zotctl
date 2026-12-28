@@ -40,7 +40,8 @@ fn Item::note_parent_version(self : Item) -> ObjectVersion raise ClientError {
 /// its absence is not proof of origin. A preview is not a reservation or a
 /// promise of success. `Items::create`, `Items::create_batch`, and
 /// `Items::create_many` support group creation with explicit authorization;
-/// group note update previews and submissions are unsupported.
+/// use `Notes::preview_update` for a replacement preview. Submitting group
+/// note replacements is unsupported.
 ///
 /// ```mbt check
 /// test {

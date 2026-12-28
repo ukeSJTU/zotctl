@@ -4,12 +4,26 @@ async fn with_note_service(
   run : async (@zotctl.Library, Array[@http.RequestHeader]) -> Unit,
   root? : async (@http.ServerConnection) -> Unit,
 ) -> Unit {
+  with_note_client(
+    respond,
+    (client, requests) => run(client.personal_library(), requests),
+    root?,
+  )
+}
+
+///|
+async fn with_note_client(
+  respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  run : async (@zotctl.Client, Array[@http.RequestHeader]) -> Unit,
+  root? : async (@http.ServerConnection) -> Unit,
+) -> Unit {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let requests = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever() <| ((req, conn) => {
         requests.push(req)
+        assert_true(req.meth is Get)
         assert_eq(conn.read_all(), b"")
         if req.path == "/api/" {
           match root {
@@ -25,7 +39,7 @@ async fn with_note_service(
     let client = @zotctl.Client::new(
       base_url="http://\{server.local_addr()}/api/",
     )
-    run(client.personal_library(), requests)
+    run(client, requests)
   }
 }
 
@@ -88,13 +102,14 @@ fn check_note_requests(
     for
       name in [
         "Zotero-API-Key", "Authorization", "Cookie", "Zotero-Write-Token", "If-Modified-Since-Version",
-        "If-Unmodified-Since-Version", "If-Match", "If-None-Match", "Transfer-Encoding",
+        "If-Unmodified-Since-Version", "If-Modified-Since", "If-Unmodified-Since",
+        "If-Match", "If-None-Match", "If-Range", "Transfer-Encoding",
       ] {
       assert_true(req.headers.get(name) is None)
     }
     assert_eq(req.headers.get("Content-Length").unwrap_or("0"), "0")
     for name, value in req.headers {
-      for marker in ["OldMarker", "DraftMarker"] {
+      for marker in ["OldMarker", "DraftMarker", "ResponseMarker"] {
         assert_false(
           name.to_string().contains(marker) ||
           value.contains(marker) ||
@@ -548,22 +563,63 @@ async test "note update retries only the failed GET after zero Retry-After" {
 }
 
 ///|
+async fn check_raw_note_get(conn : @socket.Tcp, path : String) -> Unit {
+  guard conn.read_until(b"\r\n\r\n") is Some(raw) else {
+    fail("expected a complete note request header")
+  }
+  let request = @utf8.decode(raw)
+  for marker in ["OldMarker", "DraftMarker", "ResponseMarker"] {
+    assert_false(request.contains(marker))
+  }
+  let lines = request.split("\r\n").to_array()
+  assert_eq(lines[0], "GET \{path} HTTP/1.1")
+  let instances = []
+  let api_versions = []
+  for line in lines[1:] {
+    guard line.split_once(":") is Some((name, value)) else {
+      fail("expected a note request header name and value")
+    }
+    let name = name.to_owned().to_lower()
+    assert_false(name.has_prefix("if-"))
+    match name {
+      "zotero-api-key"
+      | "zotero-write-token"
+      | "authorization"
+      | "cookie"
+      | "transfer-encoding" => fail("unexpected header in note request")
+      "content-length" => assert_eq(value.to_owned(), " 0")
+      "zotero-server-id" => instances.push(value.to_owned())
+      "zotero-api-version" => api_versions.push(value.to_owned())
+      _ => ()
+    }
+  }
+  if path == "/api/" {
+    assert_true(instances.is_empty())
+  } else {
+    assert_eq(instances, [" note-fixture"])
+    assert_eq(api_versions, [" 3"])
+  }
+}
+
+///|
+async fn raw_note_root(server : @socket.TcpServer) -> Unit {
+  let root = server.accept()
+  defer root.close()
+  check_raw_note_get(root, "/api/")
+  root.write(
+    b"HTTP/1.1 200 OK\r\nX-Zotero-Version: 10.0.11\r\nZotero-API-Version: 3\r\nZotero-Schema-Version: 44\r\nZotero-Server-ID: note-fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+  )
+  assert_eq(root.read_all(), b"")
+}
+
+///|
 async test "note update rejects missing instance headers before a stalled body or retry" {
   let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
   defer server.close()
   let mut detail_attempts = 0
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {
-      let root = server.accept()
-      defer root.close()
-      assert_true(
-        @utf8.decode(root.read_until(b"\r\n\r\n").unwrap_or(b"")).has_prefix(
-          "GET /api/ HTTP/1.1\r\n",
-        ),
-      )
-      root.write(
-        b"HTTP/1.1 200 OK\r\nX-Zotero-Version: 10.0.11\r\nZotero-API-Version: 3\r\nZotero-Schema-Version: 44\r\nZotero-Server-ID: note-fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-      )
+      raw_note_root(server)
       let detail = server.accept()
       defer detail.close()
       assert_true(

@@ -59,7 +59,8 @@ pub fn Client::personal_library(self : Client) -> Library {
 /// `list_if_modified`, `children`, `search`, `export_items`, `export_keys`,
 /// and `preview_create`. With explicit authorization, they also support
 /// single-note `create`, single-batch `create_batch`, and successive batches
-/// with `create_many`. Group note updates are unsupported.
+/// with `create_many`. Use `Library::notes` to preview replacing a group
+/// note; submitting group replacements is unsupported.
 ///
 /// ```mbt check
 /// test {
