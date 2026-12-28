@@ -28,6 +28,24 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
+## Control diagnostics
+
+Use `--quiet` to suppress library-change warnings on stderr, or
+`--verbose` to print the command name after success (for example,
+`item list: ok`). The two switches conflict. Neither hides errors or
+changes the result. JSON mode keeps warnings in the document and omits
+the success line. `--no-color` keeps CLI messages plain, as they are by
+default. You can place these options before or after the command.
+Help and version queries work offline, even with a broken configuration.
+Conflicting switches at the same level are syntax errors. A conflict
+across command levels is checked after parsing and reports `INVALID_INPUT`
+(in JSON when requested).
+
+```sh
+zotctl --verbose demo
+zotctl --quiet --no-color config list --json
+```
+
 ## Manage user settings
 
 ```sh

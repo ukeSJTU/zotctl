@@ -33,9 +33,7 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }
-  if !json {
-    print_warnings(r.warnings)
-  }
+  print_warnings(options, r.warnings)
   if selecting(options) {
     let failures : Array[String] = []
     for entry in r.entries {

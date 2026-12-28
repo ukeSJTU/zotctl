@@ -393,3 +393,22 @@ async test "partial selection failures still report version changes" {
   assert_eq(r.stdout_text(), "")
   assert_true(r.stderr_text().contains("LIBRARY_CHANGED"))
 }
+
+///|
+async test "partial report never adds a success line and quiet preserves errors" {
+  let keys = batch_keys()
+  let (q, _) = detail(["--quiet", "--refs", ..keys])
+  let (v, _) = detail(["--verbose", "--refs", ..keys])
+  assert_eq(q.exit_code, 5)
+  assert_eq(v.exit_code, 5)
+  assert_eq(q.stdout_text() + v.stdout_text(), "")
+  assert_true(
+    q.stderr_text().contains("ITEM_NOT_FOUND") &&
+    !q.stderr_text().contains("LIBRARY_CHANGED"),
+  )
+  assert_eq(v.stderr_text(), "LIBRARY_CHANGED\n" + q.stderr_text())
+  let (json, _) = detail(["--verbose", "--json", "bad", "bad"])
+  assert_eq(json.exit_code, 5)
+  assert_eq(json.stderr_text(), "")
+  assert_true(@json.parse(json.stdout_text()) is { "data": Array(_), .. })
+}

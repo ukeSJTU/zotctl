@@ -340,3 +340,15 @@ async test "unbounded delay seconds" {
     result.stderr_text().contains("\"retry_after_seconds\":9223372036854775808"),
   )
 }
+
+///|
+async test "global verbose adds only command names and leaves JSON unchanged" {
+  let plain = cli(["demo"])
+  let verbose = cli(["--verbose", "demo"])
+  assert_eq(verbose.exit_code, 0)
+  assert_eq(verbose.stdout_text(), plain.stdout_text())
+  assert_eq(verbose.stderr_text(), "demo: ok\n")
+  let json = cli(["demo", "--verbose", "--json"])
+  assert_eq(json.stdout_text(), cli(["demo", "--json"]).stdout_text())
+  assert_eq(json.stderr_text(), "")
+}

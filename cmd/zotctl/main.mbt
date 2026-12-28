@@ -1,7 +1,6 @@
 ///|
 fn connection_options(cmd : @clap.Command) -> @clap.Command {
   cmd
-  .arg(@clap.Arg::new("verbose").long("verbose").action(SetTrue))
   .arg(@clap.Arg::new("timeout").long("timeout").value_name("MS"))
   .arg(@clap.Arg::new("base-url").long("base-url").value_name("URL"))
 }
@@ -19,9 +18,31 @@ fn command() -> @clap.Command {
   .bin_name("zotctl")
   .version(@sdk.VERSION)
   .about(
-    "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo.",
+    "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo. Help and version queries work offline.",
   )
   .arg(@clap.Arg::new("config").long("config").global(true).value_name("PATH"))
+  .arg(
+    @clap.Arg::new("verbose")
+    .long("verbose")
+    .global(true)
+    .action(SetTrue)
+    .help("Print the successful command name on stderr outside JSON mode"),
+  )
+  .arg(
+    @clap.Arg::new("quiet")
+    .long("quiet")
+    .conflicts_with("verbose")
+    .global(true)
+    .action(SetTrue)
+    .help("Suppress library change warnings; conflicts with --verbose"),
+  )
+  .arg(
+    @clap.Arg::new("no-color")
+    .long("no-color")
+    .global(true)
+    .action(SetTrue)
+    .help("Keep CLI output uncolored (the default)"),
+  )
   .subcommand(config_command())
   .subcommand(search_command())
   .subcommand(export_command())
@@ -249,7 +270,8 @@ fn normalize_set_value(args : Array[String]) -> Unit {
     if arg == "--config" {
       continue i + 2
     }
-    if arg.has_prefix("--config=") || arg == "--json" {
+    if arg.has_prefix("--config=") ||
+      arg is ("--json" | "--no-color" | "--quiet" | "--verbose") {
       continue
     }
     if positional.length() == 3 {
@@ -295,7 +317,31 @@ async fn main {
       return
     }
   }
-  if matches.subcommand() is Some((name, sub)) && name != "demo" {
+  guard matches.subcommand() is Some((name, sub)) else {
+    return @stdio.stdout.text.write(cli.render_help(false))
+  }
+  let (command, leaf) = if sub.subcommand() is Some((action, options)) {
+    (name + " " + action, options)
+  } else {
+    (name, sub)
+  }
+  if leaf.get_flag("quiet") && leaf.get_flag("verbose") {
+    return report(
+      leaf.get_flag("json"),
+      "INVALID_INPUT",
+      "INVALID_INPUT: --quiet conflicts with --verbose",
+      2,
+    )
+  }
+  if name == "help" {
+    return @stdio.stdout.text.write(cli.render_help(false))
+  }
+  if sub.subcommand() is Some(("help", _)) {
+    return @stdio.stdout.text.write(
+      cli.find_subcommand(name).unwrap().render_help(false),
+    )
+  }
+  if name != "demo" {
     let mut seen = false
     for arg in args {
       if arg == "--" {
@@ -303,7 +349,6 @@ async fn main {
       }
       if arg == "--config" || arg.has_prefix("--config=") {
         if seen {
-          let leaf = if sub.subcommand() is Some((_, cmd)) { cmd } else { sub }
           return report(
             leaf.get_flag("json"),
             "INVALID_CONFIG",
@@ -315,6 +360,14 @@ async fn main {
       }
     }
   }
+  dispatch(cli, matches)
+  if leaf.get_flag("verbose") && !leaf.get_flag("json") {
+    @stdio.stderr.text.write(command + ": ok\n")
+  }
+}
+
+///|
+async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
     Some(("config", options)) => run_config(options)
     Some(("search", options)) => run_search(options)

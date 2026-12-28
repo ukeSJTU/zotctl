@@ -697,3 +697,29 @@ async test "format inference follows explicit input, configuration and library c
     assert_eq(@fs.read_text(out), "old")
   }
 }
+
+///|
+async test "display modes preserve native bytes and never wait on conflicting stdin" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let out = dir + "/SECRET.bib"
+  let (r, _) = export_cli(["ABCD2345", "EFGH5678", "--verbose", "--no-color"])
+  assert_eq(r.stdout_text(), NATIVE_BIB)
+  assert_eq(r.stderr_text(), "export: ok\n")
+  let (file, _) = export_cli(["ABCD2345", "EFGH5678", "--verbose", "-o", out])
+  assert_eq(@fs.read_text(out), NATIVE_BIB)
+  assert_eq(file.stderr_text(), "export: ok\n")
+  assert_eq(file.stdout_text(), "")
+  @async.with_timeout(5000, () => {
+    @async.with_task_group() <| group => {
+      let child = cli_command(
+        [
+          "--quiet", "export", "--stdin", "--verbose", "-o", out, "--base-url", "http://127.0.0.1:1/api/",
+        ],
+        dir,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      assert_eq(child.wait(), 2)
+    }
+  })
+  assert_eq(@fs.read_text(out), NATIVE_BIB)
+}

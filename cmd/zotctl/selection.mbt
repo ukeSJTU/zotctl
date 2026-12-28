@@ -100,7 +100,13 @@ fn selection_options(command : @clap.Command) -> @clap.Command {
 }
 
 ///|
-async fn print_warnings(warnings : Array[String]) -> Unit {
+async fn print_warnings(
+  options : @clap.ArgMatches,
+  warnings : Array[String],
+) -> Unit {
+  if options.get_flag("quiet") || options.get_flag("json") {
+    return
+  }
   for warning in warnings {
     @stdio.stderr.text.write(warning + "\n")
   }

@@ -91,8 +91,8 @@ async fn print_page(
   options : @clap.ArgMatches,
   table : (Array[@sdk.Item]) -> String,
 ) -> Unit {
+  print_warnings(options, result.warnings)
   if !options.get_flag("json") {
-    print_warnings(result.warnings)
     if selecting(options) {
       return print_selection(
         options,

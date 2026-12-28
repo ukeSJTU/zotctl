@@ -569,3 +569,36 @@ async test "configured limits apply to search and list but not all" {
   ])
   assert_eq(r.stdout_text().trim().split("\n").count(), 1)
 }
+
+///|
+async test "quiet suppresses only warnings; verbose reports completion after warnings" {
+  let (quiet, _) = run_items_cli(["--all", "--quiet", "--keys"], changed=true)
+  assert_eq(quiet.exit_code, 0)
+  assert_eq(quiet.stderr_text(), "")
+  let (verbose, _) = run_items_cli(
+    ["--all", "--verbose", "--keys"],
+    changed=true,
+  )
+  assert_eq(verbose.stdout_text(), quiet.stdout_text())
+  assert_eq(verbose.stderr_text(), "LIBRARY_CHANGED\nsearch: ok\n")
+  let (json, _) = run_items_cli(
+    ["--all", "--quiet", "--json"],
+    changed=true,
+    list=true,
+  )
+  assert_true(
+    @json.parse(json.stdout_text())
+    is { "meta": { "warnings": ["LIBRARY_CHANGED"], .. }, .. },
+  )
+}
+
+///|
+async test "display switches after the terminator remain literal search terms" {
+  let (r, paths) = run_items_cli(["--", "--verbose"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_true(paths.get(1) is Some(p) && p.contains("q=--verbose"))
+  let (refs, _) = run_items_cli(["--refs", "--verbose"], list=true)
+  assert_eq(refs.stderr_text(), "item list: ok\n")
+  assert_true(@json.parse(refs.stdout_text()) is { "data": Array(_), .. })
+}

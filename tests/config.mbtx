@@ -922,3 +922,118 @@ async test "default file, environment and flags control request timeout and pagi
     }
   }
 }
+
+///|
+async test "display flags are global, uncolored and never expose arguments" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  for
+    args in [
+      ["--no-color", "config", "--verbose", "get", "citation.style"],
+      ["--verbose", "config", "get", "citation.style", "--no-color"],
+    ] {
+    let r = config([..args, "--style", "SECRET"], env)
+    assert_eq(r.stdout_text(), "SECRET\tcli\n")
+    assert_eq(r.stderr_text(), "config get: ok\n")
+  }
+  for
+    args in [
+      ["--quiet", "--verbose", "--help"],
+      ["--no-color", "--version"],
+      ["--verbose"],
+      ["--quiet", "--no-color", "item", "list", "--help"],
+    ] {
+    let r = config(args, env)
+    assert_true(
+      r.exit_code == 0 &&
+      !r.stdout_text().contains("\u001b") &&
+      r.stderr_text() == "",
+    )
+  }
+}
+
+///|
+async test "display options do not break negative numeric settings" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  for
+    args in [
+      ["--verbose", "config", "set", "limit", "-1"],
+      ["config", "--quiet", "set", "limit", "-1"],
+      ["config", "set", "limit", "--no-color", "-1"],
+    ] {
+    let r = config([..args, "--json"], { "HOME": dir, "USERPROFILE": dir })
+    assert_eq(r.exit_code, 2)
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+    assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+  }
+}
+
+///|
+async test "display conflicts precede configuration validation" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  let same = config(
+    [
+      "config", "set", "limit", "3", "--quiet", "--verbose", "--no-color", "--json",
+    ],
+    env,
+  )
+  assert_eq(same.exit_code, 2)
+  assert_true(
+    same.stderr_text().contains("Usage:") &&
+    !same.stderr_text().contains("\u001b"),
+  )
+  with_probe() <| ((url, paths) => {
+    for
+      args in [
+        ["--quiet", "--config", "a", "status", "--verbose", "--config", "b"],
+        ["--verbose", "item", "--quiet", "list"],
+      ] {
+      let r = config([..args, "--base-url", url, "--json"], env)
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_text(), "")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "INVALID_INPUT", .. }, .. },
+      )
+    }
+    assert_eq(paths, [])
+  })
+  assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+}
+
+///|
+async test "automatic help commands skip dispatch and repeated flags follow clap" {
+  for
+    args in [
+      ["--verbose", "help"],
+      ["--verbose", "item", "help"],
+      ["--verbose", "config", "help"],
+    ] {
+    let r = config(args, {})
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_text(), "")
+    assert_true(r.stdout_text().contains("Usage:"))
+  }
+  let same = config(["demo", "--verbose", "--verbose"], {})
+  assert_true(same.exit_code == 2 && same.stderr_text().contains("Usage:"))
+  let cross = config(["--verbose", "demo", "--verbose"], {})
+  assert_eq(cross.exit_code, 0)
+  assert_eq(cross.stderr_text(), "demo: ok\n")
+}
+
+///|
+async test "parsed help subcommands cannot bypass display conflicts" {
+  for name in ["item", "config"] {
+    let r = config(["--verbose", name, "--quiet", "help"], {})
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(r.stderr_text().contains("INVALID_INPUT"))
+  }
+}
