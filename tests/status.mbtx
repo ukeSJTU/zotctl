@@ -1,0 +1,331 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(args : Array[String]) -> @process.ProcessResult {
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    args,
+    accepted_exit_code=_ => true,
+    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers(
+  desktop~ : String = "10.0.11",
+  api~ : String = "3",
+) -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": desktop,
+    "Zotero-API-Version": api,
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+async test "status reports the root only" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let requests = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        requests.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(
+          req.headers.get("Zotero-API-Key") is None &&
+          req.headers.get("Authorization") is None,
+        )
+        conn.send_response(200, "OK", extra_headers=service_headers())
+        conn.write(b"Zotero Local API")
+        conn.end_response()
+      })
+    }
+    let result = cli([
+      "status",
+      "--base-url",
+      "http://\{server.local_addr()}/api/",
+      "--json",
+    ])
+    assert_eq(result.stderr_text(), "")
+    assert_eq(result.exit_code, 0)
+    let output = result.stdout_text()
+    assert_true(output.has_suffix("\n"))
+    json_inspect(@json.parse(output), content={
+      "data": {
+        "desktop_version": "10.0.11",
+        "api_version": 3,
+        "zotero_schema_version": 44,
+        "server_id": "fixture-01",
+      },
+      "meta": { "schema_version": 1 },
+    })
+    assert_eq(requests, ["/api/"])
+  }
+}
+
+///|
+fn check_error(
+  result : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+  status : Int32?,
+) -> Unit raise {
+  assert_eq(result.exit_code, exit)
+  assert_eq(result.stdout_text(), "")
+  let err = result.stderr_text()
+  assert_true(err.has_suffix("\n") && !err.contains("SENSITIVE"))
+  let doc = @json.parse(err)
+  guard doc
+    is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(err)
+  }
+  assert_true(
+    fields.get("message") is Some(String(message)) && !message.is_empty(),
+  )
+  assert_eq(fields.get("code"), Some(Json::string(code)))
+  assert_eq(
+    fields.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+}
+
+///|
+async test "invalid endpoint and timeout are configuration errors" {
+  for
+    (arg, value) in [
+      ("--base-url", "http://SENSITIVE@localhost/api"),
+      ("--timeout", "0"),
+      ("--timeout", "-1"),
+      ("--timeout", "abc"),
+    ] {
+    let args = ["status", "--json", "--verbose", arg, value]
+    if arg == "--timeout" {
+      args.push("--base-url")
+      args.push("http://127.0.0.1:1/api/")
+    }
+    check_error(cli(args), "INVALID_CONFIG", 2, None)
+  }
+}
+
+///|
+async fn probe(
+  handler : async (@http.ServerConnection) -> Unit,
+  flags~ : Array[String] = ["--json", "--verbose"],
+) -> @process.ProcessResult {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((_, conn) => handler(conn))
+    }
+    result = Some(
+      cli(
+        ["status", "--base-url", "http://\{server.local_addr()}/api/", ..flags],
+      ),
+    )
+  }
+  result.unwrap()
+}
+
+///|
+async test "HTTP diagnostics retain status but not response text" {
+  for
+    (status, code) in [
+      (403, "API_DISABLED"),
+      (401, "AUTH_REQUIRED"),
+      (302, "HTTP_ERROR"),
+      (500, "HTTP_ERROR"),
+      (200, "INVALID_RESPONSE"),
+      (503, "HTTP_ERROR"),
+    ] {
+    let result = probe(conn => {
+      conn.send_response(status, "Test", extra_headers={
+        "Retry-After": "31",
+        "Location": "http://127.0.0.1:1/api/",
+      })
+      conn.write(b"SENSITIVE")
+      conn.end_response()
+    })
+    check_error(result, code, if status == 401 { 3 } else { 1 }, Some(status))
+    if status == 503 {
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "details": { "retry_after_seconds": 31, .. }, .. }, .. },
+      )
+    }
+  }
+}
+
+///|
+async test "incompatible protocol is not a missing header" {
+  for (desktop, api) in [("9.0", "3"), ("10.0.11", "4")] {
+    let result = probe(conn => {
+      conn.send_response(
+        200,
+        "OK",
+        extra_headers=service_headers(desktop~, api~),
+      )
+      conn.end_response()
+    })
+    check_error(result, "UNSUPPORTED_VERSION", 1, Some(200))
+  }
+}
+
+///|
+async test "refused, interrupted and timed out connections" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://\{server.local_addr()}/api/"
+  server.close()
+  check_error(
+    cli(["status", "--base-url", url, "--json"]),
+    "CONNECTION_FAILED",
+    1,
+    None,
+  )
+  check_error(probe(conn => conn.close()), "CONNECTION_FAILED", 1, None)
+  check_error(
+    probe(_ => @async.sleep(500), flags=["--json", "--timeout", "50"]),
+    "TIMEOUT",
+    1,
+    None,
+  )
+}
+
+///|
+async test "human status details and diagnostics use separate streams" {
+  let result = probe(
+    conn => {
+      conn.send_response(200, "OK", extra_headers=service_headers())
+      conn.end_response()
+    },
+    flags=[],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_text(), "")
+  for field in ["Zotero: 10.0.11", "API: 3", "Schema: 44", "Server: fixture-01"] {
+    assert_true(result.stdout_text().contains(field))
+  }
+  let denied = probe(
+    conn => {
+      conn.send_response(403, "Forbidden")
+      conn.end_response()
+    },
+    flags=[],
+  )
+  assert_eq(denied.exit_code, 1)
+  assert_eq(denied.stdout_text(), "")
+  assert_true(denied.stderr_text().contains("API"))
+}
+
+///|
+async test "offline commands and clap errors stay independent of service" {
+  for
+    args in [
+      [],
+      ["--help"],
+      ["status", "--help"],
+      ["--version"],
+      ["demo"],
+      ["demo", "--json"],
+    ] {
+    let r = cli(args)
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_text(), "")
+    let out = r.stdout_text()
+    assert_true(!out.is_empty())
+    if args.is_empty() {
+      assert_true(out.contains("status"))
+    }
+    if args == ["demo", "--json"] {
+      assert_true(
+        @json.parse(out)
+        is { "name": "zotctl", "version": String(_), "platform": String(_), .. },
+      )
+    }
+  }
+  let bad = cli(["status", "--json", "--invalid"])
+  assert_eq(bad.exit_code, 2)
+  assert_eq(bad.stdout_text(), "")
+  assert_true(bad.stderr_text().contains("Usage:"))
+}
+
+///|
+async test "long retry delay in human mode" {
+  let result = probe(
+    conn => {
+      conn.send_response(429, "Busy", extra_headers={ "Retry-After": "31" })
+      conn.end_response()
+    },
+    flags=[],
+  )
+  assert_eq(result.exit_code, 1)
+  assert_true(result.stderr_text().contains("31"))
+}
+
+///|
+async test "Retry-After remains exact beyond double precision" {
+  let result = probe(conn => {
+    conn.send_response(503, "Busy", extra_headers={
+      "Retry-After": "9007199254740993",
+    })
+    conn.end_response()
+  })
+  check_error(result, "HTTP_ERROR", 1, Some(503))
+  assert_true(
+    result.stderr_text().contains("\"retry_after_seconds\":9007199254740993"),
+  )
+}
+
+///|
+async test "timeout after 200 headers retains status" {
+  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      for _ in 0..<3 {
+        let conn = server.accept()
+        defer conn.close()
+        ignore(conn.read_until(b"\r\n\r\n"))
+        conn.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+        @async.sleep(350)
+      }
+    }
+    let result = cli([
+      "status",
+      "--base-url",
+      "http://\{server.local_addr()}/api/",
+      "--json",
+      "--timeout",
+      "150",
+    ])
+    check_error(result, "TIMEOUT", 1, Some(200))
+  }
+}
+
+///|
+async test "unbounded delay seconds" {
+  let result = probe(conn => {
+    conn.send_response(429, "Busy", extra_headers={
+      "Retry-After": "09223372036854775808",
+    })
+    conn.end_response()
+  })
+  check_error(result, "HTTP_ERROR", 1, Some(429))
+  assert_true(
+    result.stderr_text().contains("\"retry_after_seconds\":9223372036854775808"),
+  )
+}

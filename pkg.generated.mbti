@@ -1,12 +1,54 @@
 // Generated file, DON'T EDIT IT
 package "ukeSJTU/zotctl"
 
+import {
+  "moonbitlang/core/bigint",
+  "moonbitlang/core/debug",
+}
+
 // Values
 pub const VERSION : String = "0.1.0"
 
 // Errors
+#derive(@debug.Debug)
+pub suberror ClientError {
+  ClientError(Failure)
+}
 
 // Types and methods
+type Client
+pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
+pub async fn Client::server_info(Self) -> ServerInfo
+
+#derive(@debug.Debug)
+pub struct Failure {
+  operation : String
+  reason : Reason
+  http_status : Int32?
+  retry_after_seconds : @bigint.BigInt?
+}
+
+#derive(Eq, @debug.Debug)
+pub enum Reason {
+  InputError
+  ApiDisabled
+  AuthRequired
+  HttpError
+  InvalidResponse
+  UnsupportedVersion
+  InstanceChanged
+  Connection
+  Timeout
+}
+
+pub struct ServerId(String)
+
+pub struct ServerInfo {
+  desktop_version : String
+  api_version : Int32
+  zotero_schema_version : Int32
+  server_id : ServerId
+}
 
 // Type aliases
 

@@ -1,4 +1,10 @@
 ///|
+fn render(args : Array[String]) -> String raise @clap.ClapError {
+  let cli = command()
+  render_offline(cli, cli.try_get_matches_from(args))
+}
+
+///|
 test "no arguments lists the offline demo" {
   let help = render(["zotctl"])
   assert_true(help.contains("demo"))

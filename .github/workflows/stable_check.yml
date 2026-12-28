@@ -25,4 +25,5 @@ jobs:
       - run: moon fmt --check
       - run: moon test --target native
       - run: moon build --target native --release
+      - run: moon test tests/status.mbtx --deny-warn
       - run: moon run cmd/zotctl --target native --release -- demo --json
