@@ -143,6 +143,15 @@ empty, all-whitespace and NUL-containing input.
 step checks the parent in Zotero or writes to a library. Run the offline
 example with `moon test --target native .` in `examples/writing`.
 
+To check the target, call `items.preview_create(draft)` in an async
+function. Each call discovers the service and, for a child note, reads
+only the requested parent in the personal library. It must be a known
+top-level bibliographic item outside the trash. The preview reports the
+instance, library, optional parent key and version, and proposed fields
+in `after`. It neither requests permission nor writes. It does not
+reserve the target: check again before submitting. The example tests
+use a synthetic loopback service for this step. Run `moon test --target native ./preview` from `examples/writing`.
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears
