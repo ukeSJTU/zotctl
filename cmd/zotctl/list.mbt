@@ -12,7 +12,7 @@ fn list_command() -> @clap.Command {
 
 ///|
 fn page_options(command : @clap.Command) -> @clap.Command {
-  local_options(command)
+  selection_options(command)
   .arg(@clap.Arg::new("all").long("all").action(SetTrue))
   .arg(@clap.Arg::new("sort").long("sort"))
   .arg(@clap.Arg::new("direction").long("direction"))
@@ -51,7 +51,7 @@ async fn run_list(options : @clap.ArgMatches) -> Unit {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }
-  print_page(result, json, list_table)
+  print_page(result, options, list_table)
 }
 
 ///|

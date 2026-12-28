@@ -474,3 +474,52 @@ async test "Z017 item list beyond last page returns JSON empty array" {
     },
   )
 }
+
+///|
+async test "selections follow the final page and preserve empty identity" {
+  let (r, _) = run_items_cli(["--keys", "--start", "1", "--limit", "1"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stdout_text(), "EFGH5678\n")
+  let (all, _) = run_items_cli(["--refs", "--all"], changed=true)
+  assert_eq(all.stderr_text(), "LIBRARY_CHANGED\n")
+  assert_true(
+    @json.parse(all.stdout_text())
+    is {
+      "data": ["ABCD2345", "EFGH5678"],
+      "meta": {
+        "schema_version": 1,
+        "server_id": "fixture-01",
+        "library": "personal",
+        ..
+      },
+      ..
+    },
+  )
+  let (empty, _) = run_items_cli(["--refs", "--year", "1999"])
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is { "data": [], "meta": { "server_id": "fixture-01", .. }, .. },
+  )
+  let (list, _) = run_items_cli(["--keys"], list=true)
+  assert_eq(list.stdout_text(), "NATE2222\nFILE2222\n")
+}
+
+///|
+async test "conflicting selection formats are usage errors" {
+  for args in [["--keys", "--refs"], ["--json", "--refs"], ["--keys", "--json"]] {
+    let (r, paths) = run_items_cli(args)
+    assert_true(
+      paths.is_empty() && r.exit_code == 2 && r.stderr_text().contains("Usage:"),
+    )
+  }
+}
+
+///|
+async test "empty keys and failed scans emit zero bytes" {
+  let (empty, _) = run_items_cli(["--year", "1999", "--keys"])
+  assert_eq(empty.stdout_text(), "")
+  assert_eq(empty.exit_code, 0)
+  let (failed, _) = run_items_cli(["--refs"], failure=412)
+  assert_eq(failed.stdout_text(), "")
+  assert_eq(failed.exit_code, 4)
+}

@@ -1,0 +1,133 @@
+///|
+async fn read_selection() -> (Array[String], String?) {
+  let mut source_server_id = None
+  let mut foreign = false
+
+  let bytes = @stdio.stdin.read_all() catch {
+    _ => return export_error("IO_ERROR", "could not read selection", 1)
+  }
+  let text = @utf8.decode(bytes) catch {
+    _ => return export_error("INVALID_INPUT", "invalid UTF-8", 2)
+  }
+  let lines = if text.trim().has_prefix("{") {
+    let doc = @json.parse(text, reject_duplicate_keys=true) catch {
+      _ => return export_error("INVALID_INPUT", "invalid selection", 2)
+    }
+    guard doc
+      is {
+        "data": Array(values),
+        "meta": {
+          "schema_version": 1,
+          "server_id": String(id),
+          "library": String(library),
+          ..
+        },
+        ..
+      } else {
+      return export_error("INVALID_INPUT", "invalid selection", 2)
+    }
+    guard !id.trim().is_empty() else {
+      return export_error("INVALID_INPUT", "missing server identity", 2)
+    }
+    if library != "personal" {
+      guard library.strip_prefix("group:") is Some(n) &&
+        decimal_digits(n) &&
+        n.iter().any(c => c != '0') else {
+        return export_error("INVALID_INPUT", "invalid library", 2)
+      }
+      foreign = true
+    }
+    source_server_id = Some(id)
+    let keys = []
+    for v in values {
+      guard v is String(key) else {
+        return export_error("INVALID_INPUT", "invalid key type", 2)
+      }
+      keys.push(key)
+    }
+    keys
+  } else {
+    let lines = text
+      .replace_all(old="\r\n", new="\n")
+      .split("\n")
+      .map(line => line.to_owned())
+      .to_array()
+    if text.has_suffix("\n") {
+      ignore(lines.pop())
+    }
+    lines
+  }
+  let seen : Map[String, Bool] = Map([])
+  let errors = []
+  for index, key in lines {
+    if seen.contains(key) {
+      continue
+    }
+    seen[key] = true
+    ignore(@sdk.ItemKey::parse(key)) catch {
+      _ => errors.push("\{index} InvalidKey")
+    }
+  }
+  if !errors.is_empty() {
+    return export_error("INVALID_INPUT", errors.join("\n"), 2)
+  }
+
+  if lines.is_empty() {
+    return export_error("INVALID_INPUT", "empty selection", 2)
+  }
+  if foreign {
+    return export_error(
+      "LIBRARY_MISMATCH", "selection belongs to another library", 2,
+    )
+  }
+  (lines, source_server_id)
+}
+
+///|
+fn selection_options(command : @clap.Command) -> @clap.Command {
+  local_options(command)
+  .arg(
+    @clap.Arg::new("keys")
+    .long("keys")
+    .conflicts_with("refs")
+    .conflicts_with("json")
+    .action(SetTrue)
+    .help("Print one key per line"),
+  )
+  .arg(
+    @clap.Arg::new("refs")
+    .long("refs")
+    .conflicts_with("json")
+    .action(SetTrue)
+    .help("Print a selection with server and library identity"),
+  )
+}
+
+///|
+async fn print_warnings(warnings : Array[String]) -> Unit {
+  for warning in warnings {
+    @stdio.stderr.text.write(warning + "\n")
+  }
+}
+
+///|
+fn selecting(options : @clap.ArgMatches) -> Bool {
+  options.get_flag("keys") || options.get_flag("refs")
+}
+
+///|
+async fn print_selection(
+  options : @clap.ArgMatches,
+  id : @sdk.ServerId,
+  keys : Array[String],
+) -> Unit {
+  if options.get_flag("refs") {
+    let doc : Json = {
+      "data": Json::array(keys.map(Json::string)),
+      "meta": { "server_id": id.0, "schema_version": 1, "library": "personal" },
+    }
+    @stdio.stdout.text.write(doc.stringify() + "\n")
+  } else if !keys.is_empty() {
+    @stdio.stdout.text.write(keys.join("\n") + "\n")
+  }
+}

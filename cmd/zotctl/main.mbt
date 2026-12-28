@@ -36,7 +36,7 @@ fn command() -> @clap.Command {
     .subcommand_required(true)
     .subcommand(list_command())
     .subcommand(
-      local_options(
+      selection_options(
         @clap.Command::new("get")
         .about("Read one item or report multiple keys in input order")
         .arg(
@@ -275,6 +275,9 @@ async fn main {
           @sdk.ClientError(f) => return report_failure(json, f)
           e => raise e
         }
+      if selecting(options) {
+        return print_selection(options, value.server_id, [value.key.0])
+      }
       if !json {
         return @stdio.stdout.text.write(item_details(value))
       }

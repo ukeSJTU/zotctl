@@ -5,6 +5,13 @@ fn export_command() -> @clap.Command {
       "Export selected personal library records as native BibTeX",
     ),
   )
+  .arg(
+    @clap.Arg::new("stdin")
+    .long("stdin")
+    .conflicts_with("key")
+    .action(SetTrue)
+    .help("Read a selection or one key per line"),
+  )
   .arg(@clap.Arg::new("output").short('o').long("output"))
   .arg(@clap.Arg::new("format").long("format"))
   .arg(@clap.Arg::new("key").index(1).num_args(@clap.ValueRange::at_least(1)))
@@ -17,7 +24,11 @@ async fn[T] export_error(code : String, message : String, exit : Int32) -> T {
 
 ///|
 async fn run_export(options : @clap.ArgMatches) -> Unit {
-  let keys = options.get_many("key").unwrap_or([])
+  let (keys, source_server_id) = if options.get_flag("stdin") {
+    read_selection()
+  } else {
+    (options.get_many("key").unwrap_or([]), None)
+  }
   if keys.is_empty() ||
     options.get_one("format").unwrap_or("bibtex") != "bibtex" ||
     options.get_one("output") is Some("") {
@@ -27,6 +38,18 @@ async fn run_export(options : @clap.ArgMatches) -> Unit {
   }
   let client = client_from_options(options) catch {
     _ => return export_error("INVALID_CONFIG", "invalid URL or timeout", 2)
+  }
+  if source_server_id is Some(id) {
+    let info = client.server_info() catch {
+      @sdk.ClientError(f) =>
+        return report_failure(false, f, include_code_and_status=true)
+      e => raise e
+    }
+    if info.server_id.0 != id {
+      return export_error(
+        "INSTANCE_CHANGED", "selection belongs to another instance", 4,
+      )
+    }
   }
   let text = client.personal_library().items().export_keys(keys, BibTeX) catch {
       @sdk.ExportInputError(_, issues) => {

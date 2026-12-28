@@ -78,18 +78,23 @@ async fn run_search(options : @clap.ArgMatches) -> Unit {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }
-  print_page(result, json, search_table)
+  print_page(result, options, search_table)
 }
 
 ///|
 async fn print_page(
   result : @sdk.Page[@sdk.Item],
-  json : Bool,
+  options : @clap.ArgMatches,
   table : (Array[@sdk.Item]) -> String,
 ) -> Unit {
-  if !json {
-    for warning in result.warnings {
-      @stdio.stderr.text.write(warning + "\n")
+  if !options.get_flag("json") {
+    print_warnings(result.warnings)
+    if selecting(options) {
+      return print_selection(
+        options,
+        result.server_id,
+        result.entries.map(i => i.key.0),
+      )
     }
     return @stdio.stdout.text.write(table(result.entries))
   }

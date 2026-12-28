@@ -24,6 +24,13 @@ async fn cli(args : Array[String]) -> @process.ProcessResult {
 }
 
 ///|
+fn batch_keys() -> Array[String] {
+  Array::makei(51, i => {
+    "KEYS22" + (i / 8 + 2).to_string() + (i % 8 + 2).to_string()
+  })
+}
+
+///|
 fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
   {
     "X-Zotero-Version": "10.0.11",
@@ -321,9 +328,7 @@ async test "Z017 batch cardinality precedes deduplication" {
 
 ///|
 async test "Z017 second batch errors never leak the first report" {
-  let keys = Array::makei(51, i => {
-    "KEYS22" + (i / 8 + 2).to_string() + (i % 8 + 2).to_string()
-  })
+  let keys = batch_keys()
   for
     (second_status, code, exit) in [
       (404, "HTTP_ERROR", 1),
@@ -338,4 +343,42 @@ async test "Z017 second batch errors never leak the first report" {
   let (r, _) = detail(keys)
   assert_eq(r.stderr_text(), "LIBRARY_CHANGED\n")
   assert_eq(r.exit_code, 5)
+}
+
+///|
+async test "single and multi item selections only emit complete results" {
+  let (r, _) = detail(["ABCD2345", "--refs"])
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is { "data": ["ABCD2345"], "meta": { "server_id": "fixture-01", .. }, .. },
+  )
+  let (batch, _) = detail(["ABCD2345", "ABCD2345", "--keys"])
+  assert_eq(batch.stdout_text(), "ABCD2345\n")
+  let (bad, _) = detail(["ABCD2345", "bad", "EFGH5678", "--refs"])
+  assert_eq(bad.exit_code, 5)
+  assert_eq(bad.stdout_text(), "")
+  assert_true(
+    bad.stderr_text().contains("1 INVALID_INPUT") &&
+    bad.stderr_text().contains("2 ITEM_NOT_FOUND"),
+  )
+}
+
+///|
+async test "second batch request errors suppress all selection bytes" {
+  let keys = batch_keys()
+  for (second_status, exit) in [(412, 4), (200, 1)] {
+    let (r, _) = detail(["--keys", ..keys], second_status~)
+    assert_eq(r.exit_code, exit)
+    assert_eq(r.stdout_text(), "")
+  }
+}
+
+///|
+async test "partial selection failures still report version changes" {
+  let keys = batch_keys()
+  let (r, _) = detail(["--refs", ..keys])
+  assert_eq(r.exit_code, 5)
+  assert_eq(r.stdout_text(), "")
+  assert_true(r.stderr_text().contains("LIBRARY_CHANGED"))
 }

@@ -170,6 +170,25 @@ fn main {
 }
 ```
 
+## Pipe a selection
+
+```sh
+zotctl search "forest" --all --refs | zotctl export --stdin -o references.bib
+zotctl item list --top --keys | zotctl export --stdin
+```
+
+Use `--refs` to carry the server ID and library with the ordered keys.
+`export --stdin` reads through EOF, checks the whole document and rejects
+a different library or instance. It also accepts bare keys, one per line;
+these refer to the receiving library and cannot verify the source. Prefer
+`--refs` when possible. Empty selections cannot be exported.
+
+`search`, `item list` and `item get` emit selections only on complete
+success. Choose one of `--keys`, `--refs` and `--json`. Check both process
+exit codes: stdin cannot reveal the producer's exit status or detect a
+bare list truncated exactly between complete lines. A list can include
+non-bibliographic items, which the exporter rejects.
+
 ## Export selected books and articles
 
 ```sh

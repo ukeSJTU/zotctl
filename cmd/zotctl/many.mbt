@@ -34,6 +34,25 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
       e => raise e
     }
   if !json {
+    print_warnings(r.warnings)
+  }
+  if selecting(options) {
+    let failures : Array[String] = []
+    for entry in r.entries {
+      if lookup_result(entry.result) is Err((code, _)) {
+        failures.push("\{entry.index} \{code}")
+      }
+    }
+    if !failures.is_empty() {
+      return report(false, "INVALID_INPUT", failures.join("\n"), 5)
+    }
+    return print_selection(
+      options,
+      r.server_id.unwrap(),
+      r.entries.map(e => e.key),
+    )
+  }
+  if !json {
     let rows = [["Index", "Key", "Status", "Title or error"]]
     for e in r.entries {
       let (status, detail) = match lookup_result(e.result) {
@@ -41,9 +60,6 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
         Err((code, _)) => ("Failed", code)
       }
       rows.push([e.index.to_string(), cell(e.key), status, cell(detail)])
-    }
-    for warning in r.warnings {
-      @stdio.stderr.text.write(warning + "\n")
     }
     @stdio.stdout.text.write(@tabular.Table::from_rows(rows).to_string() + "\n")
   } else {
