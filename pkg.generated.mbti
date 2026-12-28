@@ -16,6 +16,14 @@ pub suberror ClientError {
   ClientError(Failure)
 }
 
+pub suberror ExportInputError {
+  ExportInputError(String, Array[ExportIssue])
+}
+
+pub suberror ExportValidationError {
+  ExportValidationError(String, Int32, ExportValidationReason)
+}
+
 // Types and methods
 pub struct BibliographicData {
   title : String
@@ -44,6 +52,30 @@ pub enum ConditionalRead[T] {
 pub enum Creator {
   Person(String, String, String)
   Institution(String, String)
+}
+
+pub(all) enum ExportFormat {
+  BibTeX
+}
+
+pub enum ExportInputReason {
+  InvalidKey
+  Missing
+  NotBibliography
+}
+
+pub struct ExportIssue {
+  index : Int32
+  key : String
+  reason : ExportInputReason
+}
+
+pub enum ExportValidationReason {
+  DuplicateKey
+  Syntax
+  CountMismatch
+  MediaType
+  Encoding
 }
 
 #derive(@debug.Debug)
@@ -89,6 +121,8 @@ pub(all) struct ItemQuery {
 pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
 
 type Items
+pub async fn Items::export_items(Self, Array[ItemKey], ExportFormat) -> String
+pub async fn Items::export_keys(Self, Array[String], ExportFormat) -> String
 pub async fn Items::get(Self, ItemKey) -> Item
 pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item]
 pub async fn Items::get_many(Self, Array[String]) -> LookupReport

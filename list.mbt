@@ -1,12 +1,8 @@
 ///|
-fn decode_page(
-  path : String,
+fn Reply::require_collection_success(
   reply : Reply,
-  id : ServerId,
-  offset : Int32,
-  size : Int32,
   operation : String,
-) -> Page[Item] raise ClientError {
+) -> Unit raise ClientError {
   guard reply.status == 200 else {
     let reason = match reply.status {
       304 => InvalidResponse
@@ -17,6 +13,18 @@ fn decode_page(
     }
     raise diagnostic(reason, operation~, status=reply.status)
   }
+}
+
+///|
+fn decode_page(
+  path : String,
+  reply : Reply,
+  id : ServerId,
+  offset : Int32,
+  size : Int32,
+  operation : String,
+) -> Page[Item] raise ClientError {
+  reply.require_collection_success(operation)
   let (total, library_version, values) = try {
     guard reply.headers.get("Total-Results") is Some(n) &&
       decimal(n) is Some(total) &&

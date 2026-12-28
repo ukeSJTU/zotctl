@@ -1,0 +1,274 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/fs",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(args : Array[String]) -> @process.ProcessResult {
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    args,
+    accepted_exit_code=_ => true,
+    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+const NATIVE_BIB = "@book{smith2024,\n title = {Alpha}\n}\n\n@book{smith2024-1,\n title = {Beta}\n}\n"
+
+///|
+async fn export_cli(
+  args : Array[String],
+  text~ : String = NATIVE_BIB,
+  status~ : Int32 = 200,
+  media~ : String = "text/plain",
+  invalid_utf8~ : Bool = false,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(
+          req.meth is Get &&
+          req.headers.get("Authorization") is None &&
+          req.headers.get("Zotero-API-Key") is None,
+        )
+        if req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else {
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          if req.path.contains("format=") {
+            conn.send_response(status, "Test", extra_headers={
+              "Content-Type": media,
+            })
+            if invalid_utf8 {
+              conn.write(b"\xff")
+            } else if status != 304 {
+              conn.text.write(text)
+            }
+          } else {
+            conn.send_response(200, "OK", extra_headers={
+              "Total-Results": "4",
+              "Last-Modified-Version": "9",
+            })
+            let values : Array[Json] = []
+            for
+              (key, kind) in (if req.path.contains("start=0") {
+                [("EFGH5678", "book"), ("NATE2222", "note")]
+              } else {
+                [("FILE2222", "attachment"), ("ABCD2345", "book")]
+              }) {
+              values.push({
+                "key": key,
+                "version": 1,
+                "library": { "type": "user", "id": 0 },
+                "data": {
+                  "itemType": kind,
+                  "date": "2024",
+                  "creators": [{ "creatorType": "author", "lastName": "Smith" }],
+                },
+              })
+            }
+            conn.text.write(Json::array(values).stringify())
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        ["export", "--base-url", "http://\{server.local_addr()}/api/", ..args],
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "Z023 export prints native bytes without a wrapper" {
+  let (r, paths) = export_cli([
+    "ABCD2345", "EFGH5678", "ABCD2345", "--format", "bibtex",
+  ])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stdout_text(), NATIVE_BIB)
+  assert_eq(r.stderr_text(), "")
+  assert_eq(paths.length(), 4)
+  assert_true(
+    paths[3].contains("itemKey=ABCD2345,EFGH5678") &&
+    paths[3].contains("format=bibtex"),
+  )
+}
+
+///|
+async test "export reports invalid, missing and non-bibliographic positions together" {
+  let (r, paths) = export_cli([
+    "ABCD2345", "bad", "ZZZZ2222", "FILE2222", "ABCD2345", "NATE2222",
+  ])
+  assert_eq(r.exit_code, 2)
+  assert_eq(paths.length(), 3)
+  assert_eq(r.stdout_text(), "")
+  for
+    field in [
+      "INVALID_INPUT", "1 bad InvalidKey", "2 ZZZZ2222 Missing", "3 FILE2222 NotBibliography",
+      "5 NATE2222 NotBibliography",
+    ] {
+    assert_true(r.stderr_text().contains(field))
+  }
+}
+
+///|
+async test "export local errors never contact the service" {
+  for
+    args in [
+      [],
+      ["bad", "bad"],
+      ["ABCD2345", "--format", "no"],
+      ["ABCD2345", "-o", ""],
+    ] {
+    let (r, paths) = export_cli(args)
+    assert_true(paths.is_empty())
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(r.stderr_text().contains("INVALID_INPUT"))
+  }
+  for flag in ["--json", "--refs", "--keys"] {
+    let (r, paths) = export_cli(["ABCD2345", flag])
+    assert_true(paths.is_empty() && r.stderr_text().contains("Usage:"))
+    assert_eq(r.exit_code, 2)
+  }
+}
+
+///|
+async test "export errors have stable codes and HTTP status without partial text" {
+  for
+    (status, code, exit) in [
+      (404, "HTTP_ERROR", 1),
+      (412, "INSTANCE_CHANGED", 4),
+      (304, "INVALID_RESPONSE", 1),
+      (200, "EXPORT_VALIDATION_FAILED", 1),
+    ] {
+    let (r, _) = export_cli(
+      ["ABCD2345", "EFGH5678", "--verbose"],
+      status~,
+      text="@book{same,title={SECRET}}\n@book{same,title={B}}",
+    )
+    assert_eq(r.exit_code, exit)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      r.stderr_text().contains(code) &&
+      r.stderr_text().contains(status.to_string()),
+    )
+    assert_false(r.stderr_text().contains("SECRET"))
+  }
+}
+
+///|
+async test "export creates then replaces a complete file in its destination directory" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/refs.bib"
+  for flag in ["-o", "--output"] {
+    if flag == "--output" {
+      @fs.write_text(path, "old")
+    }
+    let (r, _) = export_cli(["ABCD2345", "EFGH5678", flag, path])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stdout_text(), "")
+    assert_eq(r.stderr_text(), "")
+    assert_eq(@fs.read_text(path), NATIVE_BIB)
+    assert_eq(@fs.readdir(dir, include_hidden=true), ["refs.bib"])
+  }
+}
+
+///|
+async test "failure before replacement preserves existing output and foreign temporary file" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/refs.bib"
+  @fs.write_text(path, "old")
+  for
+    (args, status, text, exit) in [
+      ([], 200, NATIVE_BIB, 2),
+      (["FILE2222"], 200, NATIVE_BIB, 2),
+      (["ABCD2345", "EFGH5678"], 200, "@book{x,title={A}}@book{x,title={B}}", 1),
+      (["ABCD2345", "EFGH5678"], 412, "", 4),
+    ] {
+    let (r, _) = export_cli(["-o", path, ..args], text~, status~)
+    assert_eq(r.exit_code, exit)
+    assert_eq(r.stdout_text(), "")
+    assert_eq(@fs.read_text(path), "old")
+    assert_eq(@fs.readdir(dir, include_hidden=true), ["refs.bib"])
+  }
+  @fs.write_text(path + ".zotctl.tmp", "other")
+  let (r, _) = export_cli(["ABCD2345", "EFGH5678", "-o", path])
+  assert_eq(r.exit_code, 1)
+  assert_true(r.stderr_text().contains("IO_ERROR"))
+  assert_eq(@fs.read_text(path), "old")
+  assert_eq(@fs.read_text(path + ".zotctl.tmp"), "other")
+}
+
+///|
+async test "failed rename cleans up temporary output" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  @fs.mkdir(dir + "/existing")
+  for path in [dir + "/existing", dir + "/absent/file.bib"] {
+    let (r, _) = export_cli(["ABCD2345", "EFGH5678", "-o", path])
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_text(), "")
+    assert_true(r.stderr_text().contains("IO_ERROR"))
+    assert_eq(@fs.readdir(dir, include_hidden=true), ["existing"])
+  }
+}
+
+///|
+async test "invalid native output never replaces a valid document" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/refs.bib"
+  @fs.write_text(path, "old")
+  for
+    (media, invalid_utf8, text) in [
+      ("application/json", false, NATIVE_BIB),
+      ("text/plain", true, ""),
+      ("text/plain", false, "@book{a,title={truncated}"),
+      ("text/plain", false, "@book{a,title={one}}"),
+    ] {
+    let (r, _) = export_cli(
+      ["ABCD2345", "EFGH5678", "-o", path],
+      media~,
+      invalid_utf8~,
+      text~,
+    )
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      r.stderr_text().contains("EXPORT_VALIDATION_FAILED") &&
+      r.stderr_text().contains("200"),
+    )
+    assert_eq(@fs.read_text(path), "old")
+  }
+}

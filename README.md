@@ -170,6 +170,25 @@ fn main {
 }
 ```
 
+## Export selected books and articles
+
+```sh
+zotctl export ABCD2345 EFGH5678 --format bibtex
+zotctl export ABCD2345 EFGH5678 -o references.bib
+```
+
+The SDK's `Items::export_items` takes parsed keys and `BibTeX`.
+`Items::export_keys` accepts strings and reports malformed keys alongside
+missing and non-bibliographic selections. Both request one native conversion
+after checking all distinct keys. Zotero controls the final order and citation
+keys. The SDK checks record boundaries, count and key uniqueness, not LaTeX
+syntax. Selection errors use zero-based indices and exit 2 in the CLI.
+
+Without `-o`, stdout contains only the validated text. Use `-o` rather than
+shell redirection to protect existing output: the CLI writes an exclusive
+sibling file ending in `.zotctl.tmp`, closes it and renames it over the target.
+An existing temporary file blocks the operation and is left untouched.
+
 ## Development
 
 The default build target is Native. The root package contains the SDK.
@@ -184,6 +203,7 @@ moon test
 moon build --release
 moon test tests/item.mbtx --deny-warn
 moon test tests/search.mbtx --deny-warn
+moon test tests/export.mbtx --deny-warn
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

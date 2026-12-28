@@ -1,10 +1,16 @@
 ///|
-fn local_options(cmd : @clap.Command) -> @clap.Command {
+fn connection_options(cmd : @clap.Command) -> @clap.Command {
   cmd
   .arg(@clap.Arg::new("verbose").long("verbose").action(SetTrue))
   .arg(@clap.Arg::new("timeout").long("timeout").value_name("MS"))
   .arg(@clap.Arg::new("base-url").long("base-url").value_name("URL"))
-  .arg(@clap.Arg::new("json").long("json").action(SetTrue))
+}
+
+///|
+fn local_options(cmd : @clap.Command) -> @clap.Command {
+  connection_options(cmd).arg(
+    @clap.Arg::new("json").long("json").action(SetTrue),
+  )
 }
 
 ///|
@@ -16,6 +22,7 @@ fn command() -> @clap.Command {
     "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo.",
   )
   .subcommand(search_command())
+  .subcommand(export_command())
   .subcommand(
     local_options(
       @clap.Command::new("status").about(
@@ -154,7 +161,11 @@ async fn configured_client(options : @clap.ArgMatches) -> @sdk.Client {
 }
 
 ///|
-async fn report_failure(json : Bool, f : @sdk.Failure) -> Unit {
+async fn report_failure(
+  json : Bool,
+  f : @sdk.Failure,
+  include_code_and_status~ : Bool = false,
+) -> Unit {
   let (code, message, exit) = match f.reason {
     InputError => ("INVALID_INPUT", "Invalid input", 2)
     InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
@@ -168,6 +179,15 @@ async fn report_failure(json : Bool, f : @sdk.Failure) -> Unit {
       ("UNSUPPORTED_VERSION", "Expected Zotero 10 and Local API v3", 1)
     InvalidResponse => ("INVALID_RESPONSE", "Invalid Zotero response", 1)
     _ => ("HTTP_ERROR", "Local API request failed", 1)
+  }
+  let message = if include_code_and_status {
+    let suffix = match f.http_status {
+      Some(status) => " (HTTP \{status})"
+      None => ""
+    }
+    code + ": " + message + suffix
+  } else {
+    message
   }
   report(
     json,
@@ -236,6 +256,7 @@ async fn main {
   }
   match matches.subcommand() {
     Some(("search", options)) => run_search(options)
+    Some(("export", options)) => run_export(options)
     Some(("item", item)) => {
       let (action, options) = item.subcommand().unwrap()
       if action == "list" {
