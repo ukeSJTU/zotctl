@@ -3,6 +3,7 @@ import {
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",
   "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/async",
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
@@ -32,7 +33,8 @@ async fn copy_deps(src : String, dst : String) -> Unit {
 async fn fixture_build(root : String, fallback : String) -> String {
   let cmd = root + "/cmd/zotctl"
   @fs.mkdir(cmd, recursive=true)
-  for dir in ["", "/cmd/zotctl"] {
+  @fs.mkdir(root + "/internal/credential", recursive=true)
+  for dir in ["", "/cmd/zotctl", "/internal/credential"] {
     for name in @fs.readdir(".." + dir) {
       if name == "moon.pkg" ||
         name == "moon.mod" ||
@@ -81,7 +83,51 @@ async fn fixture_build(root : String, fallback : String) -> String {
       cwd=root,
     ).run(),
   )
+  check_consumer(root)
   root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+async fn check_consumer(root : String) -> Unit {
+  let dir = root + "/outside"
+  @fs.mkdir(dir)
+  @fs.write_text(root + "/moon.work", "members = [\".\", \"outside\"]\n")
+  @fs.write_text(
+    dir + "/moon.mod",
+    "name = \"example/outside\"\nversion = \"0.1.0\"\nimport { \"ukeSJTU/zotctl@0.1.0\" }\n",
+  )
+  @fs.write_text(dir + "/moon.pkg", "import { \"ukeSJTU/zotctl\" }\n")
+  let prefix = "pub async fn ask(client:@zotctl.Client) -> Bool {\n let grant=client.authorize(\"Example\")\n"
+  async fn check(expression : String) -> @process.ProcessResult {
+    @fs.write_text(dir + "/consumer.mbt", prefix + expression + "\n}\n")
+    @process.Cmd(
+      "moon",
+      ["check", "--frozen", "--target", "native", "."],
+      cwd=dir,
+      accepted_exit_code=_ => true,
+    ).run(stdout=Collect, stderr=Collect)
+  }
+  let ok = check("grant.remember")
+  guard ok.exit_code == 0 else { fail(ok.stderr_text()) }
+  let rebound = check(
+    "let other=client.server_info().server_id\n let changed={..grant, server_id:other}\n changed.remember",
+  )
+  guard rebound.exit_code != 0 && rebound.stderr_text().contains("server_id") else {
+    fail(rebound.stderr_text())
+  }
+  let denied = check("grant.store_remembered((_,_)=>true)")
+  guard denied.exit_code != 0 &&
+    denied.stderr_text().contains("store_remembered") else {
+    fail(denied.stderr_text())
+  }
+  @fs.write_text(
+    dir + "/moon.pkg",
+    "import { \"ukeSJTU/zotctl\", \"ukeSJTU/zotctl/internal/credential\" }\n",
+  )
+  let hidden = check("grant.store_remembered(@credential.writer((_,_)=>true))")
+  guard hidden.exit_code != 0 && hidden.stderr_text().contains("internal") else {
+    fail(hidden.stderr_text())
+  }
 }
 
 ///|
@@ -122,6 +168,11 @@ fn check_failure(
 }
 
 ///|
+fn replacing_env() -> Map[String, String] {
+  { "FIXTURE_TERMINALS": "both", "FIXTURE_REPLACE": "1" }
+}
+
+///|
 priv enum RootResponse {
   Healthy
   Disabled
@@ -133,7 +184,7 @@ priv enum RootResponse {
 }
 
 ///|
-async test "auth status and clear isolate credentials by discovered instance" {
+async test "auth commands isolate grants and credentials by discovered instance" {
   let root = @fs.tmpdir(prefix="zotctl-auth-")
   defer @fs.remove(root, recursive=true)
   let home = root + "/home"
@@ -149,6 +200,10 @@ async test "auth status and clear isolate credentials by discovered instance" {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let url = "http://\{server.local_addr()}/api/"
   let third = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let posts = []
+  let mut auth_code = 200
+  let mut auth_id = ""
+  let mut auth_body = "{\"key\":\"OneTimeSecret\",\"remember\":false}"
   let mut routing = false
   let targets = []
   let mut id = "A:1"
@@ -165,6 +220,29 @@ async test "auth status and clear isolate credentials by discovered instance" {
       ] {
       group.spawn_bg(no_wait=true, () => {
         service.run_forever((req, conn) => {
+          if req.meth is Post {
+            posts.push(identity)
+            let instance = if routing { identity } else { id }
+            assert_eq(req.path, "/api/local/authorize")
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some(instance))
+            assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+            assert_true(req.headers.get("Authorization") is None)
+            assert_true(req.headers.get("Zotero-API-Key") is None)
+            assert_true(req.headers.get("Cookie") is None)
+            let expected_app : Json = { "appName": "Zotctl" }
+            assert_eq(@json.parse(@utf8.decode(conn.read_all())), expected_app)
+            conn.send_response(auth_code, "Auth", extra_headers={
+              "Zotero-Server-ID": if auth_id == "" {
+                instance
+              } else {
+                auth_id
+              },
+              "Retry-After": "60",
+            })
+            conn.text.write(auth_body)
+            conn.end_response()
+            return
+          }
           gets += 1
           targets.push(identity)
           assert_true(req.meth is Get)
@@ -447,5 +525,251 @@ async test "auth status and clear isolate credentials by discovered instance" {
     assert_eq(@fs.read_text(bad), "SensitiveMarker =")
     let after = @fs.readdir(home, include_hidden=true, sort=true)
     assert_eq(after.filter(n => n != "cleared-A" && n != "cleared-B"), before)
+    let request = ["auth", "request", "--base-url", url, "--json"]
+    let old_reads = @fs.read_text(home + "/lookups")
+    let old_clears = @fs.read_text(home + "/clears")
+    @fs.write_text(home + "/stores", "")
+    gets = 0
+    for pair in ["input", "error", "none", ""] {
+      let env = if pair == "" { Map([]) } else { { "FIXTURE_TERMINALS": pair } }
+      check_failure(
+        run_auth(exe, home, request, env~),
+        3,
+        "AUTH_REQUIRED",
+        None,
+      )
+    }
+    let both = { "FIXTURE_TERMINALS": "both" }
+    for
+      flags in [
+        ["--non-interactive"] + request,
+        ["auth", "--non-interactive", "request", "--base-url", url, "--json"],
+        request + ["--non-interactive"],
+      ] {
+      check_failure(
+        run_auth(exe, home, flags, env=both),
+        3,
+        "AUTH_REQUIRED",
+        None,
+      )
+    }
+    check_failure(
+      run_auth(
+        exe,
+        home,
+        request + ["--non-interactive", "--config", bad],
+        env=both,
+      ),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    check_failure(
+      run_auth(exe, home, [
+        "--non-interactive", "config", "set", "limit", "-1", "--json",
+      ]),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    let request_help = run_auth(exe, home, request + ["--help"], env=both)
+    assert_eq(request_help.exit_code, 0)
+    for
+      word in [
+        "trusted", "stdin", "stderr", "editable", "unavailable", "Revoke",
+      ] {
+      assert_true(request_help.stdout_text().contains(word))
+    }
+    assert_eq(
+      run_auth(exe, home, request + ["--library", "personal"], env=both).exit_code,
+      2,
+    )
+    assert_eq(gets, 0)
+    assert_eq(@fs.read_text(home + "/lookups"), old_reads)
+    assert_eq(@fs.read_text(home + "/clears"), old_clears)
+    assert_eq(@fs.read_text(home + "/stores"), "")
+    assert_eq(posts, [])
+    mode = Disabled
+    check_failure(
+      run_auth(exe, home, request, env=both),
+      1,
+      "API_DISABLED",
+      Some(403),
+    )
+    assert_eq(posts, [])
+    mode = Healthy
+    for
+      (status, conflict, body, exit, code) in [
+        (403, false, "{\"denied\":true}", 3, "AUTH_DENIED"),
+        (403, false, "SensitiveMarker", 1, "HTTP_ERROR"),
+        (401, false, "", 3, "AUTH_REQUIRED"),
+        (429, false, "", 1, "HTTP_ERROR"),
+        (412, false, "", 4, "INSTANCE_CHANGED"),
+        (403, true, "{\"denied\":true}", 4, "INSTANCE_CHANGED"),
+        (429, true, "", 4, "INSTANCE_CHANGED"),
+        (
+          200, true, "{\"key\":\"SensitiveMarker\",\"remember\":true}", 4, "INSTANCE_CHANGED",
+        ),
+        (200, false, "{\"key\":\"SensitiveMarker\"}", 1, "INVALID_RESPONSE"),
+        (503, false, "", 1, "HTTP_ERROR"),
+        (307, false, "", 1, "HTTP_ERROR"),
+      ] {
+      auth_code = status
+      auth_id = if conflict { "different" } else { "" }
+      auth_body = body
+      posts.clear()
+      let error = run_auth(exe, home, request + ["--verbose"], env=both)
+      check_failure(error, exit, code, Some(status))
+      if status == 429 && !conflict {
+        assert_true(
+          @json.parse(error.stderr_text())
+          is {
+            "error": { "details": { "retry_after_seconds": 60, .. }, .. },
+            ..
+          },
+        )
+      }
+      assert_eq(posts, ["A:1"])
+    }
+    assert_eq(@fs.read_text(home + "/lookups"), old_reads)
+    assert_eq(@fs.read_text(home + "/clears"), old_clears)
+    assert_eq(@fs.read_text(home + "/stores"), "")
+    auth_code = 200
+    auth_body = "{\"key\":\"OneTimeSecret\",\"remember\":false}"
+    let once = run_auth(exe, home, request + ["--verbose"], env=both)
+    let single : Json = {
+      "data": { "remember": false, "storage": "single_use" },
+      "meta": { "schema_version": 1, "server_id": "A:1" },
+    }
+    assert_eq(once.exit_code, 0)
+    assert_eq(once.stdout_text(), single.stringify() + "\n")
+    assert_eq(once.stderr_text(), "")
+    assert_eq(@fs.read_text(home + "/stores"), "")
+    auth_body = "{\"key\":\"SyntheticFirst\",\"remember\":true}"
+    let remembered = run_auth(exe, home, request, env=both)
+    let confirmed : Json = {
+      "data": { "remember": true, "storage": "saved" },
+      "meta": { "schema_version": 1, "server_id": "A:1" },
+    }
+    assert_eq(remembered.exit_code, 0)
+    assert_eq(remembered.stdout_text(), confirmed.stringify() + "\n")
+    assert_eq(remembered.stderr_text(), "")
+    assert_eq(@fs.read_text(home + "/stores"), "zotctl.local.v1/413a31\n")
+    routing = true
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(
+      run_auth(exe, home, b + ["--non-interactive"]).stdout_text(),
+      missing,
+    )
+    routing = false
+    let new_input = "{\"key\":\"SyntheticSecond\",\"remember\":true}"
+    auth_body = new_input
+    let replacing = replacing_env()
+    let replaced = run_auth(exe, home, request, env=replacing)
+    assert_eq(replaced.stdout_text(), confirmed.stringify() + "\n")
+    let mut stores = "zotctl.local.v1/413a31\n".repeat(2)
+    assert_eq(@fs.read_text(home + "/stores"), stores)
+    for rejection in ["FIXTURE_FAIL", "FIXTURE_UNKNOWN", "FIXTURE_DUPLICATE"] {
+      let sim = replacing_env()
+      sim[rejection] = "1"
+      let r = run_auth(exe, home, request, env=sim)
+      let failed : Json = {
+        "data": { "remember": true, "storage": "unavailable" },
+        "meta": { "schema_version": 1, "server_id": id },
+      }
+      assert_eq(r.exit_code, 0)
+      assert_eq(r.stderr_text(), "")
+      assert_eq(r.stdout_text(), failed.stringify() + "\n")
+      stores += "zotctl.local.v1/413a31\n"
+      assert_eq(@fs.read_text(home + "/stores"), stores)
+      assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    }
+    let human = ["auth", "request", "--base-url", url]
+    auth_body = "{\"key\":\"OneTimeSecret\",\"remember\":false}"
+    let text = run_auth(exe, home, human + ["--quiet"], env=both)
+    assert_true(text.stdout_text().contains("cannot reuse"))
+    assert_true(text.stdout_text().contains("editable libraries"))
+    assert_false(text.stdout_text().contains("OneTimeSecret"))
+    assert_eq(text.stderr_text(), "")
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(@fs.read_text(home + "/stores"), stores)
+    auth_body = new_input
+    for
+      (sim, phrase) in [
+        (replacing, "credential saved"),
+        (
+          {
+            "FIXTURE_TERMINALS": "both",
+            "FIXTURE_REPLACE": "1",
+            "FIXTURE_FAIL": "1",
+          },
+          "could not be confirmed",
+        ),
+      ] {
+      let r = run_auth(exe, home, human + ["--verbose"], env=sim)
+      assert_eq(r.exit_code, 0)
+      assert_true(r.stdout_text().contains(phrase))
+      assert_false(r.stdout_text().contains("SyntheticSecond"))
+      assert_false(r.stdout_text().contains("A:1"))
+      assert_eq(r.stderr_text(), "auth request: ok\n")
+      stores += "zotctl.local.v1/413a31\n"
+    }
+    for size in [256, 257] {
+      id = "x".repeat(size)
+      let r = run_auth(exe, home, request, env=replacing)
+      let outcome = if size == 256 { "saved" } else { "unavailable" }
+      let expected : Json = {
+        "data": { "remember": true, "storage": outcome },
+        "meta": { "schema_version": 1, "server_id": id },
+      }
+      assert_eq(r.stdout_text(), expected.stringify() + "\n")
+      if size == 256 {
+        stores += "zotctl.local.v1/" + "78".repeat(256) + "\n"
+      }
+      assert_eq(@fs.read_text(home + "/stores"), stores)
+    }
+    routing = true
+    let check_reads = @fs.read_text(home + "/lookups")
+    for
+      (flags, env, instance, account) in [
+        (["--config", file, "--base-url", cli_url], true, "a:1", "613a31"),
+        (["--config", file], true, "B:1", "423a31"),
+        (["--config", file], false, "A:1", "413a31"),
+        ([], false, "unexpected", "756e6578706563746564"),
+      ] {
+      targets.clear()
+      posts.clear()
+      let sim = replacing_env()
+      if env {
+        sim["ZOTCTL_BASE_URL"] = env_url
+      }
+      let r = run_auth(
+        exe,
+        home,
+        ["auth", "request", "--json"] + flags,
+        env=sim,
+      )
+      assert_eq(r.exit_code, 0)
+      assert_eq(targets, [instance])
+      assert_eq(posts, [instance])
+      stores += "zotctl.local.v1/" + account + "\n"
+      assert_eq(@fs.read_text(home + "/stores"), stores)
+    }
+    assert_eq(@fs.read_text(home + "/lookups"), check_reads)
+    assert_eq(run_auth(exe, home, b).stdout_text(), saved)
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(@fs.read_text(home + "/clears"), old_clears)
+    assert_eq(
+      @fs.read_text(home + "/comparisons"),
+      "1:1\n1:1\n1:-1\n1:-2\n1:-3\n1:1\n1:-1\n" + "1:1\n".repeat(5),
+    )
+    assert_eq(@fs.read_text(file), contents)
+    assert_eq(@fs.read_text(bad), "SensitiveMarker =")
+    assert_eq(
+      @fs.readdir(home, include_hidden=true, sort=true).filter(n => {
+        n != "stores" && n != "comparisons"
+      }),
+      before,
+    )
   }
 }

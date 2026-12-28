@@ -1,4 +1,56 @@
 ///|
+#borrow(service, account, key)
+extern "c" fn credential_save(
+  service : Bytes,
+  account : Bytes,
+  key : Bytes,
+) -> Int32 = "zotctl_credential_save"
+
+///|
+extern "c" fn terminal_pair() -> Int32 = "zotctl_terminal_pair"
+
+///|
+async fn request_authorization(options : @clap.ArgMatches) -> Unit {
+  let json = options.get_flag("json")
+  let client = request_client(request_settings(options))
+  if options.get_flag("non-interactive") || terminal_pair() != 1 {
+    return report(
+      json, "AUTH_REQUIRED", "Interactive authorization required", 3,
+    )
+  }
+  let grant = client.authorize("Zotctl") catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+    e => raise e
+  }
+  let (storage, message) = if !grant.remember {
+    (
+      "single_use", "Single use: not saved. Zotctl cannot reuse this grant after exit. First successful authentication consumes it.",
+    )
+  } else if grant.store_remembered(
+      @credential.writer((id, key) => {
+        guard account_for(id) is Some(account) else { return false }
+        credential_save(service, account, key) == 1
+      }),
+    ) {
+    ("saved", "Reusable credential saved.")
+  } else {
+    ("unavailable", "Saving could not be confirmed. Do not rely on reuse.")
+  }
+  if json {
+    let result : Json = {
+      "data": { "remember": grant.remember, "storage": storage },
+      "meta": { "schema_version": 1, "server_id": grant.server_id.0 },
+    }
+    return @stdio.stdout.text.write(result.stringify() + "\n")
+  }
+  @stdio.stdout.text.write(
+    "Permission requested for editable libraries on this instance. Writes are not guaranteed.\n" +
+    message +
+    "\n",
+  )
+}
+
+///|
 #borrow(service, account)
 extern "c" fn credential_status(service : Bytes, account : Bytes) -> Int32 = "zotctl_credential_status"
 
@@ -7,15 +59,22 @@ extern "c" fn credential_status(service : Bytes, account : Bytes) -> Int32 = "zo
 extern "c" fn credential_clear(service : Bytes, account : Bytes) -> Int32 = "zotctl_credential_clear"
 
 ///|
-fn inspect_or_clear(id : @sdk.ServerId, action : StatusAction) -> String {
-  let bytes = @utf8.encode(id.0)
-  guard bytes.length() <= 256 else { return "unavailable" }
+let service : Bytes = b"zotctl.local.v1"
+
+///|
+fn account_for(id : String) -> Bytes? {
+  let bytes = @utf8.encode(id)
+  guard !bytes.is_empty() && bytes.length() <= 256 else { return None }
   let account = StringBuilder()
   for b in bytes {
     account.write_string(b.to_hex())
   }
-  let service = b"zotctl.local.v1"
-  let encoded = @utf8.encode(account.to_string())
+  Some(@utf8.encode(account.to_string()))
+}
+
+///|
+fn inspect_or_clear(id : @sdk.ServerId, action : StatusAction) -> String {
+  guard account_for(id.0) is Some(encoded) else { return "unavailable" }
   if action is Clear {
     return if credential_clear(service, encoded) == 0 {
       "missing"

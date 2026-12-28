@@ -43,10 +43,24 @@ fn command() -> @clap.Command {
     .action(SetTrue)
     .help("Keep CLI output uncolored (the default)"),
   )
+  .arg(
+    @clap.Arg::new("non-interactive")
+    .long("non-interactive")
+    .global(true)
+    .action(SetTrue)
+    .help("Never request a desktop authorization prompt"),
+  )
   .subcommand(config_command())
   .subcommand(
     @clap.Command::new("auth")
     .about("Manage local write permission")
+    .subcommand(
+      local_options(
+        @clap.Command::new("request").about(
+          "Request permission for editable libraries at a trusted local instance. Requires terminal stdin and stderr. Storage unavailable means saving was not confirmed. Revoke remembered grants in Zotero.",
+        ),
+      ),
+    )
     .subcommand(
       local_options(
         @clap.Command::new("clear").about(
@@ -291,7 +305,12 @@ fn normalize_set_value(args : Array[String]) -> Unit {
       continue i + 2
     }
     if arg.has_prefix("--config=") ||
-      arg is ("--json" | "--no-color" | "--quiet" | "--verbose") {
+      arg
+      is ("--non-interactive"
+      | "--json"
+      | "--no-color"
+      | "--quiet"
+      | "--verbose") {
       continue
     }
     if positional.length() == 3 {
@@ -426,6 +445,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()
+      if name == "request" {
+        return request_authorization(options)
+      }
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)

@@ -7,6 +7,7 @@ import {
   "moonbitlang/core/async/os_error",
   "moonbitlang/core/path",
   "moonbitlang/core/encoding/utf8",
+  "ukeSJTU/zotctl/internal/credential",
   "moonbitlang/core/env",
   "moonbit-community/clap",
   "moonbit-community/toml",

@@ -9,6 +9,16 @@ pub struct Authorization {
 }
 
 ///|
+#internal(internal, "for the bundled CLI credential adapter only")
+#doc(hidden)
+pub fn Authorization::store_remembered(
+  self : Authorization,
+  writer : @credential.Writer,
+) -> Bool {
+  self.remember && writer.store(self.server_id.0, @utf8.encode(self.key))
+}
+
+///|
 fn prompt_failure(e : Error, status : Int32?) -> Error {
   if @async.is_being_cancelled() || e is ClientError(_) {
     e

@@ -131,6 +131,28 @@ unchanged file is left untouched. The default file can be created by
 not symlinks. Changes use the same exclusive staging and replacement as
 exports. Avoid editing the same file concurrently.
 
+## Request permission from the CLI
+
+Run `zotctl auth request` only against a trusted local Zotero service.
+Both stdin and stderr must be terminals. Redirecting stdout for `--json`
+is fine. Configuration is validated first (`INVALID_CONFIG`, exit 2).
+With valid settings, `--non-interactive` or either missing terminal
+results in `AUTH_REQUIRED` (exit 3) without contacting Zotero. A desktop
+denial returns `AUTH_DENIED` (exit 3).
+
+Permission applies to editable libraries on that instance. It does not
+guarantee that a particular write will succeed. A successful request
+reports `data.remember` and `data.storage` in JSON:
+
+- `single_use` (false): nothing is saved. The first successful authentication
+  consumes a single-use grant. Zotctl cannot reuse it after the command exits.
+- `saved` (true): the system store confirmed the new credential.
+- `unavailable` (true): saving could not be confirmed. Do not rely on the
+  new credential or assume the old one is unchanged.
+
+There is no plaintext fallback. A single-use grant does not replace an
+existing saved credential. Revoke remembered permissions in Zotero.
+
 ## Check for a saved credential
 
 `zotctl auth status --json` identifies the local instance, then checks only

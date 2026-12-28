@@ -1,6 +1,14 @@
 #include <moonbit.h>
 #include <stdio.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+
+MOONBIT_FFI_EXPORT int32_t zotctl_terminal_pair(void) {
+    const char *pair = getenv("FIXTURE_TERMINALS");
+    if (!pair) return -1;
+    return !strcmp(pair, "both");
+}
 
 // This translation unit replaces the entire OS adapter in a temporary build.
 MOONBIT_FFI_EXPORT int32_t zotctl_fixture_identity(void) { return 731; }
@@ -30,6 +38,22 @@ MOONBIT_FFI_EXPORT int32_t zotctl_credential_clear(moonbit_bytes_t service,
     if (!strcmp((char *)account, "756e6b6e6f776e")) return -3;
     if (strlen((char *)account) == 512 || !strcmp((char *)account, "613a31")) return 0;
     return -1;
+}
+
+MOONBIT_FFI_EXPORT int32_t zotctl_credential_save(moonbit_bytes_t service,
+                                                moonbit_bytes_t account,
+                                                moonbit_bytes_t key) {
+    const char *expected = getenv("FIXTURE_REPLACE") ? "SyntheticSecond" : "SyntheticFirst";
+    int match = !strcmp((char *)key, expected);
+    int result = !match ? 0 : getenv("FIXTURE_FAIL") ? -1 :
+                 getenv("FIXTURE_UNKNOWN") ? -2 : getenv("FIXTURE_DUPLICATE") ? -3 : 1;
+    const char *path = marker((char *)account);
+    if (result == 1 && path && remove(path) && errno != ENOENT) result = 0;
+    FILE *log = fopen("comparisons", "ab");
+    if (!log) return 0;
+    fprintf(log, "%d:%d\n", match, result);
+    fclose(log);
+    return record("stores", service, account) ? result : 0;
 }
 
 MOONBIT_FFI_EXPORT int32_t zotctl_credential_status(moonbit_bytes_t service,
