@@ -561,13 +561,7 @@ async fn read_group_library(client : @sdk.Client) -> @sdk.Group {
 }
 ```
 
-Group library handles currently support metadata only. `items()` and `notes()`
-can be obtained without contacting Zotero, but group item reads, exports, note
-previews, and write submissions fail locally with `InputError`. A rejected
-submission does not spend a grant. None of these calls fall back to the
-personal library, and there is no group CLI command.
-
-Either detail response must match the requested ID and report the same sync
+Either metadata detail response must match the requested ID and report the same sync
 metadata version in its JSON and `Last-Modified-Version` header. As with
 listing, this is not a library version, a write condition, or proof of
 permissions. A detectable instance mismatch is `InstanceChanged`; otherwise
@@ -575,8 +569,51 @@ HTTP 404 is `HttpError` with status 404, not `NotFound`. A 404 without a
 response instance header proves neither which instance answered nor that the
 group is absent from the intended instance.
 
+### Read and revalidate one group item
+
+Use `client.group_library(id).items().get(key)` directly; you don't need to
+read group metadata first. The item identifies its source with `server_id`
+and `library` (`Group(id)` for a group, `Personal` for the personal library).
+The same key can refer to different items in different libraries.
+
+```moonbit
+async fn read_group_item(client : @sdk.Client) -> Unit {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let items = client.group_library(id).items()
+  let cached = items.get(@sdk.ItemKey::parse("ABCD2345"))
+  let current = if cached.version.0 == 0L {
+    cached
+  } else {
+    match items.get_if_modified(cached.key, cached) {
+      NotModified => cached // HTTP 304: keep the cached item
+      Modified(item) => item
+    }
+  }
+  match current.library {
+    Group(group) => println("\{current.server_id.0} / group \{group.0}: \{current.key.0}")
+    Personal => fail("expected a group item")
+  }
+}
+```
+
+Revalidation checks the key and object version first: a different key or a
+nonpositive version returns `InputError`. A different library then returns
+`LibraryMismatch`. Neither check contacts Zotero. The instance is checked
+last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
+the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
+`Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
+is `LIBRARY_MISMATCH` (exit 2); the CLI still has no group selection support.
+
+A group item detail 404 returns `NotFound` with the requested key; it does not
+distinguish a missing group from a missing item. Without a response instance
+header, a 404 is not proof of which instance answered. Neither read falls
+back to the personal library. Group item lists, multi-key reads, search,
+exports, previews, and write submissions remain unsupported (`InputError`).
+A rejected submission does not spend a grant.
+
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for list, detail by ID, and group library metadata against a synthetic loopback service:
+for group metadata, single-item reads and conditional 304 against a synthetic
+loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

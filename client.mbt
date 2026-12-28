@@ -120,6 +120,7 @@ pub enum Reason {
   InvalidResponse
   UnsupportedVersion
   InstanceChanged
+  LibraryMismatch
   Connection
   Timeout
 }

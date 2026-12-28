@@ -7,7 +7,7 @@ async fn page(
 ) -> Json {
   let p = items.search(@sdk.ItemQuery::new(author~, year~), limit=1, start~)
   let data = p.entries.map(item => {
-    guard item.library is Personal
+    guard item.library is Personal else { fail("expected a personal item") }
     item.raw
   })
   {

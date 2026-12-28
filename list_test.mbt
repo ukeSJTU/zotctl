@@ -382,3 +382,20 @@ async test "Z017 beyond last page retains library version and total" {
     assert_eq(p.total, 4)
   })
 }
+
+///|
+async test "Z017 personal list rejects an otherwise valid group item" {
+  let raw = @json.parse(item_detail_body("group", "7", "7", "Group book"))
+  with_items(
+    (req, conn) => {
+      assert_true(req.path.has_prefix("/api/users/0/items?"))
+      page(conn, [raw], 1)
+    },
+    (items, requests) => {
+      let f = expect_failure(() => ignore(items.list(limit=1)))
+      assert_true(f.reason is InvalidResponse && f.http_status == Some(200))
+      assert_eq(f.operation, "items.list")
+      assert_eq(requests.length(), 2)
+    },
+  )
+}

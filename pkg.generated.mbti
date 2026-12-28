@@ -201,6 +201,7 @@ pub fn Library::notes(Self) -> Notes
 
 pub enum LibraryId {
   Personal
+  Group(GroupId)
 }
 
 pub struct LibraryVersion(Int64)
@@ -302,6 +303,7 @@ pub enum Reason {
   InvalidResponse
   UnsupportedVersion
   InstanceChanged
+  LibraryMismatch
   Connection
   Timeout
 }

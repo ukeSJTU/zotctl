@@ -12,15 +12,6 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Items::get is rejected before discovery" {
-  with_group_content((_, group, requests) => {
-    let key = @zotctl.ItemKey::parse("ABCD2345")
-    expect_library_input("items.get", () => ignore(group.items().get(key)))
-    assert_true(requests.is_empty())
-  })
-}
-
-///|
 async test "group Items::get_many is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())
@@ -167,9 +158,12 @@ async fn with_cached_personal_items(
 ///|
 async test "group Items::get_if_modified rejects a valid same-instance personal cache" {
   with_cached_personal_items((items, cached, _, requests) => {
-    expect_library_input("items.get_if_modified", () => {
+    let failure = expect_failure(() => {
       ignore(items.get_if_modified(cached.key, cached))
     })
+    assert_true(failure.reason is LibraryMismatch)
+    assert_eq(failure.operation, "items.get_if_modified")
+    assert_true(failure.http_status is None && failure.item_key is None)
     assert_true(requests.is_empty())
   })
 }

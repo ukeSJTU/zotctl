@@ -276,6 +276,8 @@ async fn report_failure(
 fn failure_label(f : @sdk.Failure) -> (String, String, Int32) {
   match f.reason {
     InputError => ("INVALID_INPUT", "Invalid input", 2)
+    LibraryMismatch =>
+      ("LIBRARY_MISMATCH", "Cached item belongs to a different library", 2)
     InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
     NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
     Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)

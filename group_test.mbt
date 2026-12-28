@@ -28,6 +28,7 @@ async fn with_groups(
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (@zotctl.Client, Array[@http.RequestHeader]) -> Unit,
   root~ : Int32 = 200,
+  instance~ : String = "groups-fixture",
   server? : @http.Server,
 ) -> Unit {
   let server = match server {
@@ -44,7 +45,7 @@ async fn with_groups(
             "X-Zotero-Version": "10.0.11",
             "Zotero-API-Version": "3",
             "Zotero-Schema-Version": "44",
-            "Zotero-Server-ID": "groups-fixture",
+            "Zotero-Server-ID": instance,
           })
         } else {
           respond(req, conn)

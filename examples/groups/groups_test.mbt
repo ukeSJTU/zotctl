@@ -129,3 +129,44 @@ async test "independent Native SDK consumer reads metadata from a group library"
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer reads and revalidates a group item" {
+  with_group_example(
+    "group-item-example",
+    (req, conn) => {
+      assert_eq(req.path, "/api/groups/9007199254740993/items/ABCD2345")
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      match req.headers.get("If-Modified-Since-Version") {
+        None => {
+          conn.send_response(200, "OK", extra_headers={
+            "Last-Modified-Version": "9007199254740995",
+          })
+          let body =
+            #|{"key":"ABCD2345","version":9007199254740995,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"book","title":"Sample group book"}}
+          conn.text.write(body)
+        }
+        Some("9007199254740995") => conn.send_response(304, "Not Modified")
+        Some(_) => fail("unexpected cached version")
+      }
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let key = @sdk.ItemKey::parse("ABCD2345")
+      let items : @sdk.Items = client.group_library(id).items()
+      assert_true(paths.is_empty())
+      let cached : @sdk.Item = items.get(key)
+      let library : @sdk.LibraryId = cached.library
+      assert_true(library is Group(group) && group.0 == id.0)
+      assert_eq(cached.server_id.0, "group-item-example")
+      assert_true(
+        cached.data is Bibliography(book) && book.title == "Sample group book",
+      )
+      assert_true(items.get_if_modified(key, cached) is NotModified)
+      assert_eq(paths, [
+        "/api/", "/api/groups/9007199254740993/items/ABCD2345", "/api/groups/9007199254740993/items/ABCD2345",
+      ])
+    },
+  )
+}

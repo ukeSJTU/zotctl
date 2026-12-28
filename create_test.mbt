@@ -275,6 +275,8 @@ async test "create op preserves explicit batch and request failures" {
 ///|
 async test "create op never confirms contradictory or reflected success" {
   let valid = created_document().stringify()
+  let user_library = "\"library\":{\"type\":\"user\",\"id\":0}"
+  let group_library = "\"library\":{\"type\":\"group\",\"id\":7}"
   for
     (before, after) in [
       ("EFGH2345", "ABCD6789"),
@@ -282,7 +284,7 @@ async test "create op never confirms contradictory or reflected success" {
       ("\"note\":\"normalized\"", "\"note\":false"),
       ("\"note\":\"normalized\"", "\"note\":\"N\",\"deleted\":true"),
       ("\"note\":\"normalized\"", "\"note\":\"N\",\"parentItem\":\"ABCD2345\""),
-      ("\"user\"", "\"group\""),
+      (user_library, group_library),
       ("\"0\"", "\"1\""),
       ("\"version\":7", "\"version\":7,\"version\":8"),
       ("\"failed\":{}", "\"failed\":{\"0\":{}}"),
@@ -311,6 +313,10 @@ async test "create op never confirms contradictory or reflected success" {
         assert_eq(info.failure.http_status, Some(200))
         assert_eq(info.failure.operation, "items.create")
         assert_false(info.response_keys.iter().any(k => k.0 == "ABCD6789"))
+        if after == group_library {
+          assert_true(valid.contains(user_library))
+          assert_eq(info.response_keys.map(k => k.0), ["EFGH2345"])
+        }
         if after == "\"other\"" {
           assert_eq(info.response_keys.map(k => k.0), ["EFGH2345"])
           info.response_keys.clear()
@@ -345,6 +351,7 @@ async test "create op reconciles only same parent and content without inferring 
   for
     mode in [
       "complete", "error", "changed", "empty", "single", "none", "total", "anonymous",
+      "group",
     ] {
     create_service(
       conn => {
@@ -426,6 +433,12 @@ async test "create op reconciles only same parent and content without inferring 
           []
         } else if first {
           [candidate("AAAA2345")]
+        } else if mode == "group" {
+          assert_true(req.path.contains("start=1"))
+          let matching = candidate("BBBB2345")
+          guard matching is Object(fields) else { fail("candidate fixture") }
+          fields["library"] = { "type": "group", "id": 7 }
+          [matching]
         } else {
           assert_true(req.path.contains("start=1"))
           [

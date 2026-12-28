@@ -27,6 +27,7 @@ pub struct ObjectVersion(Int64)
 ///|
 pub enum LibraryId {
   Personal
+  Group(GroupId)
 }
 
 ///|
@@ -54,7 +55,7 @@ pub fn Client::personal_library(self : Client) -> Library {
 
 ///|
 /// Obtain an item handle without connecting, sharing the client's binding.
-/// Group item reads, exports, previews, and submissions are not supported.
+/// On a group library, only `get` and `get_if_modified` are supported.
 ///
 /// ```mbt check
 /// test {
@@ -77,6 +78,14 @@ pub struct Item {
 }
 
 ///|
+fn Library::target_id(self : Library) -> LibraryId {
+  match self.group_id {
+    None => Personal
+    Some(group) => Group(group)
+  }
+}
+
+///|
 fn Library::require_personal(
   self : Library,
   operation : String,
@@ -85,18 +94,25 @@ fn Library::require_personal(
 }
 
 ///|
-/// Read one personal item. This example prepares a deferred read.
+/// Read one item from the selected personal or group library. No other library
+/// is queried. A group `NotFound` (404) cannot distinguish a missing group from
+/// a missing item; without a response instance header, a 404 does not prove
+/// which instance answered. This example prepares a deferred read.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let id = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(id).items()
 ///   let key = @zotctl.ItemKey::parse("ABCD2345")
-///   let read : async () -> @zotctl.Item = () => items.get(key)
+///   let read : async () -> @zotctl.GroupId = () => {
+///     let item = items.get(key)
+///     guard item.library is Group(group) else { fail("expected a group item") }
+///     group
+///   }
 ///   ignore(read)
 /// }
 /// ```
 pub async fn Items::get(self : Items, key : ItemKey) -> Item {
-  self.library.require_personal(GET_ITEM)
   self.get_detail(key, require_instance_on_success=false)
 }
 
@@ -120,13 +136,21 @@ pub enum ConditionalRead[T] {
 }
 
 ///|
-/// Prepare a revalidation using the cached item's identity and version.
+/// Revalidate a cached item. A different key or nonpositive object version
+/// returns `InputError` first. A different library then returns
+/// `LibraryMismatch`; neither error sends a request. Only after those checks
+/// does a different instance return `InstanceChanged`. HTTP 304 returns
+/// `NotModified` without decoding a body.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
-///   let check : async (@zotctl.Item) -> @zotctl.ConditionalRead[@zotctl.Item] = cached => {
-///     items.get_if_modified(cached.key, cached)
+///   let id = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(id).items()
+///   let check : async (@zotctl.Item) -> @zotctl.Item = cached => {
+///     match items.get_if_modified(cached.key, cached) {
+///       NotModified => cached
+///       Modified(item) => item
+///     }
 ///   }
 ///   ignore(check)
 /// }
@@ -136,9 +160,16 @@ pub async fn Items::get_if_modified(
   key : ItemKey,
   cached : Item,
 ) -> ConditionalRead[Item] {
-  self.library.require_personal(CHECK_ITEM)
   guard key.0 == cached.key.0 && cached.version.0 > 0 else {
     raise diagnostic(InputError, operation=CHECK_ITEM)
+  }
+  let same_library = match (self.library.target_id(), cached.library) {
+    (Personal, Personal) => true
+    (Group(target), Group(source)) => target.0 == source.0
+    _ => false
+  }
+  guard same_library else {
+    raise diagnostic(LibraryMismatch, operation=CHECK_ITEM)
   }
   self.read_detail(key, Some(cached), CHECK_ITEM)
 }
@@ -181,8 +212,13 @@ async fn Items::read_detail(
     }
     headers["If-Modified-Since-Version"] = item.version.0.to_string()
   }
+  let library = self.library.target_id()
+  let path = match library {
+    Personal => "users/0"
+    Group(group) => "groups/\{group.0}"
+  }
   let reply = client.read({
-    url: client.url + "users/0/items/" + key.0,
+    url: client.url + path + "/items/" + key.0,
     operation,
     headers,
     require_instance_on_success,
@@ -221,6 +257,7 @@ async fn Items::read_detail(
         preserve_number_repr=true,
       ),
       id,
+      library~,
     )
     guard item.key.0 == key.0 && item.version.0 == version else {
       fail("inconsistent identity")
@@ -239,18 +276,26 @@ fn nonnegative(value : Json) -> Int64 raise {
 }
 
 ///|
-fn decode_item(raw : Json, id : ServerId) -> Item raise {
+fn decode_item(
+  raw : Json,
+  id : ServerId,
+  library~ : LibraryId = Personal,
+) -> Item raise {
   guard raw
     is {
       "key": String(k),
       "version": v,
-      "library": { "type": "user", "id": user, .. },
+      "library": { "type": String(kind), "id": library_id, .. },
       "data": Object(fields),
       ..
     } else {
     fail("invalid item")
   }
-  ignore(nonnegative(user))
+  match library {
+    Personal if kind == "user" => ignore(nonnegative(library_id))
+    Group(group) if kind == "group" && nonnegative(library_id) == group.0 => ()
+    _ => fail("invalid item library")
+  }
   let version = nonnegative(v)
   let key = ItemKey::parse(k)
   if fields.get("key") is Some(nested) && nested != Json::string(k) {
@@ -267,7 +312,7 @@ fn decode_item(raw : Json, id : ServerId) -> Item raise {
     key,
     item_type,
     data: classify(item_type, fields),
-    library: Personal,
+    library,
     server_id: id,
     version: ObjectVersion(version),
     raw,
