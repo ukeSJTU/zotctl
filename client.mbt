@@ -34,6 +34,7 @@ struct Client {
   now_ms : () -> Int64
   wait : async (Int32) -> Unit noraise
   send : async (Request, Int32) -> Reply
+  open_creation : async (String, Request) -> CreationWire
   send_auth : async (Request, Bytes, Int32) -> Reply
 }
 
@@ -99,6 +100,7 @@ pub enum Reason {
   ApiDisabled
   AuthRequired
   AuthDenied
+  ReadOnly
   HttpError
   InvalidResponse
   UnsupportedVersion
@@ -206,6 +208,7 @@ pub fn Client::new(
     timeout: timeout_ms,
     send: get,
     send_auth: post_authorization,
+    open_creation,
     service,
     cooldowns: deadlines,
     now_ms: () => @env.now().reinterpret_as_int64(),

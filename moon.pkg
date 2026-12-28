@@ -1,6 +1,7 @@
 import {
   "ukeSJTU/zotctl/internal/credential",
   "moonbitlang/core/env",
+  "moonbitlang/core/random",
   "moonbitlang/core/json",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/string",

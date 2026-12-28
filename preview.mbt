@@ -49,7 +49,15 @@ pub async fn Items::preview_create(
   self : Items,
   draft : NewItem,
 ) -> CreatePreview {
-  let info = self.0.server_info()
+  self.preview_target(draft, self.0.server_info())
+}
+
+///|
+async fn Items::preview_target(
+  self : Items,
+  draft : NewItem,
+  info : ServerInfo,
+) -> CreatePreview {
   let parent_version = match draft.parent {
     Some(key) => Some(self.get(key).note_parent_version())
     None => None

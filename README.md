@@ -171,6 +171,29 @@ It never requests authorization or writes. Check the target again before
 submitting. JSON reports `meta.dry_run`, the intended `data.after`, and
 the observed `data.parent_version` (null for standalone notes).
 
+## Submit one note with the SDK
+
+Use only a trusted, controlled local endpoint. Prepare a draft, check
+`items.preview_create(draft)`, and explicitly obtain permission with
+`client.authorize(app_name)`. Then keep the operation returned by
+`items.create(draft)` and call `op.submit(grant)`. This last call **writes**.
+It rechecks the instance and parent, but a check cannot prevent a change
+between discovery and delivery. Permission is scoped to the service and
+instance. A single-use grant is not reused after a possible dispatch.
+
+- `Created(key, version)` reports the new object's identity, not a read-back.
+- `Failed(code)` is the service's per-item failure, not proof of rollback.
+- A request rejection raises a client error and records `Rejected`.
+- `Unknown` retains response keys separately from matching notes found
+  during a read-only scan. Even one exact match does not prove authorship.
+  Check `checked_complete` before interpreting an empty scan.
+
+After cancellation or an error, inspect `op.outcome()`. Only an operation
+that finished without dispatch (`None`) can be submitted again. Never
+blindly start a new operation: it uses a new write token. The SDK does
+not persist operations. Run the synthetic example in
+`examples/writing/preview/create_test.mbt` with the preview tests above.
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears

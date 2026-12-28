@@ -6,6 +6,8 @@ pub struct Authorization {
   server_id : ServerId
   remember : Bool
   priv key : String
+  priv service : String
+  priv used : Ref[Bool]
 }
 
 ///|
@@ -183,7 +185,13 @@ pub async fn Client::authorize(
     !(json is { "denied": True, .. }) else {
     raise invalid
   }
-  let grant : Authorization = { server_id, remember: reusable is True, key, }
+  let grant : Authorization = {
+    server_id,
+    remember: reusable is True,
+    key,
+    service: self.service,
+    used: Ref(false),
+  }
   guard !grant.key.is_empty() &&
     grant.key
     .iter()

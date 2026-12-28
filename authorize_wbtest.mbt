@@ -6,7 +6,7 @@ fn prompt_root(id : String) -> Reply {
 }
 
 ///|
-async fn expect_cancelled(task : @async.Task[Authorization]) -> Unit {
+async fn[T] expect_cancelled(task : @async.Task[T]) -> Unit {
   try task.wait() catch {
     @async.WaitedTaskAlreadyCancelled => ()
     e => raise e

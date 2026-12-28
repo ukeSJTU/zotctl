@@ -1,0 +1,163 @@
+///|
+/// Created carries the object key and version. Failed reports a per-item
+/// service code, not proof of rollback. A request rejection also throws.
+/// Unknown never establishes whether this operation created a note.
+pub enum CreateOutcome {
+  Created(ItemKey, ObjectVersion)
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedCreate)
+}
+
+///|
+struct CreateOperation {
+  items : Items
+  draft : NewItem
+  token : String
+  mut result : CreateOutcome?
+  mut running : Bool
+}
+
+///|
+/// Prepare a single logical note creation. Does not access Zotero.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let op = items.create(@zotctl.NewItem::note(Text("Example")))
+///   assert_true(op.outcome() is None)
+/// }
+/// ```
+pub fn Items::create(self : Items, draft : NewItem) -> CreateOperation {
+  let token = StringBuilder()
+  for _ in 0..<16 {
+    token.write_string(@random.int32(limit=256).to_byte().to_hex())
+  }
+  {
+    items: self,
+    draft,
+    token: token.to_string(),
+    result: None,
+    running: false,
+  }
+}
+
+///|
+/// Inspect a dispatch, including after cancellation. None means not yet
+/// dispatched. Wait for any active submit to finish before trying again.
+///
+/// ```mbt check
+/// test {
+///   let inspect : (@zotctl.CreateOperation) -> @zotctl.CreateOutcome? = op => {
+///     op.outcome()
+///   }
+///   ignore(inspect)
+/// }
+/// ```
+pub fn CreateOperation::outcome(self : CreateOperation) -> CreateOutcome? {
+  match self.result {
+    Some(Unknown(u)) =>
+      Some(
+        Unknown({
+          ..u,
+          response_keys: u.response_keys.copy(),
+          candidates: u.candidates.copy(),
+        }),
+      )
+    other => other
+  }
+}
+
+///|
+/// Recheck the target and submit once, with explicit local permission.
+/// Inspect outcome after cancellation. Do not recreate an unknown write.
+///
+/// ```mbt check
+/// test {
+///   let send : async (@zotctl.CreateOperation, @zotctl.Authorization) -> @zotctl.CreateOutcome = (
+///     op,
+///     grant,
+///   ) => op.submit(grant)
+///   ignore(send)
+/// }
+/// ```
+pub async fn CreateOperation::submit(
+  self : CreateOperation,
+  grant : Authorization,
+) -> CreateOutcome {
+  let client = self.items.0
+  guard !self.running && self.result is None else {
+    raise diagnostic(InputError, operation="items.create")
+  }
+  self.running = true
+  defer {
+    self.running = false
+  }
+  guard client.service == grant.service else {
+    raise diagnostic(InstanceChanged, operation="items.create")
+  }
+  guard !grant.used.val else {
+    raise diagnostic(AuthRequired, operation="items.create")
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = {
+    "Zotero-Server-ID": grant.server_id.0,
+    "Zotero-API-Version": "3",
+  }
+  let data : Json = [self.draft.to_json()]
+  let payload = @utf8.encode(data.stringify())
+  headers["Content-Type"] = "application/json"
+  headers["Content-Length"] = payload.length().to_string()
+  headers["Zotero-API-Key"] = grant.key
+  headers["Zotero-Write-Token"] = self.token
+  let req : Request = {
+    url: client.url + "users/0/items",
+    operation: "items.create",
+    headers,
+  }
+  let before = async fn() -> Unit {
+    // Never wait for a read, including its cooldown, with the submission
+    // gate held. Discard the check if a new submitter has taken the gate.
+    serialize_submission(grant.server_id, () => ())
+    guard !grant.used.val else {
+      raise diagnostic(AuthRequired, operation=req.operation)
+    }
+  }
+  client.dispatch(req, None, before~, () => {
+    let info = client.server_info()
+    guard info.server_id.0 == grant.server_id.0 else {
+      raise diagnostic(InstanceChanged, operation=req.operation)
+    }
+    let mut waited = false
+    let observed = {
+      ..client,
+      wait: ms => {
+        waited = true
+        (client.wait)(ms)
+      },
+    }
+    let plan = Items(observed).preview_target(self.draft, info)
+    if waited {
+      ignore(client.server_info())
+    }
+    if submissions.contains(grant.server_id.0) || client.remaining() > 0 {
+      return None
+    }
+    serialize_submission(grant.server_id, () => {
+      guard !grant.used.val else {
+        raise diagnostic(AuthRequired, operation=req.operation)
+      }
+      self.send(plan, grant, req, payload)
+      if self.result is None {
+        None
+      } else {
+        Some(())
+      }
+    })
+  })
+  if self.result is Some(Unknown(u)) && u.failure.reason != InstanceChanged {
+    self.reconcile(u, grant) catch {
+      e => if @async.is_being_cancelled() { raise e }
+    }
+  }
+  self.outcome().unwrap()
+}

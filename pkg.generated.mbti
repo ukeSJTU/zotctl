@@ -57,6 +57,17 @@ pub enum ConditionalRead[T] {
   NotModified
 }
 
+type CreateOperation
+pub fn CreateOperation::outcome(Self) -> CreateOutcome?
+pub async fn CreateOperation::submit(Self, Authorization) -> CreateOutcome
+
+pub enum CreateOutcome {
+  Created(ItemKey, ObjectVersion)
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedCreate)
+}
+
 pub struct CreatePreview {
   server_id : ServerId
   library : LibraryId
@@ -137,6 +148,7 @@ pub(all) struct ItemQuery {
 pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
 
 type Items
+pub fn Items::create(Self, NewItem) -> CreateOperation
 pub async fn Items::export_items(Self, Array[ItemKey], ExportFormat) -> String
 pub async fn Items::export_keys(Self, Array[String], ExportFormat) -> String
 pub async fn Items::get(Self, ItemKey) -> Item
@@ -206,6 +218,7 @@ pub enum Reason {
   ApiDisabled
   AuthRequired
   AuthDenied
+  ReadOnly
   HttpError
   InvalidResponse
   UnsupportedVersion
@@ -227,6 +240,18 @@ pub struct ServerInfo {
   api_version : Int32
   zotero_schema_version : Int32
   server_id : ServerId
+}
+
+pub struct UnconfirmedCreate {
+  server_id : ServerId
+  library : LibraryId
+  index : Int32
+  parent : ItemKey?
+  parent_version : ObjectVersion?
+  failure : Failure
+  response_keys : Array[ItemKey]
+  candidates : Array[ItemKey]
+  checked_complete : Bool
 }
 
 // Type aliases

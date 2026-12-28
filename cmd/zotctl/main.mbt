@@ -243,6 +243,7 @@ async fn report_failure(
     Timeout => ("TIMEOUT", "Zotero request timed out", 1)
     ApiDisabled =>
       ("API_DISABLED", "Enable the local API in Zotero settings", 1)
+    ReadOnly => ("READ_ONLY", "Library is read-only", 3)
     AuthDenied => ("AUTH_DENIED", "Authorization denied", 3)
     AuthRequired => ("AUTH_REQUIRED", "Authorization required", 3)
     UnsupportedVersion =>

@@ -4,13 +4,17 @@ let deadlines : Map[String, BigInt] = Map([])
 ///|
 // The attempt returns None if a response extended the cooldown while
 // acquiring a read slot or submission lock. Wait outside both gates.
-async fn Client::dispatch(
+async fn[T] Client::dispatch(
   self : Client,
   req : Request,
   status : Int32?,
-  attempt : async () -> Reply?,
-) -> Reply {
+  attempt : async () -> T?,
+  before? : async () -> Unit,
+) -> T {
   for spent = 0 {
+    if before is Some(check) {
+      check()
+    }
     let ms = self.remaining()
     if ms == 0 {
       if attempt() is Some(reply) {
