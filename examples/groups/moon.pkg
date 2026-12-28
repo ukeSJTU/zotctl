@@ -1,0 +1,12 @@
+import {
+  "ukeSJTU/zotctl" @sdk,
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+} for "test"
+
+supported_targets = "+native"
+
+options(
+  "allow-experimental-packages": true,
+)

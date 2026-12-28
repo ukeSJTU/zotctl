@@ -504,6 +504,44 @@ fn main {
 }
 ```
 
+## Read local groups from the SDK
+
+`Client::list_groups` reads one page on Zotero 10 with API v3. It defaults to
+`start=0, limit=20`. Reuse the same client and pass `next_start` to request
+another page. The SDK does not follow response links or scan automatically.
+Offset pagination is not a snapshot: edits between requests can repeat or skip
+groups. An empty page is valid; a malformed page returns an error, not partial
+results.
+
+```moonbit
+async fn read_groups(client : @sdk.Client) -> Unit {
+  let page = client.list_groups(limit=10)
+  for group in page.entries {
+    let id : @sdk.GroupId = group.id
+    println("\{group.server_id.0} / \{id.0}: \{group.name}")
+  }
+  if page.next_start is Some(start) {
+    let next = client.list_groups(start~, limit=10)
+    println("Next page has \{next.entries.length()} groups")
+  }
+}
+```
+
+Names are not unique. `GroupId::parse` accepts canonical positive decimal IDs
+through the signed Int64 maximum. Each entry keeps its raw JSON and the bound
+server ID, even when the page omits the instance header. A different instance
+is an error. The read does not use credentials. A group's `version` tracks
+synced group metadata only: it is not a library version, does not indicate
+access permissions, and cannot be used as a write condition. Group listing has
+no `since` filter or conditional-read variant.
+
+Run the [independent Native SDK example](examples/groups/groups_test.mbt)
+against its synthetic loopback service from this checkout:
+
+```sh
+(cd examples/groups && moon test --target native --deny-warn .)
+```
+
 ## Read a personal library item
 
 Replace the sample key with an existing key. Keys have eight characters:

@@ -45,6 +45,7 @@ pub fn BibliographicData::year(Self) -> String?
 
 type Client
 pub async fn Client::authorize(Self, String) -> Authorization
+pub async fn Client::list_groups(Self, start? : Int32, limit? : Int32) -> GroupList
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
 pub async fn Client::schema(Self) -> Schema
@@ -122,6 +123,27 @@ pub struct Failure {
   http_status : Int32?
   retry_after_seconds : @bigint.BigInt?
 }
+
+pub struct Group {
+  server_id : ServerId
+  id : GroupId
+  version : GroupMetadataVersion
+  name : String
+  raw : @json.Json
+}
+
+pub struct GroupId(Int64)
+pub fn GroupId::parse(String) -> Self raise ClientError
+
+pub struct GroupList {
+  entries : Array[Group]
+  total : Int32
+  start : Int32
+  limit : Int32
+  next_start : Int32?
+}
+
+pub struct GroupMetadataVersion(Int64)
 
 pub struct Item {
   key : ItemKey
