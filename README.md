@@ -146,6 +146,13 @@ one process. Queueing and retry delays do not consume the per-attempt
 transport timeout. An authorization prompt does not occupy a read slot;
 its initial service discovery does.
 
+Within a process, clients sharing a local endpoint respect the longest
+active `Retry-After` from a 429, 502, 503 or 504, including authorization
+responses. Both reads and prompts wait before sending. A wait exceeding
+30 seconds for one dispatch fails with the remaining seconds instead.
+A blocked first attempt has no HTTP status. Decimal seconds and all three
+HTTP date formats are recognized. Cooldowns do not persist across CLI runs.
+
 ## Identify a local service
 
 Enable communication with other applications in Zotero's advanced settings.

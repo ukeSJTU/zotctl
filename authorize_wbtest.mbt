@@ -104,7 +104,8 @@ async test "Z008 cancelled active prompt releases the instance and HTTP date doe
   let mut calls = 0
   let client = {
     ..Client::new(),
-    now: () => 784111767L,
+    cooldowns: Map([]),
+    now_ms: () => 784111767000L,
     send: (_, _) => prompt_root("auth-active"),
     send_auth: (_, _, _) => {
       calls += 1

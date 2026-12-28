@@ -179,11 +179,17 @@ fn retry_fixture(
   status : Int32,
   header : String,
   waits : Array[Int32],
+  start~ : Int64 = 784111767000L,
 ) -> Client raise {
+  let mut now = start
   {
     ..Client::new(),
-    now: () => 784111767L,
-    wait: ms => waits.push(ms),
+    cooldowns: Map([]),
+    now_ms: () => now,
+    wait: ms => {
+      waits.push(ms)
+      now += ms.to_int64()
+    },
     send: (_, _) => {
       if waits.is_empty() {
         { status, headers: { "Retry-After": header }, body: b"", }
@@ -227,10 +233,12 @@ async test "Z001 Retry-After HTTP date uses UTC and rejects impossible dates" {
       ("Sat, 31 Dec 2016 23:58:60 GMT", 500),
     ] {
     let waits = []
-    let client = {
-      ..retry_fixture(429, header, waits),
-      now: () => if header.contains("2016") { 1483228790L } else { 784111767L },
-    }
+    let client = retry_fixture(
+      429,
+      header,
+      waits,
+      start=if header.contains("2016") { 1483228790000L } else { 784111767000L },
+    )
     assert_eq(client.server_info().api_version, 3)
     assert_eq(waits, [expected])
   }
@@ -253,9 +261,15 @@ async test "Z001 localhost transport connects by loopback IP without DNS" {
 ///|
 async test "Z001 long wait on last allowed response remains observable" {
   let waits = []
+  let mut now = 0L
   let client = {
     ..Client::new(),
-    wait: ms => waits.push(ms),
+    cooldowns: Map([]),
+    now_ms: () => now,
+    wait: ms => {
+      waits.push(ms)
+      now += ms.to_int64()
+    },
     send: (_, _) => {
       let delay = if waits.length() == 2 { "60" } else { "1" }
       { status: 429, headers: { "Retry-After": delay }, body: b"", }

@@ -160,9 +160,11 @@ async test "Z008 instance mismatch overrides success, denial and throttling" {
         assert_true(f.reason is InstanceChanged)
         assert_eq(f.http_status, Some(status))
         assert_eq(f.retry_after_seconds, None)
-        assert_eq(paths.length(), 2)
+        ignore(client.server_info())
+        assert_eq(paths.length(), 3)
       },
       status~,
+      retry="60",
       id=if status == 412 { "same" } else { "changed" },
     )
   }
@@ -214,7 +216,7 @@ async test "Z008 HTTP errors retain throttling without resubmitting or redirecti
         assert_eq(f.http_status, Some(status))
         assert_eq(
           f.retry_after_seconds,
-          if status == 429 {
+          if status is (429 | 502 | 503 | 504) {
             Some(17N)
           } else {
             None

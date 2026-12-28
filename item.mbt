@@ -158,7 +158,11 @@ async fn Items::read_detail(
     url: client.url + "users/0/items/" + key.0,
     operation,
     headers,
-  })
+  }) catch {
+    ClientError(f) if f.reason is HttpError =>
+      raise ClientError({ ..f, item_key: Some(key), })
+    e => raise e
+  }
   if reply.status == 304 {
     return NotModified
   }

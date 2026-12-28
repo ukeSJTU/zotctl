@@ -28,7 +28,9 @@ struct Client {
   mut instance : ServerId?
   url : String
   timeout : Int32
-  now : () -> Int64
+  service : String
+  cooldowns : Map[String, BigInt]
+  now_ms : () -> Int64
   wait : async (Int32) -> Unit noraise
   send : async (Request, Int32) -> Reply
   send_auth : async (Request, Bytes, Int32) -> Reply
@@ -123,11 +125,11 @@ fn decimal(s : StringView) -> Int32? {
 }
 
 ///|
-fn local_url(url : String) -> Bool {
-  guard url.strip_prefix("http://") is Some(rest) else { return false }
+fn local_service(url : String) -> String? {
+  guard url.strip_prefix("http://") is Some(rest) else { return None }
   let parts = rest.split("/").to_array()
   guard parts is ([authority, "api"] | [authority, "api", ""]) else {
-    return false
+    return None
   }
   let (host, port) = if authority.has_prefix("[::1]") {
     ("[::1]"[:], authority[5:])
@@ -135,23 +137,29 @@ fn local_url(url : String) -> Bool {
     let n = authority.find(":").unwrap_or(authority.length())
     (authority[:n], authority[n:])
   }
-  if !port.is_empty() {
+  let number = if !port.is_empty() {
     guard port.strip_prefix(":") is Some(s) &&
       decimal(s) is Some(p) &&
       p > 0 &&
       p <= 65535 else {
-      return false
+      return None
+    }
+    p
+  } else {
+    80
+  }
+  let host = if host == "localhost" { "127.0.0.1" } else { host.to_owned() }
+  if host != "[::1]" {
+    let octets = host.split(".").to_array()
+    guard octets.length() == 4 &&
+      octets[0] == "127" &&
+      octets
+      .iter()
+      .all(s => decimal(s) is Some(n) && n <= 255 && n.to_string()[:] == s) else {
+      return None
     }
   }
-  if host == "localhost" || host == "[::1]" {
-    return true
-  }
-  let octets = host.split(".").to_array()
-  octets.length() == 4 &&
-  octets[0] == "127" &&
-  octets
-  .iter()
-  .all(s => decimal(s) is Some(n) && n <= 255 && n.to_string()[:] == s)
+  Some("\{host}:\{number}")
 }
 
 ///|
@@ -167,7 +175,7 @@ pub fn Client::new(
   base_url~ : String = "http://localhost:23119/api/",
   timeout_ms~ : Int32 = 10000,
 ) -> Client raise ClientError {
-  guard timeout_ms > 0 && local_url(base_url) else {
+  guard timeout_ms > 0 && local_service(base_url) is Some(service) else {
     raise ClientError({
       operation: "new",
       item_key: None,
@@ -185,7 +193,9 @@ pub fn Client::new(
     timeout: timeout_ms,
     send: get,
     send_auth: post_authorization,
-    now: () => (@env.now() / 1000).reinterpret_as_int64(),
+    service,
+    cooldowns: deadlines,
+    now_ms: () => @env.now().reinterpret_as_int64(),
     wait: @async.sleep,
   }
 }
@@ -208,38 +218,29 @@ fn diagnostic(
 }
 
 ///|
-fn Client::retry_delay(self : Client, header : String?) -> BigInt? {
-  match header {
-    Some(s) if digits(s) =>
-      Some(@string.parse_bigint(s, radix=10)) catch {
-        _ => None
-      }
-    Some(s) => http_delay(s, (self.now)()).map(BigInt::from_int64)
-    None => None
-  }
-}
-
-///|
 let read_slots : @async.Semaphore = @async.Semaphore(4)
 
 ///|
-async fn Client::read_attempt(self : Client, req : Request) -> Reply {
+async fn Client::read_attempt(self : Client, req : Request) -> Reply? {
   read_slots.acquire()
   defer read_slots.release()
-  (self.send)(req, self.timeout)
+  if self.remaining() > 0 {
+    return None
+  }
+  Some((self.send)(req, self.timeout))
 }
 
 ///|
 async fn Client::read(self : Client, req : Request) -> Reply {
   let backoff = [500, 1000]
-  for attempt = 0 {
+  for attempt = 0, previous = None {
     let exhausted = attempt == backoff.length()
-    let r = self.read_attempt(req) catch {
+    let r = self.dispatch(req, previous, () => self.read_attempt(req)) catch {
       e => {
         if @async.is_being_cancelled() {
           raise e
         }
-        if e is ClientError({ reason: InstanceChanged, .. }) {
+        if e is ClientError({ reason: InstanceChanged | HttpError, .. }) {
           raise e
         }
         if exhausted {
@@ -249,14 +250,27 @@ async fn Client::read(self : Client, req : Request) -> Reply {
           raise diagnostic(transport_reason(e), operation=req.operation)
         }
         (self.wait)(backoff[attempt])
-        continue attempt + 1
+        let status = match e {
+          ClientError(f) => f.http_status
+          _ => None
+        }
+        continue attempt + 1, status
       }
     }
-    if !(r.status is (429 | 502 | 503 | 504)) {
+    if !retryable(r.status) {
       break r
     }
-    let seconds = self.retry_delay(r.headers.get("Retry-After"))
-    if seconds is Some(n) && n > 30 {
+    if self.instance is Some(id) &&
+      r.headers.get("Zotero-Server-ID") is Some(actual) &&
+      actual != id.0 {
+      raise diagnostic(
+        InstanceChanged,
+        status=r.status,
+        operation=req.operation,
+      )
+    }
+    let seconds = self.record_cooldown(r)
+    if exhausted || (seconds is Some(n) && n > 30) {
       raise diagnostic(
         HttpError,
         status=r.status,
@@ -264,16 +278,13 @@ async fn Client::read(self : Client, req : Request) -> Reply {
         operation=req.operation,
       )
     }
-    if exhausted {
-      break r
+    if seconds is None {
+      (self.wait)(backoff[attempt])
     }
-    (self.wait)(
-      match seconds {
-        Some(n) => n.to_int() * 1000
-        None => backoff[attempt]
-      },
-    )
-    continue attempt + 1
+    if seconds is Some(n) && n == 0 {
+      (self.wait)(0)
+    }
+    continue attempt + 1, Some(r.status)
   }
 }
 

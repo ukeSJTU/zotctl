@@ -119,8 +119,13 @@ pub async fn Client::authorize(
     headers,
     operation: "authorize",
   }
-  let response = serialize_submission(server_id, () => {
-    (self.send_auth)(request, payload, 120000)
+  let response = self.dispatch(request, None, () => {
+    serialize_submission(server_id, () => {
+      if self.remaining() > 0 {
+        return None
+      }
+      Some((self.send_auth)(request, payload, 120000))
+    })
   }) catch {
     e => raise prompt_failure(e, None)
   }
@@ -144,11 +149,7 @@ pub async fn Client::authorize(
       501 => UnsupportedVersion
       _ => HttpError
     }
-    let delay = if response.status == 429 {
-      self.retry_delay(response.headers.get("Retry-After"))
-    } else {
-      None
-    }
+    let delay = self.record_cooldown(response)
     raise diagnostic(
       reason,
       status=response.status,
