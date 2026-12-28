@@ -170,3 +170,45 @@ async test "independent Native SDK consumer reads and revalidates a group item" 
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer lists and revalidates a group top page" {
+  let route = "/api/groups/9007199254740993/items/top?start=0&limit=10&sort=dateModified&direction=desc"
+  with_group_example(
+    "group-page-example",
+    (req, conn) => {
+      assert_eq(req.path, route)
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      match req.headers.get("If-Modified-Since-Version") {
+        None => {
+          conn.send_response(200, "OK", extra_headers={
+            "Last-Modified-Version": "9007199254740997",
+            "Total-Results": "1",
+          })
+          let body =
+            #|[{"key":"FILE2345","version":2,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"attachment"}}]
+          conn.text.write(body)
+        }
+        Some("9007199254740997") => conn.send_response(304, "Not Modified")
+        Some(_) => fail("expected the cached library version")
+      }
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let items = client.group_library(id).items()
+      let cached : @sdk.Page[@sdk.Item] = items.list(top=true, limit=10)
+      assert_eq(cached.server_id.0, "group-page-example")
+      assert_eq(cached.version.0, 9007199254740997L)
+      guard cached.entries is [{ library: Group(group), data: Attachment, .. }] else {
+        fail("expected an independent group attachment")
+      }
+      assert_eq(group.0, id.0)
+      assert_true(cached.next_start is None)
+      assert_true(
+        items.list_if_modified(cached, top=true, limit=10) is NotModified,
+      )
+      assert_eq(paths, ["/api/", route, route])
+    },
+  )
+}

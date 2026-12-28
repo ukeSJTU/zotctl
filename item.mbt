@@ -55,7 +55,8 @@ pub fn Client::personal_library(self : Client) -> Library {
 
 ///|
 /// Obtain an item handle without connecting, sharing the client's binding.
-/// On a group library, only `get` and `get_if_modified` are supported.
+/// Group libraries support `get`, `get_if_modified`, `list`, and
+/// `list_if_modified`.
 ///
 /// ```mbt check
 /// test {
@@ -82,6 +83,23 @@ fn Library::target_id(self : Library) -> LibraryId {
   match self.group_id {
     None => Personal
     Some(group) => Group(group)
+  }
+}
+
+///|
+fn LibraryId::same_library(self : LibraryId, other : LibraryId) -> Bool {
+  match (self, other) {
+    (Personal, Personal) => true
+    (Group(target), Group(source)) => target.0 == source.0
+    _ => false
+  }
+}
+
+///|
+fn LibraryId::api_path(self : LibraryId) -> String {
+  match self {
+    Personal => "users/0"
+    Group(group) => "groups/\{group.0}"
   }
 }
 
@@ -163,12 +181,7 @@ pub async fn Items::get_if_modified(
   guard key.0 == cached.key.0 && cached.version.0 > 0 else {
     raise diagnostic(InputError, operation=CHECK_ITEM)
   }
-  let same_library = match (self.library.target_id(), cached.library) {
-    (Personal, Personal) => true
-    (Group(target), Group(source)) => target.0 == source.0
-    _ => false
-  }
-  guard same_library else {
+  guard self.library.target_id().same_library(cached.library) else {
     raise diagnostic(LibraryMismatch, operation=CHECK_ITEM)
   }
   self.read_detail(key, Some(cached), CHECK_ITEM)
@@ -213,12 +226,8 @@ async fn Items::read_detail(
     headers["If-Modified-Since-Version"] = item.version.0.to_string()
   }
   let library = self.library.target_id()
-  let path = match library {
-    Personal => "users/0"
-    Group(group) => "groups/\{group.0}"
-  }
   let reply = client.read({
-    url: client.url + path + "/items/" + key.0,
+    url: client.url + library.api_path() + "/items/" + key.0,
     operation,
     headers,
     require_instance_on_success,

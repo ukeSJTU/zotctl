@@ -607,13 +607,52 @@ is `LIBRARY_MISMATCH` (exit 2); the CLI still has no group selection support.
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
 header, a 404 is not proof of which instance answered. Neither read falls
-back to the personal library. Group item lists, multi-key reads, search,
-exports, previews, and write submissions remain unsupported (`InputError`).
-A rejected submission does not spend a grant.
+back to the personal library.
+
+### List group items and revalidate a page
+
+Use `items.list()` for a raw group item page or `items.list(top=true)` for
+only the top-level route. Raw pages keep the server order and duplicate
+entries; `top` still includes independent attachments. Each entry identifies
+its group and instance. `since` filters changed objects, not deletions; a 200
+empty page is a valid result with its own library version. Use `all=true` to
+keep the first occurrence of each key across pages. This is not a snapshot:
+concurrent changes can skip items, and a changed page version adds the
+`LIBRARY_CHANGED` warning. The aggregate is not a reusable page cache.
+
+```moonbit
+async fn check_group_page(client : @sdk.Client) -> @sdk.Page[@sdk.Item] {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let items = client.group_library(id).items()
+  let cached = items.list(top=true, limit=10)
+  if cached.version.0 <= 0L {
+    return cached
+  }
+  match items.list_if_modified(cached, top=true, limit=10) {
+    NotModified => cached
+    Modified(page) => page
+  }
+}
+```
+
+Revalidation uses a positive **library** version from one raw page, not an
+object or group metadata version. Reuse the same instance, library, and query:
+`top`, `since` (omitted is different from `0`), keyword, sort, effective
+sort direction, start, and limit. Empty pages retain this identity, and changing
+`entries` cannot change it. Bad options or an unsuitable cache raise
+`InputError` before a wrong library raises `LibraryMismatch`. Both checks are
+local. The instance is checked last; an unbound client must discover it first.
+Only HTTP 304 means `NotModified`; a 200 page can still be empty. A list 404
+is `HttpError`, not proof that the group is missing. Neither list method reads
+group metadata first or falls back to the personal library.
+
+Group multi-key reads, search, exports, previews, and write submissions remain
+unsupported (`InputError`). A rejected submission does not spend a grant. Group
+selection remains SDK-only.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for group metadata, single-item reads and conditional 304 against a synthetic
-loopback service:
+for group metadata, single-item reads, and top-level pages with conditional
+304 against a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

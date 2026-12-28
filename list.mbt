@@ -16,8 +16,16 @@ fn Reply::require_collection_success(
 }
 
 ///|
+priv struct ItemPageIdentity {
+  // Keep the normalized, library-relative path separate to check options first.
+  query_path : String
+  library : LibraryId
+}
+
+///|
 fn decode_page(
-  path : String,
+  query_path : String,
+  library : LibraryId,
   reply : Reply,
   id : ServerId,
   offset : Int32,
@@ -49,7 +57,7 @@ fn decode_page(
     (
       total,
       @string.parse_int64(v, radix=10),
-      values.map(raw => decode_item(raw, id)),
+      values.map(raw => decode_item(raw, id, library~)),
     )
   } catch {
     _ => raise diagnostic(InvalidResponse, operation~, status=200)
@@ -60,7 +68,7 @@ fn decode_page(
   }
   let next = offset + values.length()
   {
-    identity: Some(path),
+    identity: Some({ query_path, library, }),
     entries: values,
     total,
     next_start: if next < total {
@@ -78,7 +86,7 @@ fn decode_page(
 }
 
 ///|
-fn ItemQuery::path(
+fn ItemQuery::page_path(
   self : ItemQuery,
   top : Bool,
   start : Int32,
@@ -93,7 +101,7 @@ fn ItemQuery::path(
       "asc"
     },
   )
-  let base = "users/0/\{scope}?start=\{start}&limit=\{limit}&sort=\{self.sort}&direction=\{direction}"
+  let base = "\{scope}?start=\{start}&limit=\{limit}&sort=\{self.sort}&direction=\{direction}"
   let base = if since is Some(n) { base + "&since=\{n}" } else { base }
   if self.keyword.is_empty() {
     base
@@ -104,12 +112,15 @@ fn ItemQuery::path(
 }
 
 ///|
-/// Read a server page, or traverse all pages without merging child items.
-/// `since` filters objects, not deletions. Check warnings after traversal.
+/// Read a raw item page from the selected personal or group library. `top`
+/// switches the route; it does not turn independent attachments into books.
+/// `since` filters changed objects, not deletions. `all` traverses without
+/// merging child items; it is not a snapshot. Check warnings after traversal.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let id = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(id).items()
 ///   let read : async () -> @zotctl.Page[@zotctl.Item] = () => {
 ///     items.list(top=true, since=0L, limit=10)
 ///   }
@@ -127,7 +138,6 @@ pub async fn Items::list(
   direction? : String,
   since? : Int64,
 ) -> Page[Item] {
-  self.library.require_personal("items.list")
   let query = ItemQuery::new(keyword~, sort~, direction?)
   if all && (start is Some(_) || limit is Some(_)) {
     raise diagnostic(InputError, operation="items.list")
@@ -151,7 +161,7 @@ pub async fn Items::list(
     }
   }
   self.fetch_page(
-    query.path(top, start, limit, since),
+    query.page_path(top, start, limit, since),
     start,
     limit,
     "items.list",
@@ -198,7 +208,7 @@ async fn Items::scan_pages(
   // after deletions and do not chase concurrent additions indefinitely.
   for offset = 0, size = 100, bound = 2147483647 {
     let page = self.fetch_page(
-      query.path(top, offset, size, since) +
+      query.page_path(top, offset, size, since) +
       (if keys is Some(k) {
         "&itemKey=" + k.map(key => key.0).join(",")
       } else {
@@ -257,12 +267,17 @@ async fn Items::fetch_page(
 }
 
 ///|
-/// Revalidate a single page with its original options and a positive library version.
-/// A changed response can be empty; only a 304 returns NotModified.
+/// Revalidate a single raw list page, including an empty one. Invalid options,
+/// a different query, a non-list or `all` page, or a nonpositive library version
+/// produce `InputError` before checking the library (`LibraryMismatch`). These
+/// checks are offline. Instance identity is checked last (`InstanceChanged`),
+/// discovering the instance first if needed. Editing entries does not change
+/// the cache identity. A 200 page can be empty; only 304 returns `NotModified`.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let id = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(id).items()
 ///   let check : async (@zotctl.Page[@zotctl.Item]) -> @zotctl.ConditionalRead[
 ///     @zotctl.Page[@zotctl.Item],
 ///   ] = cached => items.list_if_modified(cached, top=true, since=0L, limit=10)
@@ -280,11 +295,10 @@ pub async fn Items::list_if_modified(
   direction? : String,
   since? : Int64,
 ) -> ConditionalRead[Page[Item]] {
-  self.library.require_personal("items.list_if_modified")
   let query = ItemQuery::new(keyword~, sort~, direction?)
   query.check_bounds(start, limit, since, "items.list_if_modified")
   self.read_page(
-    query.path(top, start, limit, since),
+    query.page_path(top, start, limit, since),
     start,
     limit,
     Some(cached),
@@ -295,14 +309,22 @@ pub async fn Items::list_if_modified(
 ///|
 async fn Items::read_page(
   self : Items,
-  path : String,
+  query_path : String,
   start : Int32,
   limit : Int32,
   cached : Page[Item]?,
   operation : String,
 ) -> ConditionalRead[Page[Item]] {
-  if cached is Some(p) && (p.identity != Some(path) || p.version.0 <= 0L) {
-    raise diagnostic(InputError, operation~)
+  let library = self.library.target_id()
+  if cached is Some(p) {
+    guard p.identity is Some(origin) &&
+      origin.query_path == query_path &&
+      p.version.0 > 0L else {
+      raise diagnostic(InputError, operation~)
+    }
+    guard library.same_library(origin.library) else {
+      raise diagnostic(LibraryMismatch, operation~)
+    }
   }
   let client = self.library.client
   let (id, headers) = client.bound_headers()
@@ -313,7 +335,7 @@ async fn Items::read_page(
     headers["If-Modified-Since-Version"] = p.version.0.to_string()
   }
   let reply = client.read({
-    url: client.url + path,
+    url: client.url + library.api_path() + "/" + query_path,
     operation,
     headers,
     require_instance_on_success: false,
@@ -321,5 +343,5 @@ async fn Items::read_page(
   if reply.status == 304 && cached is Some(_) {
     return NotModified
   }
-  Modified(decode_page(path, reply, id, start, limit, operation))
+  Modified(decode_page(query_path, library, reply, id, start, limit, operation))
 }

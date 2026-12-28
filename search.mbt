@@ -6,7 +6,7 @@ pub struct LibraryVersion(Int64)
 
 ///|
 pub struct Page[T] {
-  priv identity : String?
+  priv identity : ItemPageIdentity?
   start : Int32
   limit : Int32?
   entries : Array[T]

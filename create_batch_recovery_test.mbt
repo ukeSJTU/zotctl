@@ -195,3 +195,47 @@ async test "create_batch keeps partial page evidence without claiming an interru
     )
   }
 }
+
+///|
+async test "create_batch excludes a foreign-library note from an otherwise matching recovery page" {
+  create_service(
+    conn => send_created(conn, {}),
+    (client, paths, tokens, payloads) => {
+      let grant = client.authorize("Fixture")
+      paths.clear()
+      let draft = @zotctl.NewItem::note(
+        Text("body"),
+        parent=@zotctl.ItemKey::parse("ABCD2345"),
+      )
+      let op = client.personal_library().items().create_batch([draft])
+      guard op.submit(grant) is [Unknown(u)] else { fail("expected unknown") }
+      assert_true(u.library is Personal && !u.checked_complete)
+      assert_true(u.parent is Some(key) && key.0 == "ABCD2345")
+      assert_eq(u.candidates.map(k => k.0), ["BBBB2345"])
+      assert_true(
+        op.outcomes() is Some([Unknown(saved)]) &&
+        !saved.checked_complete &&
+        saved.candidates.map(k => k.0) == ["BBBB2345"],
+      )
+      assert_eq(tokens.length(), 1)
+      assert_eq(payloads.length(), 1)
+      assert_eq(paths, [
+        "/api/", "/api/users/0/items/ABCD2345", "/api/users/0/items", "/api/", "/api/users/0/items?start=0&limit=100&sort=dateModified&direction=desc",
+        "/api/users/0/items?start=1&limit=100&sort=dateModified&direction=desc",
+      ])
+    },
+    get=(req, conn) => {
+      if req.path == "/api/users/0/items/ABCD2345" {
+        return batch_parent(conn, "ABCD2345")
+      }
+      let first = req.path.contains("start=0")
+      let key = if first { "BBBB2345" } else { "CCCC2345" }
+      let row = batch_created_note(key, Some("ABCD2345"), note="<p>body</p>")
+      if !first {
+        guard row is Object(fields) else { fail("expected object fixture") }
+        fields["library"] = { "type": "group", "id": 7 }
+      }
+      batch_scan_page(conn, "2", [row])
+    },
+  )
+}

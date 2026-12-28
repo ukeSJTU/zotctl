@@ -24,15 +24,6 @@ async test "group Items::get_many is rejected without requests" {
 }
 
 ///|
-async test "group Items::list is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    expect_library_input("items.list", () => ignore(group.items().list(limit=1)))
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
 async test "group Items::search is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())
@@ -115,13 +106,8 @@ async test "group Items::get_many rejects the library before invalid key results
 }
 
 ///|
-async fn with_cached_personal_items(
-  check : async (
-    @zotctl.Items,
-    @zotctl.Item,
-    @zotctl.Page[@zotctl.Item],
-    Array[@http.RequestHeader],
-  ) -> Unit,
+async fn with_cached_personal_item(
+  check : async (@zotctl.Items, @zotctl.Item, Array[@http.RequestHeader]) -> Unit,
 ) -> Unit {
   with_groups(
     (req, conn) => {
@@ -130,50 +116,32 @@ async fn with_cached_personal_items(
       let headers : Map[@http.CaseInsensitiveString, String] = {
         "Last-Modified-Version": "2",
         "Zotero-Server-ID": "groups-fixture",
-        "Total-Results": "1",
       }
+      assert_eq(req.path, "/api/users/0/items/ABCD2345")
       conn.send_response(200, "OK", extra_headers=headers)
-      if req.path.has_prefix("/api/users/0/items?") {
-        conn.text.write("[\{body}]")
-      } else {
-        assert_eq(req.path, "/api/users/0/items/ABCD2345")
-        conn.text.write(body)
-      }
+      conn.text.write(body)
     },
     (client, requests) => {
       let personal = client.personal_library().items()
       let group = client.group_library(@zotctl.GroupId::parse("7")).items()
       let cached = personal.get(@zotctl.ItemKey::parse("ABCD2345"))
-      let page = personal.list()
       assert_true(cached.library is Personal)
-      assert_eq(cached.server_id.0, page.server_id.0)
-      guard page.entries is [entry] else { fail("expected one cached item") }
-      assert_eq(entry.key.0, cached.key.0)
+      assert_eq(cached.server_id.0, "groups-fixture")
       requests.clear()
-      check(group, cached, page, requests)
+      check(group, cached, requests)
     },
   )
 }
 
 ///|
 async test "group Items::get_if_modified rejects a valid same-instance personal cache" {
-  with_cached_personal_items((items, cached, _, requests) => {
+  with_cached_personal_item((items, cached, requests) => {
     let failure = expect_failure(() => {
       ignore(items.get_if_modified(cached.key, cached))
     })
     assert_true(failure.reason is LibraryMismatch)
     assert_eq(failure.operation, "items.get_if_modified")
     assert_true(failure.http_status is None && failure.item_key is None)
-    assert_true(requests.is_empty())
-  })
-}
-
-///|
-async test "group Items::list_if_modified rejects a valid same-instance personal cache" {
-  with_cached_personal_items((items, _, page, requests) => {
-    expect_library_input("items.list_if_modified", () => {
-      ignore(items.list_if_modified(page))
-    })
     assert_true(requests.is_empty())
   })
 }
