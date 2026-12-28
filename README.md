@@ -141,6 +141,11 @@ grant is consumed at authentication, even if the data is later rejected.
 Remembered grants can be revoked in Zotero. This call does not save keys
 or establish that any particular library is writable.
 
+Local API reads share four in-flight slots across clients and endpoints in
+one process. Queueing and retry delays do not consume the per-attempt
+transport timeout. An authorization prompt does not occupy a read slot;
+its initial service discovery does.
+
 ## Identify a local service
 
 Enable communication with other applications in Zotero's advanced settings.

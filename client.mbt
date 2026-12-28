@@ -220,11 +220,21 @@ fn Client::retry_delay(self : Client, header : String?) -> BigInt? {
 }
 
 ///|
+let read_slots : @async.Semaphore = @async.Semaphore(4)
+
+///|
+async fn Client::read_attempt(self : Client, req : Request) -> Reply {
+  read_slots.acquire()
+  defer read_slots.release()
+  (self.send)(req, self.timeout)
+}
+
+///|
 async fn Client::read(self : Client, req : Request) -> Reply {
   let backoff = [500, 1000]
   for attempt = 0 {
     let exhausted = attempt == backoff.length()
-    let r = (self.send)(req, self.timeout) catch {
+    let r = self.read_attempt(req) catch {
       e => {
         if @async.is_being_cancelled() {
           raise e
