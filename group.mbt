@@ -73,6 +73,15 @@ pub async fn Client::list_groups(
   guard start >= 0 && limit > 0 else {
     raise diagnostic(InputError, operation=LIST_GROUPS)
   }
+  self.read_group_page(start, limit).1
+}
+
+///|
+async fn Client::read_group_page(
+  self : Client,
+  start : Int32,
+  limit : Int32,
+) -> (ServerId, GroupList) {
   let (server_id, headers) = self.bound_headers()
   let reply = self.read({
     url: self.url + "users/0/groups?start=\{start}&limit=\{limit}",
@@ -103,7 +112,7 @@ pub async fn Client::list_groups(
   } else {
     None
   }
-  { entries, total, start, limit, next_start, }
+  (server_id, { entries, total, start, limit, next_start, })
 }
 
 ///|

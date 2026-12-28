@@ -51,6 +51,7 @@ fn command() -> @clap.Command {
     .help("Never request a desktop authorization prompt"),
   )
   .subcommand(config_command())
+  .subcommand(library_command())
   .subcommand(note_command())
   .subcommand(
     @clap.Command::new("schema")
@@ -498,6 +499,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
+    Some(("library", library)) =>
+      run_library_list(library.subcommand().unwrap().1)
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
     Some(("item", item)) => {

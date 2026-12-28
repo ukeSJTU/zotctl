@@ -48,6 +48,7 @@ pub async fn Client::authorize(Self, String) -> Authorization
 pub async fn Client::get_group(Self, GroupId) -> Group
 pub fn Client::group_library(Self, GroupId) -> Library
 pub async fn Client::list_groups(Self, start? : Int32, limit? : Int32) -> GroupList
+pub async fn Client::list_libraries(Self, start? : Int32, limit? : Int32, all? : Bool) -> LibraryList
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
 pub async fn Client::schema(Self) -> Schema
@@ -199,9 +200,23 @@ pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes
 
+pub enum LibraryEntry {
+  Personal
+  Group(Group)
+}
+
 pub enum LibraryId {
   Personal
   Group(GroupId)
+}
+
+pub struct LibraryList {
+  server_id : ServerId
+  entries : Array[LibraryEntry]
+  start : Int32
+  total : Int32
+  limit : Int32?
+  next_start : Int32?
 }
 
 pub struct LibraryVersion(Int64)

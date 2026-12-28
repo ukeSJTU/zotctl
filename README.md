@@ -506,6 +506,44 @@ fn main {
 }
 ```
 
+## Discover library targets
+
+```sh
+zotctl library list
+zotctl library list --start 0 --limit 10 --json
+zotctl library list --all --json
+# On the same Zotero instance, use an exact target returned by the list:
+zotctl item list --library group:7
+```
+
+`library list` starts with `personal`, then lists local groups in service
+order. Group names are not unique: copy the `group:<id>` target, not the
+name. The table shows each group's metadata version and leaves it blank for
+`personal`. These are selectable targets, not a guarantee of read or write
+access. A group's metadata version is not a library version or write condition.
+
+JSON preserves each complete raw group object (including numeric IDs and
+versions) under `data[].group`; for `personal` this value is `null`. Use
+`data[].library` directly in `--library`, especially in runtimes whose JSON
+numbers cannot represent large integers exactly. `meta.server_id` identifies
+the bound instance. The list has no single target and isn't an item selection
+for `--stdin`. Configured library targets are validated for syntax but do not
+filter this list.
+
+Offsets count `personal` as entry 0. Pass `meta.next_start` as `--start` to
+continue with the same page size. The default size is 20; CLI settings may
+change it. `--all` ignores the configured page size and cannot be combined
+with an explicit `--start` or `--limit`. A full scan keeps the first record
+per group ID and reports the resulting count. It is not a snapshot: groups
+can be skipped or repeated as pages change. If any page fails or the instance
+changes, `--all` emits no partial results.
+
+Native SDK callers use `Client::list_libraries` with the same logical
+pagination or `all=true`. Match `LibraryEntry::Personal` or
+`LibraryEntry::Group(group)` and use the same client to select `personal_library()`
+or `group_library(group.id)` without fetching contents. See the independent
+[Native SDK example](examples/groups/groups_test.mbt).
+
 ## Read local groups from the SDK
 
 `Client::list_groups` reads one page on Zotero 10 with API v3. It defaults to
@@ -692,9 +730,9 @@ still fail locally (`InputError`), and a rejected submission does not spend
 a grant.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for group metadata, single-item and multi-key reads, top-level pages with
-conditional 304, search through a child note, and BibTeX export. It uses a
-synthetic loopback service:
+for library discovery, group metadata, single-item and multi-key reads,
+top-level pages with conditional 304, search through a child note, and
+BibTeX export. It uses a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)
@@ -912,6 +950,7 @@ moon test tests/item.mbtx --deny-warn
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn
+moon test tests/library.mbtx --deny-warn  # library discovery against a synthetic service
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

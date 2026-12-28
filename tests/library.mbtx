@@ -1,0 +1,494 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn with_library_service(
+  respond : async (String, @http.ServerConnection) -> Unit,
+  run : async (String, String, Array[String]) -> Unit,
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-library-")
+  defer @fs.remove(home, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_timeout(10000, () => {
+    @async.with_task_group() <| tasks => {
+      tasks.spawn_bg(no_wait=true) <| () => {
+        server.run_forever() <| ((req, conn) => {
+          paths.push(req.path)
+          assert_true(req.meth is Get)
+          assert_eq(conn.read_all(), b"")
+          for
+            key in [
+              "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token",
+              "If-Modified-Since-Version", "If-Unmodified-Since-Version", "If-None-Match",
+              "If-Match", "If-Range", "If-Modified-Since", "If-Unmodified-Since",
+              "Transfer-Encoding",
+            ] {
+            assert_true(req.headers.get(key) is None)
+          }
+          if req.path == "/api/" {
+            assert_true(req.headers.get("Zotero-Server-ID") is None)
+            conn.send_response(200, "OK", extra_headers={
+              "X-Zotero-Version": "10.0.11",
+              "Zotero-API-Version": "3",
+              "Zotero-Schema-Version": "44",
+              "Zotero-Server-ID": "library-fixture",
+            })
+          } else {
+            assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+            assert_eq(
+              req.headers.get("Zotero-Server-ID"),
+              Some("library-fixture"),
+            )
+            respond(req.path, conn)
+          }
+          conn.end_response()
+        })
+      }
+      run(home, "http://\{server.local_addr()}/api/", paths)
+    }
+  })
+}
+
+///|
+async fn library_cli(
+  home : String,
+  url : String,
+  args : Array[String],
+  extra~ : Map[String, String] = {},
+) -> @process.ProcessResult {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+  }
+  for key, value in extra {
+    env[key] = value
+  }
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    ["library", "list", "--base-url", url, ..args],
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+fn library_row(
+  id : String,
+  version : String,
+  name~ : String = "同名\u001b\t群组",
+) -> String {
+  let name = Json::string(name).stringify()
+  let row =
+    $|{"id":\{id},"version":\{version},"data":{"id":\{id},"version":\{version},"name":\{name}},"unknown":{"number":9007199254740999,"literal":"样本"}}
+  row
+}
+
+///|
+async fn group_page(
+  conn : @http.ServerConnection,
+  total : Int32,
+  rows : Array[String],
+) -> Unit {
+  conn.send_response(200, "OK", extra_headers={
+    "Total-Results": total.to_string(),
+  })
+  conn.text.write("[" + rows.join(",") + "]")
+}
+
+///|
+fn library_output(result : @process.ProcessResult) -> Json raise {
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_text(), "")
+  let text = result.stdout_text()
+  assert_eq(text.split("\n").count(), 2)
+  assert_true(text.has_suffix("\n"))
+  @json.parse(text, preserve_number_repr=true)
+}
+
+///|
+async test "Z001 Z011 library list formats ordered unfiltered targets and exact group JSON" {
+  let seven = library_row("7", "0")
+  let large = library_row("9007199254740993", "9007199254740995")
+  with_library_service(
+    (path, conn) => {
+      assert_eq(path, "/api/users/0/groups?start=0&limit=19")
+      group_page(conn, 2, [seven, large])
+    },
+    (home, url, paths) => {
+      let result = library_cli(home, url, [
+        "--verbose", "--no-color", "--non-interactive", "--timeout", "2000",
+      ])
+      assert_eq(result.exit_code, 0)
+      assert_eq(result.stderr_text(), "library list: ok\n")
+      let table = result.stdout_text()
+      let lines = table
+        .split("\n")
+        .filter(s => {
+          s.contains("Library") ||
+          s.contains("personal") ||
+          s.contains("group:")
+        })
+        .map(s => s.to_owned())
+        .to_array()
+      guard lines is [header, personal, first, last] else { fail(table) }
+      assert_true(
+        header.contains("Name") && header.contains("Metadata Version"),
+      )
+      assert_eq(personal.split("|").map(s => s.trim().to_owned()).to_array(), [
+        "", "personal", "", "", "",
+      ])
+      assert_eq(first.split("|").map(s => s.trim().to_owned()).to_array(), [
+        "", "group:7", "同名  群组", "0", "",
+      ])
+      assert_true(
+        last.contains("group:9007199254740993") &&
+        last.contains("9007199254740995"),
+      )
+      assert_true(!table.contains("\u001b") && !table.contains("\t"))
+      let doc = library_output(
+        library_cli(home, url, ["--json", "--verbose"], extra={
+          "ZOTCTL_LIBRARY": "group:9223372036854775808",
+        }),
+      )
+      let expected = "{\"data\":[{\"library\":\"personal\",\"group\":null},{\"library\":\"group:7\",\"group\":\{seven}},{\"library\":\"group:9007199254740993\",\"group\":\{large}}],\"meta\":{\"schema_version\":1,\"server_id\":\"library-fixture\",\"start\":0,\"limit\":20,\"total\":3,\"next_start\":null}}"
+      assert_eq(doc, @json.parse(expected, preserve_number_repr=true))
+      // Json equality compares doubles rather than the original number tokens.
+      assert_true(
+        doc
+        is {
+          "data": [
+            _,
+            _,
+            {
+              "group": {
+                "id": Number(_, repr=Some("9007199254740993")),
+                "version": Number(_, repr=Some("9007199254740995")),
+                "data": {
+                  "id": Number(_, repr=Some("9007199254740993")),
+                  "version": Number(_, repr=Some("9007199254740995")),
+                  ..
+                },
+                "unknown": {
+                  "number": Number(_, repr=Some("9007199254740999")),
+                  ..
+                },
+                ..
+              },
+              ..
+            },
+          ],
+          ..
+        },
+      )
+      assert_eq(paths, [
+        "/api/", "/api/users/0/groups?start=0&limit=19", "/api/", "/api/users/0/groups?start=0&limit=19",
+      ])
+    },
+  )
+}
+
+///|
+async test "Z011 library list resolves page size in source order without filtering by configured library" {
+  let first = library_row("7", "1")
+  let last = library_row("8", "2")
+  let first_all = [first, last] +
+    Array::makei(98, i => library_row((i + 9).to_string(), "1"))
+  let last_all = library_row("9007199254740993", "3")
+  with_library_service(
+    (path, conn) => {
+      match path {
+        "/api/users/0/groups?start=0&limit=1" => group_page(conn, 2, [first])
+        "/api/users/0/groups?start=0&limit=2"
+        | "/api/users/0/groups?start=0&limit=3" =>
+          group_page(conn, 2, [first, last])
+        "/api/users/0/groups?start=0&limit=100" =>
+          group_page(conn, 102, first_all)
+        "/api/users/0/groups?start=100&limit=2" =>
+          group_page(conn, 102, [library_row("7", "99"), last_all])
+        "/api/users/0/groups?start=1&limit=2" => group_page(conn, 2, [last])
+        "/api/users/0/groups?start=7&limit=2" => group_page(conn, 2, [])
+        _ => fail("unexpected page request")
+      }
+    },
+    (home, url, paths) => {
+      let config = home + "/settings.toml"
+      @fs.write_text(
+        config, "limit = 2\nlibrary = 'group:9223372036854775808'\n",
+      )
+      let options = ["--json", "--config", config]
+      let from_file = library_output(library_cli(home, url, options))
+      assert_true(
+        from_file
+        is {
+          "data": [
+            { "library": "personal", "group": Null, .. },
+            { "library": "group:7", .. },
+          ],
+          "meta": { "start": 0, "limit": 2, "total": 3, "next_start": 2, .. },
+          ..
+        },
+      )
+      let env = { "ZOTCTL_LIMIT": "3", "ZOTCTL_LIBRARY": "group:000999" }
+      let from_env = library_output(library_cli(home, url, options, extra=env))
+      assert_true(
+        from_env
+        is {
+          "data": [
+            { "library": "personal", .. },
+            { "library": "group:7", .. },
+            { "library": "group:8", .. },
+          ],
+          "meta": { "start": 0, "limit": 3, "total": 3, "next_start": Null, .. },
+          ..
+        },
+      )
+      let from_cli = library_output(
+        library_cli(home, url, [..options, "--limit", "4"], extra=env),
+      )
+      assert_true(
+        from_cli
+        is { "meta": { "limit": 4, "total": 3, "next_start": Null, .. }, .. },
+      )
+      let all = library_output(
+        library_cli(home, url, [..options, "--all"], extra=env),
+      )
+      guard all
+        is {
+          "data": Array(entries),
+          "meta": {
+            "start": 0,
+            "limit": Null,
+            "total": 102,
+            "next_start": Null,
+            ..
+          },
+          ..
+        } else {
+        fail("expected full library scan")
+      }
+      assert_eq(entries.length(), 102)
+      assert_true(
+        entries
+        is [
+          { "library": "personal", .. },
+          { "library": "group:7", "group": { "version": 1, .. }, .. },
+          { "library": "group:8", .. },
+          ..,
+          { "library": "group:9007199254740993", .. },
+        ],
+      )
+      let next = library_output(
+        library_cli(home, url, [..options, "--start", "2"]),
+      )
+      assert_true(
+        next
+        is {
+          "data": [{ "library": "group:8", .. }],
+          "meta": { "start": 2, "limit": 2, "total": 3, "next_start": Null, .. },
+          ..
+        },
+      )
+      let outside = library_output(
+        library_cli(home, url, [..options, "--start", "8"]),
+      )
+      assert_true(
+        outside
+        is {
+          "data": [],
+          "meta": { "start": 8, "limit": 2, "total": 3, "next_start": Null, .. },
+          ..
+        },
+      )
+      assert_eq(paths, [
+        "/api/", "/api/users/0/groups?start=0&limit=1", "/api/", "/api/users/0/groups?start=0&limit=2",
+        "/api/", "/api/users/0/groups?start=0&limit=3", "/api/", "/api/users/0/groups?start=0&limit=100",
+        "/api/users/0/groups?start=100&limit=2", "/api/", "/api/users/0/groups?start=1&limit=2",
+        "/api/", "/api/users/0/groups?start=7&limit=2",
+      ])
+    },
+  )
+}
+
+///|
+fn library_error(
+  result : @process.ProcessResult,
+  expected_exit : Int32,
+  code : String,
+  status : Int32?,
+) -> Unit raise {
+  assert_eq(result.exit_code, expected_exit)
+  assert_eq(result.stdout_text(), "")
+  let stderr = result.stderr_text()
+  assert_eq(stderr.split("\n").count(), 2)
+  assert_true(
+    stderr.has_suffix("\n") &&
+    !stderr.contains("SENSITIVE") &&
+    !stderr.contains(": ok"),
+  )
+  guard @json.parse(stderr)
+    is { "error": Object(error), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(stderr)
+  }
+  assert_eq(error.get("code"), Some(Json::string(code)))
+  assert_eq(
+    error.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+  assert_true(
+    !error.contains("library") &&
+    !error.contains("key") &&
+    !error.contains("details"),
+  )
+}
+
+///|
+async test "Z011 library list rejects disallowed flags, prioritizes configuration, and runs help offline" {
+  with_library_service((_, _) => fail("unexpected resource request"), (
+    home,
+    url,
+    paths,
+  ) => {
+    for
+      args in [
+        ["--library", "personal"],
+        ["--keys"],
+        ["--refs"],
+        ["--since", "0"],
+        ["--sort", "title"],
+      ] {
+      let r = library_cli(home, url, ["--json", ..args])
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("Usage:"))
+    }
+    let bad = home + "/invalid.toml"
+    @fs.write_text(bad, "library = 'SENSITIVE'\n")
+    for file in [bad, home + "/missing.toml"] {
+      library_error(
+        library_cli(home, url, [
+          "--json", "--verbose", "--config", file, "--limit", "0",
+        ]),
+        2,
+        "INVALID_CONFIG",
+        None,
+      )
+    }
+    library_error(
+      library_cli(home, url, ["--json", "--all"], extra={
+        "ZOTCTL_LIMIT": "SENSITIVE",
+      }),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    for
+      args in [
+        ["--start", "-1"],
+        ["--start", "2147483648"],
+        ["--start", "SENSITIVE"],
+        ["--limit", "0"],
+        ["--limit", "2147483648"],
+        ["--limit", "SENSITIVE"],
+        ["--all", "--start", "0"],
+        ["--all", "--limit", "20"],
+      ] {
+      library_error(
+        library_cli(home, url, ["--json", "--quiet", ..args]),
+        2,
+        "INVALID_INPUT",
+        None,
+      )
+    }
+    let help = library_cli(home, url, ["--config", bad, "--help"])
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_text(), "")
+    for
+      flag in [
+        "--start", "--limit", "--all", "--json", "--timeout", "--base-url", "--config",
+      ] {
+      assert_true(help.stdout_text().contains(flag))
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "Z011 library list never emits partial output after group HTTP, instance, or validation failures" {
+  let first = Array::makei(100, i => library_row((i + 1).to_string(), "1"))
+  for
+    (scenario, error_code, status, exit) in [
+      ("not found", "HTTP_ERROR", 404, 1),
+      ("instance changed", "INSTANCE_CHANGED", 412, 4),
+      ("invalid row", "INVALID_RESPONSE", 200, 1),
+      ("total overflow", "INVALID_RESPONSE", 200, 1),
+    ] {
+    with_library_service(
+      (path, conn) => {
+        if scenario == "not found" {
+          assert_eq(path, "/api/users/0/groups?start=0&limit=19")
+          conn.send_response(404, "SENSITIVE")
+          conn.text.write("SENSITIVE")
+        } else if path == "/api/users/0/groups?start=0&limit=100" {
+          group_page(conn, 101, first)
+        } else {
+          assert_eq(path, "/api/users/0/groups?start=100&limit=1")
+          match scenario {
+            "instance changed" => {
+              conn.send_response(412, "SENSITIVE")
+              conn.text.write("SENSITIVE")
+            }
+            "total overflow" =>
+              group_page(conn, 2147483647, [
+                library_row("101", "1", name="SENSITIVE"),
+              ])
+            "invalid row" => group_page(conn, 101, ["{\"name\":\"SENSITIVE\"}"])
+            _ => fail("unexpected library failure scenario: \{scenario}")
+          }
+        }
+      },
+      (home, url, paths) => {
+        let args = if scenario == "not found" { [] } else { ["--all"] }
+        library_error(
+          library_cli(home, url, [..args, "--json", "--quiet"]),
+          exit,
+          error_code,
+          Some(status),
+        )
+        let table = library_cli(home, url, [..args, "--verbose"])
+        assert_eq(table.exit_code, exit)
+        assert_eq(table.stdout_text(), "")
+        let stderr = table.stderr_text()
+        assert_true(
+          stderr.contains(error_code) &&
+          !stderr.contains("SENSITIVE") &&
+          !stderr.contains(": ok"),
+        )
+        let expected = if scenario == "not found" {
+          ["/api/", "/api/users/0/groups?start=0&limit=19"]
+        } else {
+          [
+            "/api/", "/api/users/0/groups?start=0&limit=100", "/api/users/0/groups?start=100&limit=1",
+          ]
+        }
+        assert_eq(paths, [..expected, ..expected])
+      },
+    )
+  }
+}

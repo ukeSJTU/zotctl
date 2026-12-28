@@ -330,6 +330,11 @@ fn parse_group_target(value : String) -> @sdk.GroupId? raise {
 }
 
 ///|
+fn format_group_target(id : @sdk.GroupId) -> String {
+  "group:\{id.0}"
+}
+
+///|
 fn item_target(
   values : Map[String, ResolvedSetting],
   client? : @sdk.Client,
@@ -341,7 +346,7 @@ fn item_target(
   }
   match target {
     None => (client.personal_library().items(), "personal")
-    Some(id) => (client.group_library(id).items(), "group:\{id.0}")
+    Some(id) => (client.group_library(id).items(), format_group_target(id))
   }
 }
 

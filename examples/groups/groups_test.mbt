@@ -343,3 +343,40 @@ async test "independent Native SDK consumer exports selected group items as BibT
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer discovers reusable library targets" {
+  with_group_example(
+    "library-example",
+    (req, conn) => {
+      assert_eq(req.path, "/api/users/0/groups?start=0&limit=1")
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      conn.send_response(200, "OK", extra_headers={ "Total-Results": "1" })
+      let body =
+        #|[{"id":9007199254740993,"version":4,"data":{"id":9007199254740993,"version":4,"name":"Sample group"}}]
+      conn.text.write(body)
+    },
+    (client, paths) => {
+      let first : @sdk.LibraryList = client.list_libraries(limit=1)
+      guard first.entries is [Personal] && first.next_start is Some(start) else {
+        fail("expected personal followed by a group page")
+      }
+      let next = client.list_libraries(start~, limit=1)
+      guard next.entries is [Group(group)] else {
+        fail("expected group metadata")
+      }
+      assert_eq(next.next_start, None)
+      assert_eq(next.server_id.0, first.server_id.0)
+      assert_eq(group.server_id.0, "library-example")
+      let cli_target = "group:\{group.id.0}"
+      assert_eq(cli_target, "group:9007199254740993")
+      // Select on the same client; metadata does not grant access or give
+      // a library version. Choosing a target does not fetch its contents.
+      ignore(client.group_library(group.id).items())
+      assert_eq(paths, [
+        "/api/", "/api/users/0/groups?start=0&limit=1", "/api/users/0/groups?start=0&limit=1",
+      ])
+    },
+  )
+}
