@@ -74,18 +74,14 @@ pub async fn Notes::preview_update(
 ///|
 fn Item::note_update_snapshot(
   self : Item,
+  operation~ : String = PREVIEW_NOTE_UPDATE,
 ) -> (String, ItemKey?) raise ClientError {
   let key = self.key
-  let unsuitable = diagnostic(
-    InputError,
-    operation=PREVIEW_NOTE_UPDATE,
-    status=200,
-    item_key=key,
-  )
+  let unsuitable = diagnostic(InputError, operation~, status=200, item_key=key)
   guard self.data is Note else { raise unsuitable }
   let invalid = diagnostic(
     InvalidResponse,
-    operation=PREVIEW_NOTE_UPDATE,
+    operation~,
     status=200,
     item_key=key,
   )

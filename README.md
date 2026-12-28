@@ -172,6 +172,53 @@ Run the [independent loopback example](examples/writing/preview/note_update_test
 from `examples/writing` with
 `moon test --target native ./preview --filter 'preview unchanged and changed note bodies without writing'`.
 
+## Replace a previewed note from the SDK
+
+```moonbit
+async fn revise(client : @sdk.Client, key : @sdk.ItemKey) -> Unit {
+  let notes = client.personal_library().notes()
+  let preview = notes.preview_update(key, Text("Revised summary"))
+  if !preview.changed { return }
+  let operation = notes.update(preview)
+  let grant = client.authorize("Reading notes")
+  ignore(operation.submit(grant)) catch {
+    @sdk.ClientError(_) as error =>
+      if !(operation.outcome() is Some(Rejected(_))) { raise error }
+    error => raise error
+  }
+  match operation.outcome() {
+    Some(Updated(version)) => println(version.0)
+    Some(Unchanged) => println("No change")
+    Some(VersionConflict(_) | NotFound) => println("The target changed or is gone")
+    Some(Unknown(_)) => println("Unconfirmed: do not replay")
+    Some(Failed(_)) => println("The note update failed")
+    Some(Rejected(_)) => println("The service rejected the request")
+    None => ()
+  }
+}
+```
+
+`notes.update(preview)` is offline. Call `submit` with explicit permission
+for the same service and instance. Submission reads the note again and
+changes only its body at the original positive version. This does not
+reserve the note or close the race with another writer: Zotero can reject
+it as changed or deleted, and zotctl will never recreate it. A confirmed
+`Updated` reports the new object version, not a guarantee of byte-for-byte
+HTML preservation. Keep both preview bodies out of logs.
+
+Keep the operation handle when handling errors or cancellation. A whole-request
+refusal raises `ClientError` and leaves `Some(Rejected(failure))` in
+`operation.outcome()`. `None` means the operation never reached a possible
+send and has no terminal result. A one-shot grant is treated as spent once
+the request might have been sent. Do not replay `Unknown`: its read-back
+can describe the current note, but a matching body does not prove that
+this operation wrote it. Inspect current state, then decide whether to make
+a fresh preview. This SDK operation does not change the CLI.
+
+Run the [independent loopback example](examples/writing/preview/note_submit_test.mbt)
+from `examples/writing` with
+`moon test --target native ./preview --filter 'explicitly authorize and submit a previewed replacement'`.
+
 ## Preview a note from the terminal
 
 ```sh

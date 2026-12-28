@@ -208,6 +208,33 @@ pub(all) enum NoteBody {
   Html(String)
 }
 
+pub enum NoteUpdateCheck {
+  NotChecked
+  Missing
+  Current(NoteUpdateCurrent)
+}
+
+pub struct NoteUpdateCurrent {
+  version : ObjectVersion
+  same_parent : Bool
+  matches_before : Bool
+  matches_after : Bool
+}
+
+type NoteUpdateOperation
+pub fn NoteUpdateOperation::outcome(Self) -> NoteUpdateOutcome?
+pub async fn NoteUpdateOperation::submit(Self, Authorization) -> NoteUpdateOutcome
+
+pub enum NoteUpdateOutcome {
+  Updated(ObjectVersion)
+  Unchanged
+  NotFound
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedNoteUpdate)
+  VersionConflict(NoteUpdateCheck)
+}
+
 pub struct NoteUpdatePreview {
   server_id : ServerId
   library : LibraryId
@@ -221,6 +248,7 @@ pub struct NoteUpdatePreview {
 
 type Notes
 pub async fn Notes::preview_update(Self, ItemKey, NoteBody) -> NoteUpdatePreview
+pub fn Notes::update(Self, NoteUpdatePreview) -> NoteUpdateOperation
 
 pub struct ObjectVersion(Int64)
 
@@ -278,6 +306,16 @@ pub struct UnconfirmedCreate {
   response_keys : Array[ItemKey]
   candidates : Array[ItemKey]
   checked_complete : Bool
+}
+
+pub struct UnconfirmedNoteUpdate {
+  index : Int32
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  version : ObjectVersion
+  failure : Failure
+  check : NoteUpdateCheck
 }
 
 // Type aliases

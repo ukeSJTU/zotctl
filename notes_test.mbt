@@ -609,3 +609,20 @@ async test "note update rejects missing instance headers before a stalled body o
     assert_eq(detail_attempts, 1)
   }
 }
+
+///|
+async test "notes.update constructs an offline operation without an outcome" {
+  with_note_service(
+    (_, conn) => note_detail(conn, { "itemType": "note", "note": "Before" }),
+    (library, requests) => {
+      let notes = library.notes()
+      let preview = notes.preview_update(
+        @zotctl.ItemKey::parse("ABCD2345"),
+        Html("After"),
+      )
+      let operation : @zotctl.NoteUpdateOperation = notes.update(preview)
+      assert_true(operation.outcome() is None)
+      check_note_requests(requests, ["/api/", "/api/users/0/items/ABCD2345"])
+    },
+  )
+}

@@ -155,6 +155,7 @@ async fn Items::read_detail(
   cached : Item?,
   operation : String,
   require_instance_on_success~ : Bool = false,
+  require_instance_on_not_found~ : Bool = false,
 ) -> ConditionalRead[Item] {
   let client = self.0
   let (id, headers) = client.bound_headers()
@@ -174,12 +175,17 @@ async fn Items::read_detail(
       raise ClientError({ ..f, item_key: Some(key), })
     e => raise e
   }
+  if require_instance_on_not_found &&
+    reply.status == 404 &&
+    reply.headers.get("Zotero-Server-ID") != Some(id.0) {
+    raise diagnostic(InvalidResponse, operation~, status=404)
+  }
   if reply.status == 304 {
     return NotModified
   }
   guard reply.status == 200 else {
     let reason = match reply.status {
-      404 => NotFound
+      404 => Reason::NotFound
       401 => AuthRequired
       501 => UnsupportedVersion
       412 => InstanceChanged
