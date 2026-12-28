@@ -17,8 +17,8 @@ async test "Z001 lazy default client discovers service headers" {
   let requests = []
   let client = {
     ..Client::new(),
-    send: (url, timeout) => {
-      requests.push((url, timeout))
+    send: (req, timeout) => {
+      requests.push((req.url, timeout))
       fixture()
     },
   }
@@ -241,8 +241,8 @@ async test "Z001 localhost transport connects by loopback IP without DNS" {
   let endpoints = []
   let client = {
     ..Client::new(base_url="http://localhost:4567/api"),
-    send: (url, _) => {
-      endpoints.push(url)
+    send: (req, _) => {
+      endpoints.push(req.url)
       fixture()
     },
   }

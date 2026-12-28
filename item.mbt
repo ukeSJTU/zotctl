@@ -1,0 +1,229 @@
+///|
+pub struct ItemKey(String)
+
+///|
+/// Validate an eight-character Zotero object key.
+///
+/// ```mbt check
+/// test {
+///   let key = @zotctl.ItemKey::parse("ABCD2345")
+///   assert_eq(key.0, "ABCD2345")
+/// }
+/// ```
+pub fn ItemKey::parse(value : String) -> ItemKey raise ClientError {
+  guard value.length() == 8 &&
+    value
+    .iter()
+    .all(c => (c >= '2' && c <= '9') || (c >= 'A' && c <= 'Z' && c != 'O')) else {
+    raise diagnostic(InputError, operation="item_key")
+  }
+  ItemKey(value)
+}
+
+///|
+pub struct ObjectVersion(Int64)
+
+///|
+pub enum LibraryId {
+  Personal
+}
+
+///|
+struct Library(Client)
+
+///|
+struct Items(Client)
+
+///|
+/// Select the current user's library without connecting.
+///
+/// ```mbt check
+/// test {
+///   ignore(@zotctl.Client::new().personal_library())
+/// }
+/// ```
+pub fn Client::personal_library(self : Client) -> Library {
+  Library(self)
+}
+
+///|
+/// Obtain an item reader sharing the client's binding.
+///
+/// ```mbt check
+/// test {
+///   ignore(@zotctl.Client::new().personal_library().items())
+/// }
+/// ```
+pub fn Library::items(self : Library) -> Items {
+  Items(self.0)
+}
+
+///|
+pub struct Item {
+  key : ItemKey
+  library : LibraryId
+  server_id : ServerId
+  version : ObjectVersion
+  item_type : String
+  data : ItemData
+  raw : Json
+}
+
+///|
+/// Read one personal item. This example prepares a deferred read.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let key = @zotctl.ItemKey::parse("ABCD2345")
+///   let read : async () -> @zotctl.Item = () => items.get(key)
+///   ignore(read)
+/// }
+/// ```
+pub async fn Items::get(self : Items, key : ItemKey) -> Item {
+  match self.read_detail(key, None, GET_ITEM) {
+    Modified(item) => item
+    NotModified =>
+      raise diagnostic(InvalidResponse, status=304, operation=GET_ITEM)
+  }
+}
+
+///|
+pub enum ConditionalRead[T] {
+  Modified(T)
+  NotModified
+}
+
+///|
+/// Prepare a revalidation using the cached item's identity and version.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let check : async (@zotctl.Item) -> @zotctl.ConditionalRead[@zotctl.Item] = cached => {
+///     items.get_if_modified(cached.key, cached)
+///   }
+///   ignore(check)
+/// }
+/// ```
+pub async fn Items::get_if_modified(
+  self : Items,
+  key : ItemKey,
+  cached : Item,
+) -> ConditionalRead[Item] {
+  guard key.0 == cached.key.0 && cached.version.0 > 0 else {
+    raise diagnostic(InputError, operation=CHECK_ITEM)
+  }
+  self.read_detail(key, Some(cached), CHECK_ITEM)
+}
+
+///|
+const GET_ITEM = "items.get"
+
+///|
+const CHECK_ITEM = "items.get_if_modified"
+
+///|
+async fn Items::read_detail(
+  self : Items,
+  key : ItemKey,
+  cached : Item?,
+  operation : String,
+) -> ConditionalRead[Item] {
+  let client = self.0
+  let id = match client.instance {
+    Some(id) => id
+    None => client.server_info().server_id
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = {
+    "Zotero-Server-ID": id.0,
+    "Zotero-API-Version": "3",
+  }
+  if cached is Some(item) {
+    guard item.server_id.0 == id.0 else {
+      raise diagnostic(InstanceChanged, operation~)
+    }
+    headers["If-Modified-Since-Version"] = item.version.0.to_string()
+  }
+  let reply = client.read({
+    url: client.url + "users/0/items/" + key.0,
+    operation,
+    headers,
+  })
+  if reply.status == 304 {
+    return NotModified
+  }
+  guard reply.status == 200 else {
+    let reason = match reply.status {
+      404 => NotFound
+      401 => AuthRequired
+      501 => UnsupportedVersion
+      412 => InstanceChanged
+      _ => HttpError
+    }
+    raise diagnostic(reason, operation~, status=reply.status)
+  }
+  try {
+    guard reply.headers.get("Last-Modified-Version") is Some(v) && digits(v) else {
+      fail("missing version")
+    }
+    let version = @string.parse_int64(v, radix=10)
+    let item = decode_item(
+      @json.parse(
+        @utf8.decode(reply.body),
+        reject_duplicate_keys=true,
+        preserve_number_repr=true,
+      ),
+      id,
+    )
+    guard item.key.0 == key.0 && item.version.0 == version else {
+      fail("inconsistent identity")
+    }
+    Modified(item)
+  } catch {
+    _ => raise diagnostic(InvalidResponse, status=200, operation~)
+  }
+}
+
+///|
+fn nonnegative(value : Json) -> Int64 raise {
+  let s = value.stringify()
+  guard digits(s) else { fail("expected unsigned integer") }
+  @string.parse_int64(s, radix=10)
+}
+
+///|
+fn decode_item(raw : Json, id : ServerId) -> Item raise {
+  guard raw
+    is {
+      "key": String(k),
+      "version": v,
+      "library": { "type": "user", "id": user, .. },
+      "data": Object(fields),
+      ..
+    } else {
+    fail("invalid item")
+  }
+  ignore(nonnegative(user))
+  let version = nonnegative(v)
+  let key = ItemKey::parse(k)
+  if fields.get("key") is Some(nested) && nested != Json::string(k) {
+    fail("key mismatch")
+  }
+  if fields.get("version") is Some(nested) && nonnegative(nested) != version {
+    fail("version mismatch")
+  }
+  guard fields.get("itemType") is Some(String(item_type)) &&
+    !item_type.trim().is_empty() else {
+    fail("missing type")
+  }
+  {
+    key,
+    item_type,
+    data: classify(item_type, fields),
+    library: Personal,
+    server_id: id,
+    version: ObjectVersion(version),
+    raw,
+  }
+}

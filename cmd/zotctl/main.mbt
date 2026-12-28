@@ -1,18 +1,38 @@
 ///|
+fn local_options(cmd : @clap.Command) -> @clap.Command {
+  cmd
+  .arg(@clap.Arg::new("verbose").long("verbose").action(SetTrue))
+  .arg(@clap.Arg::new("timeout").long("timeout").value_name("MS"))
+  .arg(@clap.Arg::new("base-url").long("base-url").value_name("URL"))
+  .arg(@clap.Arg::new("json").long("json").action(SetTrue))
+}
+
+///|
 fn command() -> @clap.Command {
   @clap.Command::new("zotctl")
   .bin_name("zotctl")
   .version(@sdk.VERSION)
   .about(
-    "An independent CLI for Zotero. Diagnose a local service or run an offline demo.",
+    "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo.",
   )
   .subcommand(
-    @clap.Command::new("status")
-    .about("Identify the local Zotero service without accessing a library")
-    .arg(@clap.Arg::new("verbose").long("verbose").action(SetTrue))
-    .arg(@clap.Arg::new("timeout").long("timeout").value_name("MS"))
-    .arg(@clap.Arg::new("base-url").long("base-url").value_name("URL"))
-    .arg(@clap.Arg::new("json").long("json").action(SetTrue)),
+    local_options(
+      @clap.Command::new("status").about(
+        "Identify the local Zotero service without accessing a library",
+      ),
+    ),
+  )
+  .subcommand(
+    @clap.Command::new("item")
+    .about("Inspect personal library items")
+    .subcommand_required(true)
+    .subcommand(
+      local_options(
+        @clap.Command::new("get")
+        .about("Read a single item by key")
+        .arg(@clap.Arg::new("key").index(1).required(true)),
+      ),
+    ),
   )
   .subcommand(
     @clap.Command::new("demo")
@@ -54,17 +74,21 @@ fn render_offline(cli : @clap.Command, matches : @clap.ArgMatches) -> String {
 }
 
 ///|
-async fn report(
+async fn[T] report(
   json : Bool,
   code : String,
   message : String,
   exit : Int32,
   status? : Int32,
   delay? : BigInt,
-) -> Unit {
+  key? : String,
+) -> T {
   let fields : Map[String, Json] = { "code": code, "message": message }
   if status is Some(n) {
     fields["http_status"] = Json::number(n.to_double())
+  }
+  if key is Some(k) {
+    fields["details"] = { "library": "personal", "key": k }
   }
   if delay is Some(n) {
     fields["details"] = {
@@ -106,6 +130,67 @@ fn client_from_options(options : @clap.ArgMatches) -> @sdk.Client raise {
 }
 
 ///|
+async fn configured_client(options : @clap.ArgMatches) -> @sdk.Client {
+  client_from_options(options) catch {
+    _ =>
+      report(
+        options.get_flag("json"),
+        "INVALID_CONFIG",
+        "Invalid local API URL or timeout",
+        2,
+      )
+  }
+}
+
+///|
+async fn report_failure(json : Bool, f : @sdk.Failure, key? : String) -> Unit {
+  let (code, message, exit) = match f.reason {
+    InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
+    NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
+    Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
+    Timeout => ("TIMEOUT", "Zotero request timed out", 1)
+    ApiDisabled =>
+      ("API_DISABLED", "Enable the local API in Zotero settings", 1)
+    AuthRequired => ("AUTH_REQUIRED", "Authorization required", 3)
+    UnsupportedVersion =>
+      ("UNSUPPORTED_VERSION", "Expected Zotero 10 and Local API v3", 1)
+    InvalidResponse => ("INVALID_RESPONSE", "Invalid Zotero response", 1)
+    _ => ("HTTP_ERROR", "Local API request failed", 1)
+  }
+  report(
+    json,
+    code,
+    message,
+    exit,
+    key?=if f.reason is NotFound { key } else { None },
+    status?=f.http_status,
+    delay?=f.retry_after_seconds,
+  )
+}
+
+///|
+fn item_details(item : @sdk.Item) -> String {
+  let header = "Library: personal\nKey: \{item.key.0}\nVersion: \{item.version.0}\nType: \{item.item_type}\n"
+  guard item.data is Bibliography(b) else { return header }
+  let names = b.creators
+    .map(c => {
+      match c {
+        Person(_, first, last) =>
+          if first.is_empty() {
+            last
+          } else {
+            first + " " + last
+          }
+        Institution(_, name) => name
+      }
+    })
+    .join(", ")
+  let doi = b.doi.unwrap_or("(missing)")
+  header +
+  "Title: \{b.title}\nCreators: \{names}\nDate: \{b.date}\nDOI: \{doi}\n"
+}
+
+///|
 async fn main {
   let args = @env.args()
   // clap parses a separate negative value as a short option. Keep genuine
@@ -130,53 +215,53 @@ async fn main {
       return
     }
   }
-  if matches.subcommand() is Some(("status", options)) {
-    let json = options.get_flag("json")
-    let client = client_from_options(options) catch {
-      _ =>
-        return report(
-          json, "INVALID_CONFIG", "Invalid local API URL or timeout", 2,
-        )
-    }
-    let info = client.server_info() catch {
-      @sdk.ClientError(f) => {
-        let (code, message, exit) = match f.reason {
-          Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
-          Timeout => ("TIMEOUT", "Zotero request timed out", 1)
-          ApiDisabled =>
-            ("API_DISABLED", "Enable the local API in Zotero settings", 1)
-          AuthRequired => ("AUTH_REQUIRED", "Authorization required", 3)
-          UnsupportedVersion =>
-            ("UNSUPPORTED_VERSION", "Expected Zotero 10 and Local API v3", 1)
-          InvalidResponse => ("INVALID_RESPONSE", "Invalid Zotero response", 1)
-          _ => ("HTTP_ERROR", "Local API request failed", 1)
-        }
-        return report(
-          json,
-          code,
-          message,
-          exit,
-          status?=f.http_status,
-          delay?=f.retry_after_seconds,
-        )
+  match matches.subcommand() {
+    Some(("item", item)) => {
+      let (_, options) = item.subcommand().unwrap()
+      let json = options.get_flag("json")
+      let key = @sdk.ItemKey::parse(options.get_one("key").unwrap()) catch {
+        _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
       }
-      e => raise e
+      let client = configured_client(options)
+      let value = client.personal_library().items().get(key) catch {
+          @sdk.ClientError(f) => return report_failure(json, f, key=key.0)
+          e => raise e
+        }
+      if !json {
+        return @stdio.stdout.text.write(item_details(value))
+      }
+      let result : Json = {
+        "data": value.raw,
+        "meta": {
+          "schema_version": 1,
+          "library": "personal",
+          "server_id": value.server_id.0,
+        },
+      }
+      @stdio.stdout.text.write(result.stringify() + "\n")
     }
-    if !json {
-      @stdio.stdout.text.write(
-        "Zotero: \{info.desktop_version}\nAPI: \{info.api_version}\nSchema: \{info.zotero_schema_version}\nServer: \{info.server_id.0}\n",
-      )
-      return
+    Some(("status", options)) => {
+      let json = options.get_flag("json")
+      let client = configured_client(options)
+      let info = client.server_info() catch {
+        @sdk.ClientError(f) => return report_failure(json, f)
+        e => raise e
+      }
+      if !json {
+        @stdio.stdout.text.write(
+          "Zotero: \{info.desktop_version}\nAPI: \{info.api_version}\nSchema: \{info.zotero_schema_version}\nServer: \{info.server_id.0}\n",
+        )
+        return
+      }
+      let data : Json = {
+        "desktop_version": info.desktop_version,
+        "api_version": info.api_version,
+        "zotero_schema_version": info.zotero_schema_version,
+        "server_id": info.server_id.0,
+      }
+      let result : Json = { "data": data, "meta": { "schema_version": 1 } }
+      @stdio.stdout.text.write(result.stringify() + "\n")
     }
-    let data : Json = {
-      "desktop_version": info.desktop_version,
-      "api_version": info.api_version,
-      "zotero_schema_version": info.zotero_schema_version,
-      "server_id": info.server_id.0,
-    }
-    let result : Json = { "data": data, "meta": { "schema_version": 1 } }
-    @stdio.stdout.text.write(result.stringify() + "\n")
-  } else {
-    @stdio.stdout.text.write(render_offline(cli, matches))
+    _ => @stdio.stdout.text.write(render_offline(cli, matches))
   }
 }

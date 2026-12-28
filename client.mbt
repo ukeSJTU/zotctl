@@ -17,13 +17,20 @@ priv struct Reply {
 }
 
 ///|
+priv struct Request {
+  url : String
+  operation : String
+  headers : Map[@http.CaseInsensitiveString, String]
+}
+
+///|
 struct Client {
   mut instance : ServerId?
   url : String
   timeout : Int32
   now : () -> Int64
   wait : async (Int32) -> Unit noraise
-  send : async (String, Int32) -> Reply
+  send : async (Request, Int32) -> Reply
 }
 
 ///|
@@ -36,12 +43,17 @@ fn transport_reason(e : Error) -> Reason {
 }
 
 ///|
-async fn get(url : String, timeout : Int32) -> Reply {
+async fn get(req : Request, timeout : Int32) -> Reply {
   let mut status = None
   @async.with_timeout(timeout, () => {
-    let (header, body) = @http.get_stream(url)
+    let (header, body) = @http.get_stream(req.url, headers=req.headers)
     defer body.close()
     status = Some(header.code)
+    if req.headers.get("Zotero-Server-ID") is Some(expected) &&
+      header.headers.get("Zotero-Server-ID") is Some(actual) &&
+      actual != expected {
+      raise diagnostic(InstanceChanged, status?, operation=req.operation)
+    }
     {
       status: header.code,
       headers: header.headers,
@@ -56,7 +68,10 @@ async fn get(url : String, timeout : Int32) -> Reply {
       if @async.is_being_cancelled() {
         raise e
       }
-      raise diagnostic(transport_reason(e), status?)
+      if e is ClientError(_) {
+        raise e
+      }
+      raise diagnostic(transport_reason(e), status?, operation=req.operation)
     }
   }
 }
@@ -65,6 +80,7 @@ async fn get(url : String, timeout : Int32) -> Reply {
 #derive(Eq, Debug)
 pub enum Reason {
   InputError
+  NotFound
   ApiDisabled
   AuthRequired
   HttpError
@@ -170,9 +186,14 @@ pub fn Client::new(
 }
 
 ///|
-fn diagnostic(reason : Reason, status? : Int32, delay? : BigInt) -> ClientError {
+fn diagnostic(
+  reason : Reason,
+  status? : Int32,
+  delay? : BigInt,
+  operation~ : String = "server_info",
+) -> ClientError {
   ClientError({
-    operation: "server_info",
+    operation,
     reason,
     http_status: status,
     retry_after_seconds: delay,
@@ -180,20 +201,23 @@ fn diagnostic(reason : Reason, status? : Int32, delay? : BigInt) -> ClientError 
 }
 
 ///|
-async fn Client::read_root(self : Client) -> Reply {
+async fn Client::read(self : Client, req : Request) -> Reply {
   let backoff = [500, 1000]
   for attempt = 0 {
     let exhausted = attempt == backoff.length()
-    let r = (self.send)(self.url, self.timeout) catch {
+    let r = (self.send)(req, self.timeout) catch {
       e => {
         if @async.is_being_cancelled() {
+          raise e
+        }
+        if e is ClientError({ reason: InstanceChanged, .. }) {
           raise e
         }
         if exhausted {
           if e is ClientError(_) {
             raise e
           }
-          raise diagnostic(transport_reason(e))
+          raise diagnostic(transport_reason(e), operation=req.operation)
         }
         (self.wait)(backoff[attempt])
         continue attempt + 1
@@ -208,7 +232,12 @@ async fn Client::read_root(self : Client) -> Reply {
       None => None
     }
     if seconds is Some(n) && n > 30 {
-      raise diagnostic(HttpError, status=r.status, delay?=seconds)
+      raise diagnostic(
+        HttpError,
+        status=r.status,
+        delay?=seconds,
+        operation=req.operation,
+      )
     }
     if exhausted {
       break r
@@ -235,7 +264,11 @@ async fn Client::read_root(self : Client) -> Reply {
 /// }
 /// ```
 pub async fn Client::server_info(self : Client) -> ServerInfo {
-  let reply = self.read_root()
+  let reply = self.read({
+    url: self.url,
+    operation: "server_info",
+    headers: {},
+  })
   guard reply.status == 200 else {
     let reason = match reply.status {
       403 => ApiDisabled

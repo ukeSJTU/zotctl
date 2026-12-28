@@ -1,0 +1,218 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(args : Array[String]) -> @process.ProcessResult {
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    args,
+    accepted_exit_code=_ => true,
+    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+async fn detail(
+  args : Array[String],
+  status~ : Int32 = 200,
+  root~ : Int32 = 200,
+  changed~ : Bool = false,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        if req.path == "/api/" {
+          conn.send_response(root, "Root", extra_headers=service_headers())
+        } else {
+          assert_true(req.meth is Get)
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          let headers = service_headers()
+          headers["Last-Modified-Version"] = "7"
+          if changed {
+            headers["Zotero-Server-ID"] = "different"
+          }
+          conn.send_response(status, "Resource", extra_headers=headers)
+          if status == 200 {
+            let body =
+              #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":0},"data":{"itemType":"book","title":"Fixture Alpha","date":"2024","creators":[{"creatorType":"author","name":"Lab"}],"future":42}}
+            conn.text.write(body)
+          } else if status != 304 {
+            conn.write(b"SENSITIVE")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          "item",
+          "get",
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+          ..args,
+        ],
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "item get JSON retains raw data and personal identity" {
+  let (r, paths) = detail(["ABCD2345", "--json"])
+  assert_eq(r.stderr_text(), "")
+  assert_eq(r.exit_code, 0)
+  assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+  let out = r.stdout_text()
+  assert_true(out.has_suffix("\n"))
+  assert_true(
+    @json.parse(out)
+    is {
+      "data": {
+        "key": "ABCD2345",
+        "version": 7,
+        "library": { "type": "user", .. },
+        "data": {
+          "itemType": "book",
+          "title": "Fixture Alpha",
+          "future": 42,
+          ..
+        },
+        ..
+      },
+      "meta": {
+        "schema_version": 1,
+        "server_id": "fixture-01",
+        "library": "personal",
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "item get displays missing DOI and source fields" {
+  let (r, _) = detail(["ABCD2345"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  for
+    part in [
+      "ABCD2345", "personal", "Version: 7", "book", "Fixture Alpha", "Lab", "2024",
+      "DOI: (missing)",
+    ] {
+    assert_true(r.stdout_text().contains(part))
+  }
+}
+
+///|
+fn check_error(
+  result : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+  status : Int32?,
+) -> Unit raise {
+  assert_eq(result.exit_code, exit)
+  assert_eq(result.stdout_text(), "")
+  let err = result.stderr_text()
+  assert_true(err.has_suffix("\n") && !err.contains("SENSITIVE"))
+  let doc = @json.parse(err)
+  guard doc
+    is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(err)
+  }
+  assert_true(
+    fields.get("message") is Some(String(message)) && !message.is_empty(),
+  )
+  assert_eq(fields.get("code"), Some(Json::string(code)))
+  assert_eq(
+    fields.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+}
+
+///|
+async test "item get rejects bad input before discovery" {
+  for args in [["ABCD1234", "--json"], ["ABCD2345", "--timeout", "0", "--json"]] {
+    let (r, paths) = detail(args)
+    assert_true(paths.is_empty())
+    check_error(
+      r,
+      if args.length() == 2 {
+        "INVALID_INPUT"
+      } else {
+        "INVALID_CONFIG"
+      },
+      2,
+      None,
+    )
+  }
+  for args in [["--json"], ["ABCD2345", "EFGH5678", "--json"]] {
+    let (r, paths) = detail(args)
+    assert_true(paths.is_empty())
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(r.stderr_text().contains("Usage:"))
+  }
+}
+
+///|
+async test "item get diagnoses discovery and resource failures separately" {
+  let args = ["ABCD2345", "--json", "--verbose"]
+  let (blocked, paths) = detail(args, root=403)
+  assert_eq(paths, ["/api/"])
+  check_error(blocked, "API_DISABLED", 1, Some(403))
+  for
+    (status, code, exit) in [
+      (404, "ITEM_NOT_FOUND", 1),
+      (403, "HTTP_ERROR", 1),
+      (401, "AUTH_REQUIRED", 3),
+      (501, "UNSUPPORTED_VERSION", 1),
+      (412, "INSTANCE_CHANGED", 4),
+      (200, "INSTANCE_CHANGED", 4),
+      (304, "INVALID_RESPONSE", 1),
+    ] {
+    let (r, requests) = detail(args, status~, changed=status == 200)
+    assert_eq(requests.length(), 2)
+    check_error(r, code, exit, Some(status))
+    if status == 404 {
+      assert_true(
+        @json.parse(r.stderr_text())
+        is {
+          "error": {
+            "details": { "library": "personal", "key": "ABCD2345", .. },
+            ..
+          },
+          ..
+        },
+      )
+    }
+  }
+}

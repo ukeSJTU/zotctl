@@ -6,7 +6,7 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Neither command accesses a library or credentials.
+not require Zotero. Use `item get` to read one personal library item. No command accesses credentials.
 
 ## Try the demo
 
@@ -69,6 +69,38 @@ fn main {
 }
 ```
 
+## Read a personal library item
+
+Replace the sample key with an existing key. Keys have eight characters:
+uppercase A–Z except O, and digits 2–9.
+
+```sh
+zotctl item get ABCD2345
+zotctl item get ABCD2345 --json
+```
+
+JSON preserves the original response in `data`, including unknown fields.
+`meta` identifies the server, personal library and output schema. Invalid keys
+exit 2 before any request. Missing items exit 1 with `ITEM_NOT_FOUND`;
+a changed database exits 4 with `INSTANCE_CHANGED`.
+
+```moonbit
+fn main {
+  let items = @sdk.Client::new().personal_library().items()
+  let key = @sdk.ItemKey::parse("ABCD2345")
+  let cached = items.get(key)
+  let current = match items.get_if_modified(key, cached) {
+    NotModified => cached
+    Modified(item) => item
+  }
+  println(current.item_type)
+}
+```
+
+Only revalidate a positive object version from the same key, library and
+database instance. A 304 response does not carry a new object. Inspect
+`item.data` for typed bibliography fields or `item.raw` for the entire object.
+
 ## Development
 
 The default build target is Native. The root package contains the SDK.
@@ -81,6 +113,7 @@ moon fmt --check
 moon check --deny-warn
 moon test
 moon build --release
+moon test tests/item.mbtx --deny-warn
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

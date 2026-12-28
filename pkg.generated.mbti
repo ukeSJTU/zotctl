@@ -4,6 +4,7 @@ package "ukeSJTU/zotctl"
 import {
   "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -16,9 +17,33 @@ pub suberror ClientError {
 }
 
 // Types and methods
+pub struct BibliographicData {
+  title : String
+  date : String
+  doi : String?
+  url : String
+  abstract_note : String
+  tags : Array[String]
+  collections : Array[CollectionKey]
+  creators : Array[Creator]
+}
+
 type Client
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
+pub fn Client::personal_library(Self) -> Library
 pub async fn Client::server_info(Self) -> ServerInfo
+
+pub struct CollectionKey(String)
+
+pub enum ConditionalRead[T] {
+  Modified(T)
+  NotModified
+}
+
+pub enum Creator {
+  Person(String, String, String)
+  Institution(String, String)
+}
 
 #derive(@debug.Debug)
 pub struct Failure {
@@ -28,9 +53,44 @@ pub struct Failure {
   retry_after_seconds : @bigint.BigInt?
 }
 
+pub struct Item {
+  key : ItemKey
+  library : LibraryId
+  server_id : ServerId
+  version : ObjectVersion
+  item_type : String
+  data : ItemData
+  raw : @json.Json
+}
+
+pub enum ItemData {
+  Bibliography(BibliographicData)
+  Note
+  Attachment
+  Annotation
+  Unknown
+}
+
+pub struct ItemKey(String)
+pub fn ItemKey::parse(String) -> Self raise ClientError
+
+type Items
+pub async fn Items::get(Self, ItemKey) -> Item
+pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item]
+
+type Library
+pub fn Library::items(Self) -> Items
+
+pub enum LibraryId {
+  Personal
+}
+
+pub struct ObjectVersion(Int64)
+
 #derive(Eq, @debug.Debug)
 pub enum Reason {
   InputError
+  NotFound
   ApiDisabled
   AuthRequired
   HttpError
