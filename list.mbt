@@ -180,6 +180,7 @@ async fn Items::scan_pages(
   top : Bool,
   since : Int64?,
   operation : String,
+  keys? : Array[ItemKey],
 ) -> Scan {
   let records : Map[String, Item] = Map([])
   let mut version = 0L
@@ -188,7 +189,12 @@ async fn Items::scan_pages(
   // after deletions and do not chase concurrent additions indefinitely.
   for offset = 0, size = 100, bound = 2147483647 {
     let page = self.fetch_page(
-      query.path(top, offset, size, since),
+      query.path(top, offset, size, since) +
+      (if keys is Some(k) {
+        "&itemKey=" + k.map(key => key.0).join(",")
+      } else {
+        ""
+      }),
       offset,
       size,
       operation,

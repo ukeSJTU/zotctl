@@ -39,6 +39,7 @@ async fn detail(
   status~ : Int32 = 200,
   root~ : Int32 = 200,
   changed~ : Bool = false,
+  second_status? : Int32,
 ) -> (@process.ProcessResult, Array[String]) {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
@@ -52,16 +53,41 @@ async fn detail(
         } else {
           assert_true(req.meth is Get)
           assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          assert_true(
+            req.headers.get("Authorization") is None &&
+            req.headers.get("Zotero-API-Key") is None,
+          )
+          let many = req.path.contains("itemKey=")
           let headers = service_headers()
+          if many {
+            headers["Total-Results"] = "1"
+          }
           headers["Last-Modified-Version"] = "7"
           if changed {
             headers["Zotero-Server-ID"] = "different"
+          }
+          let is_second_batch = many && paths.length() == 3
+          let status = if is_second_batch {
+            second_status.unwrap_or(status)
+          } else {
+            status
+          }
+          if is_second_batch {
+            headers["Last-Modified-Version"] = "8"
           }
           conn.send_response(status, "Resource", extra_headers=headers)
           if status == 200 {
             let body =
               #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":0},"data":{"itemType":"book","title":"Fixture Alpha","date":"2024","creators":[{"creatorType":"author","name":"Lab"}],"future":42}}
-            conn.text.write(body)
+            conn.text.write(
+              if is_second_batch && second_status is Some(200) {
+                "SENSITIVE"
+              } else if many {
+                "[" + body + "]"
+              } else {
+                body
+              },
+            )
           } else if status != 304 {
             conn.write(b"SENSITIVE")
           }
@@ -174,13 +200,11 @@ async test "item get rejects bad input before discovery" {
       None,
     )
   }
-  for args in [["--json"], ["ABCD2345", "EFGH5678", "--json"]] {
-    let (r, paths) = detail(args)
-    assert_true(paths.is_empty())
-    assert_eq(r.exit_code, 2)
-    assert_eq(r.stdout_text(), "")
-    assert_true(r.stderr_text().contains("Usage:"))
-  }
+  let (r, paths) = detail(["--json"])
+  assert_true(paths.is_empty())
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+  assert_true(r.stderr_text().contains("Usage:"))
 }
 
 ///|
@@ -215,4 +239,103 @@ async test "item get diagnoses discovery and resource failures separately" {
       )
     }
   }
+}
+
+///|
+async test "Z017 item get reports mixed keys in input order" {
+  let (r, paths) = detail(["bad", "ABCD2345", "bad", "EFGH5678", "--json"])
+  assert_eq(r.exit_code, 5)
+  assert_eq(r.stderr_text(), "")
+  assert_true(
+    paths.length() == 2 && paths[1].contains("itemKey=ABCD2345,EFGH5678"),
+  )
+  assert_true(r.stdout_text().has_suffix("\n"))
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        {
+          "index": 0,
+          "status": "Failed",
+          "key": "bad",
+          "error": { "code": "INVALID_INPUT", .. },
+          ..
+        },
+        {
+          "index": 1,
+          "status": "Found",
+          "item": { "data": { "future": 42, .. }, .. },
+          ..
+        },
+        {
+          "index": 3,
+          "status": "Failed",
+          "key": "EFGH5678",
+          "error": { "code": "ITEM_NOT_FOUND", .. },
+          ..
+        },
+      ],
+      "meta": {
+        "schema_version": 1,
+        "library": "personal",
+        "library_version": 7,
+        "server_id": "fixture-01",
+        "warnings": [],
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "Z017 item get reports table fields safely" {
+  let (r, _) = detail(["ABCD2345", "bad\u001b\nkey", "EFGH5678"])
+  assert_eq(r.exit_code, 5)
+  let out = r.stdout_text()
+  for
+    field in [
+      "Index", "Key", "Status", "Fixture Alpha", "INVALID_INPUT", "ITEM_NOT_FOUND",
+    ] {
+    assert_true(out.contains(field))
+  }
+  assert_false(out.contains("\u001b"))
+}
+
+///|
+async test "Z017 batch cardinality precedes deduplication" {
+  let (r, _) = detail(["ABCD2345", "--json", "ABCD2345"])
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is { "data": [{ "index": 0, "status": "Found", .. }], .. },
+  )
+  let (bad, paths) = detail(["bad", "bad", "--json"])
+  assert_eq(bad.exit_code, 5)
+  assert_true(paths.is_empty())
+  assert_true(
+    @json.parse(bad.stdout_text())
+    is { "meta": { "server_id": Null, "library_version": Null, .. }, .. },
+  )
+}
+
+///|
+async test "Z017 second batch errors never leak the first report" {
+  let keys = Array::makei(51, i => {
+    "KEYS22" + (i / 8 + 2).to_string() + (i % 8 + 2).to_string()
+  })
+  for
+    (second_status, code, exit) in [
+      (404, "HTTP_ERROR", 1),
+      (412, "INSTANCE_CHANGED", 4),
+      (200, "INVALID_RESPONSE", 1),
+    ] {
+    let (r, paths) = detail(["--json", "--verbose", ..keys], second_status~)
+    assert_eq(paths.length(), 3)
+    check_error(r, code, exit, Some(second_status))
+    assert_false(r.stderr_text().contains("KEYS"))
+  }
+  let (r, _) = detail(keys)
+  assert_eq(r.stderr_text(), "LIBRARY_CHANGED\n")
+  assert_eq(r.exit_code, 5)
 }

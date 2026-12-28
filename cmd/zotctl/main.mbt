@@ -31,8 +31,13 @@ fn command() -> @clap.Command {
     .subcommand(
       local_options(
         @clap.Command::new("get")
-        .about("Read a single item by key")
-        .arg(@clap.Arg::new("key").index(1).required(true)),
+        .about("Read one item or report multiple keys in input order")
+        .arg(
+          @clap.Arg::new("key")
+          .index(1)
+          .required(true)
+          .num_args(@clap.ValueRange::at_least(1)),
+        ),
       ),
     ),
   )
@@ -237,7 +242,11 @@ async fn main {
         return run_list(options)
       }
       let json = options.get_flag("json")
-      let key = @sdk.ItemKey::parse(options.get_one("key").unwrap()) catch {
+      let keys = options.get_many("key").unwrap()
+      if keys.length() > 1 {
+        return run_many(options, keys)
+      }
+      let key = @sdk.ItemKey::parse(keys[0]) catch {
         _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
       }
       let client = configured_client(options)

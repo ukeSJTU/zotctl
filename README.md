@@ -101,6 +101,22 @@ Only revalidate a positive object version from the same key, library and
 database instance. A 304 response does not carry a new object. Inspect
 `item.data` for typed bibliography fields or `item.raw` for the entire object.
 
+## Read multiple explicit keys
+
+```sh
+zotctl item get ABCD2345 EFGH5678 ABCD2345 --json
+```
+
+Two or more arguments select batch mode. Each distinct key keeps its first
+zero-based input index. Extra children are ignored unless explicitly selected.
+The JSON `data` array contains `Found` rows with an `item`, or `Failed` rows
+with `error.code` set to `INVALID_INPUT` or `ITEM_NOT_FOUND`. Exit 5 means
+at least one row failed. A request failure emits no partial report.
+
+The SDK's `Items::get_many` also accepts a single key. Inspect each entry's
+`result` for `Found(item)`, `InvalidKey` or `Missing`. Invalid keys stay local.
+If none are valid, the report has no server ID or library version.
+
 ## Browse personal library items
 
 ```sh
