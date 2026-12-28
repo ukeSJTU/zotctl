@@ -147,14 +147,22 @@ empty, all-whitespace and NUL-containing input.
 step checks the parent in Zotero or writes to a library. Run the offline
 example with `moon test --target native .` in `examples/writing`.
 
-To check the target, call `items.preview_create(draft)` in an async
-function. Each call discovers the service and, for a child note, reads
-only the requested parent in the personal library. It must be a known
+To check the target, call `items.preview_create(draft)` on the selected
+personal or group library. Each call checks the service and, for a child note,
+reads only the requested parent from that library. The parent must be a known
 top-level bibliographic item outside the trash. The preview reports the
-instance, library, optional parent key and version, and proposed fields
-in `after`. It neither requests permission nor writes. It does not
-reserve the target: check again before submitting. The example tests
-use a synthetic loopback service for this step. Run `moon test --target native ./preview` from `examples/writing`.
+instance, selected library, optional parent key and version, and a fresh
+`after` with only the proposed note fields. A standalone preview only checks
+the service; it does not establish that a group exists. A parent read accepts
+a missing response instance header, as `Items::get` does; this is not proof
+of origin. Preview does not request permission, write, reserve the target, or
+guarantee that a subsequent write will succeed. Group write submissions and
+group note update previews remain unsupported; CLI `note create` still rejects
+group targets even with `--dry-run`.
+
+For a personal-library example using a synthetic loopback service, run
+`moon test --target native ./preview` from `examples/writing`. See also the
+[independent group child-note preview example](examples/groups/groups_test.mbt).
 
 ## Preview replacing an existing note from the SDK
 
@@ -287,9 +295,9 @@ write, and check a hand-derived HTML example.
 
 ## Submit one note with the SDK
 
-Use only a trusted, controlled local endpoint. Prepare a draft, check
-`items.preview_create(draft)`, and explicitly obtain permission with
-`client.authorize(app_name)`. Then keep the operation returned by
+Use only a trusted, controlled local endpoint and the personal library.
+Prepare a draft, check `items.preview_create(draft)`, and explicitly obtain
+permission with `client.authorize(app_name)`. Then keep the operation returned by
 `items.create(draft)` and call `op.submit(grant)`. This last call **writes**.
 It rechecks the instance and parent, but a check cannot prevent a change
 between discovery and delivery. Permission is scoped to the service and
@@ -801,14 +809,15 @@ Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
 keys, or use `export_keys` for raw strings. Preflight and native conversion use
 only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
-for CLI examples and selection rules. Group previews and write submissions
-still fail locally (`InputError`), and a rejected submission does not spend
-a grant.
+for CLI examples and selection rules. Group note creation preview is supported;
+`Notes::preview_update` and group write submissions still fail locally
+(`InputError`), and a rejected submission does not spend a grant.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
 for library discovery, group metadata, single-item and multi-key reads,
 top-level pages with conditional 304, direct children including a synthetic
-annotation, search through a child note, and BibTeX export. It uses a synthetic loopback service:
+annotation, search through a child note, BibTeX export, and child-note creation
+preview. It uses a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

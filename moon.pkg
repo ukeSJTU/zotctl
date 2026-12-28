@@ -11,6 +11,7 @@ import {
 
 import {
   "moonbitlang/core/async/socket",
+  "moonbitlang/core/debug",
 } for "test"
 
 supported_targets = "+native"

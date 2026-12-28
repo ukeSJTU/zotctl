@@ -1308,17 +1308,19 @@ async test "note preview never authorizes or writes" {
     }
     assert_eq(@fs.read_text(config), "SensitiveMarker =")
     @fs.remove(config)
-    check_failure(
-      run_auth(exe, home, json + flags, env={
-        "FIXTURE_TERMINALS": "both",
-        "ZOTCTL_LIBRARY": "group:9",
-      }),
-      2,
-      "INVALID_CONFIG",
-      None,
-    )
-    assert_true(paths.is_empty())
-    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    for mode in [[], ["--dry-run"]] {
+      check_failure(
+        run_auth(exe, home, base + mode + ["--json", "--verbose"] + flags, env={
+          "FIXTURE_TERMINALS": "both",
+          "ZOTCTL_LIBRARY": "group:9",
+        }),
+        2,
+        "INVALID_CONFIG",
+        None,
+      )
+      assert_true(paths.is_empty())
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    }
     let target = ["--parent", "ABCD2345"] + flags
     for
       (root_code, resource, exit, reason) in [

@@ -472,3 +472,41 @@ async test "independent Native SDK consumer reads a group book, its attachment a
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer previews a new child note in a group" {
+  let parent = "/api/groups/9007199254740993/items/ABCD2345"
+  with_group_example(
+    "group-note-preview-example",
+    (req, conn) => {
+      assert_eq(req.path, parent)
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      conn.send_response(200, "OK", extra_headers={
+        "Last-Modified-Version": "9007199254740995",
+      })
+      let body =
+        #|{"key":"ABCD2345","version":9007199254740995,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"book","title":"Group guide"}}
+      conn.text.write(body)
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let items = client.group_library(id).items()
+      let key = @sdk.ItemKey::parse("ABCD2345")
+      let draft = @sdk.NewItem::note(Text("Scope & limits"), parent=key)
+      let plan : @sdk.CreatePreview = items.preview_create(draft)
+      assert_eq(plan.server_id.0, "group-note-preview-example")
+      assert_true(plan.library is Group(group) && group.0 == id.0)
+      assert_true(plan.parent is Some(parent_key) && parent_key.0 == "ABCD2345")
+      assert_true(
+        plan.parent_version is Some(version) && version.0 == 9007199254740995L,
+      )
+      assert_eq(plan.after, {
+        "itemType": "note",
+        "parentItem": "ABCD2345",
+        "note": "<p>Scope &amp; limits</p>",
+      })
+      assert_eq(paths, ["/api/", parent])
+    },
+  )
+}

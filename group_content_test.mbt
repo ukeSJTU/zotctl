@@ -12,19 +12,6 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Items::preview_create is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    expect_library_input("items.preview_create", () => {
-      ignore(
-        group.items().preview_create(@zotctl.NewItem::note(Text("example"))),
-      )
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
 async test "group Notes::preview_update is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())

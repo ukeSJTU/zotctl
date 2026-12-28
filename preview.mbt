@@ -31,14 +31,21 @@ fn Item::note_parent_version(self : Item) -> ObjectVersion raise ClientError {
 }
 
 ///|
-/// Check the current target without requesting permission or writing.
+/// Preview a standalone or child note in the selected personal or group
+/// library without requesting permission or writing. Each call checks the
+/// service and reads only the specified parent, if any, from that library.
 /// Only a live, top-level bibliographic item can be a parent.
-/// A preview is not a reservation; check again before submitting.
+/// Discovery does not establish that a group exists or that a write is allowed.
+/// Like `Items::get`, a parent read accepts a missing response instance header;
+/// its absence is not proof of origin. A preview is not a reservation or a
+/// promise of success. Group note update previews and submissions are unsupported.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
-///   let draft = @zotctl.NewItem::note(Text("Summary"))
+///   let id = @zotctl.GroupId::parse("9007199254740993")
+///   let items = @zotctl.Client::new().group_library(id).items()
+///   let parent = @zotctl.ItemKey::parse("ABCD2345")
+///   let draft = @zotctl.NewItem::note(Text("Summary"), parent~)
 ///   let preview : async () -> @zotctl.CreatePreview = () => {
 ///     items.preview_create(draft)
 ///   }
@@ -49,7 +56,6 @@ pub async fn Items::preview_create(
   self : Items,
   draft : NewItem,
 ) -> CreatePreview {
-  self.library.require_personal("items.preview_create")
   self.preview_target(draft, self.library.client.server_info())
 }
 
@@ -65,7 +71,7 @@ async fn Items::preview_target(
   }
   {
     server_id: info.server_id,
-    library: Personal,
+    library: self.library.target_id(),
     parent: draft.parent,
     parent_version,
     after: draft.to_json(),
