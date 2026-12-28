@@ -5,8 +5,8 @@ struct Notes {
 
 ///|
 /// Obtain a note handle sharing the client's binding without connecting.
-/// Preview a replacement in the selected personal or group library.
-/// Only personal replacements can be submitted. For note creation use
+/// Preview and strictly replace an existing note in the selected personal or
+/// group library. Submission requires explicit authorization. For note creation use
 /// `Items::preview_create` and `Items::create`.
 ///
 /// ```mbt check
@@ -45,7 +45,8 @@ const PREVIEW_NOTE_UPDATE = "notes.preview_update"
 /// compares the strings, not how they render.
 ///
 /// This read neither requests permission nor writes. It does not reserve the
-/// observed version or guarantee later state. Group previews cannot be submitted.
+/// observed version or guarantee later state. Use `Notes::update` on the same
+/// library to prepare a replacement for explicit authorization and submission.
 ///
 /// ```mbt check
 /// test {

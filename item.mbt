@@ -59,8 +59,8 @@ pub fn Client::personal_library(self : Client) -> Library {
 /// `list_if_modified`, `children`, `search`, `export_items`, `export_keys`,
 /// and `preview_create`. With explicit authorization, they also support
 /// single-note `create`, single-batch `create_batch`, and successive batches
-/// with `create_many`. Use `Library::notes` to preview replacing a group
-/// note; submitting group replacements is unsupported.
+/// with `create_many`. Use `Library::notes` to preview and strictly replace
+/// an existing group note with explicit authorization.
 ///
 /// ```mbt check
 /// test {
@@ -105,14 +105,6 @@ fn LibraryId::api_path(self : LibraryId) -> String {
     Personal => "users/0"
     Group(group) => "groups/\{group.0}"
   }
-}
-
-///|
-fn Library::require_personal(
-  self : Library,
-  operation : String,
-) -> Unit raise ClientError {
-  guard self.group_id is None else { raise diagnostic(InputError, operation~) }
 }
 
 ///|

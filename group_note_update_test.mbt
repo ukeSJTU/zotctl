@@ -3,8 +3,11 @@ async fn check_local_note_update_refusal(
   operation : @zotctl.NoteUpdateOperation,
   grant : @zotctl.Authorization,
   matches_reason : (@zotctl.Reason) -> Bool,
+  check_outcome~ : (@zotctl.NoteUpdateOutcome?) -> Unit raise = outcome => {
+    assert_true(outcome is None)
+  },
 ) -> Unit {
-  assert_true(operation.outcome() is None)
+  check_outcome(operation.outcome())
   let failure = expect_failure(() => ignore(operation.submit(grant)))
   check_note_failure(
     failure,
@@ -13,7 +16,7 @@ async fn check_local_note_update_refusal(
     status=None,
     key=None,
   )
-  assert_true(operation.outcome() is None)
+  check_outcome(operation.outcome())
 }
 
 ///|
@@ -102,12 +105,6 @@ async test "Notes::update never submits a group preview through a personal notes
         if secret == target_key {
           return
         }
-        for preview in [group_preview, other_preview, personal_preview] {
-          check_local_note_update_refusal(group.update(preview), grant, reason => {
-            reason is InputError
-          })
-          assert_true(requests.is_empty())
-        }
         with_note_update_service(
           (_, _, _) => fail("mismatched preview must not reach another service"),
           (foreign, foreign_requests, foreign_url) => {
@@ -142,4 +139,232 @@ async test "Notes::update never submits a group preview through a personal notes
       secret~,
     )
   }
+}
+
+///|
+fn replacement_library(
+  client : @zotctl.Client,
+  id : String,
+) -> @zotctl.Library raise {
+  if id == "personal" {
+    client.personal_library()
+  } else {
+    client.group_library(@zotctl.GroupId::parse(id))
+  }
+}
+
+///|
+fn replacement_items_path(id : String) -> String {
+  if id == "personal" {
+    "/api/users/0/items"
+  } else {
+    "/api/groups/\{id}/items"
+  }
+}
+
+///|
+async test "Notes::update rejects every different library before the grant or transport" {
+  let instance = "group-replacement-binding"
+  let ids = ["personal", "7", "9007199254740993"]
+  let mut active = "personal"
+  with_note_update_service(
+    (req, _, conn) => {
+      if req.meth is Get {
+        assert_eq(req.path, replacement_items_path(active) + "/ABCD2345")
+        note_detail(
+          conn,
+          { "itemType": "note", "note": "Original", "parentItem": "EFGH2345" },
+          library=write_library(active),
+          instance=Some(instance),
+        )
+      } else {
+        assert_eq(req.path, replacement_items_path("7"))
+        write_note_update_report(
+          conn,
+          {
+            "successful": {},
+            "success": {},
+            "failed": {},
+            "unchanged": { "0": "ABCD2345" },
+          },
+          id=instance,
+        )
+      }
+    },
+    (client, requests, _) => {
+      let libraries = ids.map(id => replacement_library(client, id))
+      let previews = []
+      for i, library in libraries {
+        active = ids[i]
+        previews.push(
+          library
+          .notes()
+          .preview_update(
+            @zotctl.ItemKey::parse("ABCD2345"),
+            Html("Replacement"),
+          ),
+        )
+      }
+      let grant = client.authorize("Same-library fixture")
+      with_note_update_service(
+        (_, _, _) => fail("no foreign-service requests expected"),
+        (foreign, foreign_requests, _) => {
+          let collision = foreign.authorize("Colliding key fixture")
+          foreign_requests.clear()
+          requests.clear()
+          for i, library in libraries {
+            for j, preview in previews {
+              if i == j {
+                continue
+              }
+              let op = library.notes().update(preview)
+              assert_true(requests.is_empty())
+              check_local_note_update_refusal(op, grant, r => {
+                r is LibraryMismatch
+              })
+              check_local_note_update_refusal(op, collision, r => {
+                r is LibraryMismatch
+              })
+            }
+          }
+          let group = libraries[1].notes().update(previews[1])
+          check_local_note_update_refusal(group, collision, r => r is InputError)
+          assert_true(requests.is_empty() && foreign_requests.is_empty())
+        },
+        secret="ABCD2345",
+        id=() => instance,
+      )
+      active = "7"
+      let op = libraries[1].notes().update(previews[1])
+      assert_true(op.submit(grant) is Unchanged)
+      requests.clear()
+      check_local_note_update_refusal(op, grant, r => r is InputError, check_outcome=outcome => {
+        assert_true(outcome is Some(Unchanged))
+      })
+      let wrong = libraries[2].notes().update(previews[1])
+      let same = libraries[2].notes().update(previews[2])
+      check_local_note_update_refusal(wrong, grant, r => r is LibraryMismatch)
+      check_local_note_update_refusal(same, grant, r => r is AuthRequired)
+      assert_true(requests.is_empty())
+    },
+    id=() => instance,
+  )
+}
+
+///|
+async test "Notes::update protects exact and embedded group grant keys before service and use checks" {
+  for secret in ["9007199254740993", "199254"] {
+    let instance = "group-replacement-collision"
+    let mut detail_library = "9007199254740993"
+    with_note_update_service(
+      (req, _, conn) => {
+        if req.meth is Get {
+          assert_eq(
+            req.path,
+            replacement_items_path(detail_library) + "/ABCD2345",
+          )
+          note_detail(
+            conn,
+            { "itemType": "note", "note": "Original" },
+            library=write_library(detail_library),
+            instance=Some(instance),
+          )
+        } else {
+          assert_eq(req.path, replacement_items_path("personal"))
+          write_note_update_report(
+            conn,
+            {
+              "successful": {},
+              "success": {},
+              "failed": {},
+              "unchanged": { "0": "ABCD2345" },
+            },
+            id=instance,
+          )
+        }
+      },
+      (client, requests, _) => {
+        let notes = replacement_library(client, detail_library).notes()
+        let key = @zotctl.ItemKey::parse("ABCD2345")
+        let preview = notes.preview_update(key, Html("Replacement"))
+        let grant = client.authorize("Colliding group ID fixture")
+        let op = notes.update(preview)
+        requests.clear()
+        with_note_update_service((_, _, _) => fail("wrong service contacted"), (
+          foreign,
+          foreign_requests,
+          _,
+        ) => {
+          let wrong = replacement_library(foreign, detail_library)
+            .notes()
+            .update(preview)
+          check_local_note_update_refusal(wrong, grant, r => r is InputError)
+          assert_true(foreign_requests.is_empty())
+        })
+        check_local_note_update_refusal(op, grant, r => r is InputError)
+        assert_true(requests.is_empty())
+        detail_library = "personal"
+        let personal = client.personal_library().notes()
+        let safe = personal.update(
+          personal.preview_update(key, Html("Replacement")),
+        )
+        assert_true(safe.submit(grant) is Unchanged)
+        requests.clear()
+        check_local_note_update_refusal(op, grant, r => r is InputError)
+        assert_true(requests.is_empty())
+      },
+      secret~,
+      id=() => instance,
+    )
+  }
+}
+
+///|
+async test "Notes::update rejects another service or instance for the same group without requests" {
+  let mut instance = "group-replacement-service-binding"
+  with_note_update_service(
+    (_, _, conn) => {
+      note_detail(
+        conn,
+        { "itemType": "note", "note": "Original" },
+        library=write_library("7"),
+        instance=Some(instance),
+      )
+    },
+    (client, requests, url) => {
+      let notes = replacement_library(client, "7").notes()
+      let preview = notes.preview_update(
+        @zotctl.ItemKey::parse("ABCD2345"),
+        Html("Replacement"),
+      )
+      with_note_update_service(
+        (_, _, _) => fail("wrong service contacted"),
+        (foreign, foreign_requests, _) => {
+          let wrong_service = foreign.authorize(
+            "Same instance at a different port",
+          )
+          foreign_requests.clear()
+          requests.clear()
+          let op = notes.update(preview)
+          check_local_note_update_refusal(op, wrong_service, r => {
+            r is InstanceChanged
+          })
+          assert_true(requests.is_empty() && foreign_requests.is_empty())
+        },
+        id=() => instance,
+      )
+      instance = "group-replacement-new-instance"
+      let other = @zotctl.Client::new(base_url=url)
+      let wrong_instance = other.authorize(
+        "Different instance at the same port",
+      )
+      requests.clear()
+      let op = notes.update(preview)
+      check_local_note_update_refusal(op, wrong_instance, r => {
+        r is InstanceChanged
+      })
+      assert_true(requests.is_empty())
+    },
+    id=() => instance,
+  )
 }

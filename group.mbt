@@ -177,8 +177,8 @@ pub async fn Client::get_group(self : Client, id : GroupId) -> Group {
 /// Select a group library without connecting or changing the client binding.
 /// A `GroupId` has no source; use the client for the intended instance.
 /// Deriving `items()` or `notes()` is also offline. See `Library::items` for
-/// group item operations. `Notes::preview_update` reads from the selected
-/// group, but group note-update submissions fail with `InputError`.
+/// group item operations. Use `Library::notes` to preview and strictly replace
+/// an existing note in that group with explicit authorization.
 ///
 /// ```mbt check
 /// test {

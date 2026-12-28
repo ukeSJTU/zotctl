@@ -95,6 +95,7 @@ async fn note_detail(
 fn check_note_requests(
   requests : Array[@http.RequestHeader],
   paths : Array[String],
+  instance~ : String = "note-fixture",
 ) -> Unit raise {
   assert_eq(requests.map(r => r.path), paths)
   for req in requests {
@@ -118,7 +119,7 @@ fn check_note_requests(
       }
     }
     if req.path != "/api/" {
-      assert_eq(req.headers.get("Zotero-Server-ID"), Some("note-fixture"))
+      assert_eq(req.headers.get("Zotero-Server-ID"), Some(instance))
       assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
     } else {
       assert_true(req.headers.get("Zotero-Server-ID") is None)

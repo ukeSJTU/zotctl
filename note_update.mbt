@@ -20,7 +20,10 @@ pub struct NoteUpdateCurrent {
 }
 
 ///|
-/// Read-only evidence, not attribution of a write to this operation.
+/// Read-only evidence, not attribution of a write to this operation. `Missing`
+/// means the original detail path returned a 404 with the matching instance.
+/// For a group, the group itself may be missing; this does not prove the note
+/// was deleted or change the original conflict or unknown outcome.
 pub enum NoteUpdateCheck {
   NotChecked
   Missing
@@ -50,8 +53,8 @@ struct NoteUpdateOperation {
 
 ///|
 /// Prepare a strict replacement from a preview without connecting or changing
-/// the selected library. Only personal replacements can be submitted. The
-/// preview is neither a reservation nor authorization; its bodies are sensitive.
+/// the selected personal or group library. The preview is neither a reservation
+/// nor authorization; its bodies are sensitive.
 ///
 /// ```mbt check
 /// test {
@@ -96,12 +99,13 @@ pub fn NoteUpdateOperation::outcome(
 const NOTE_UPDATE = "notes.update"
 
 ///|
-/// Recheck the live personal-library note and attempt one versioned replacement
-/// using `grant`. A group handle raises `InputError` and a group preview on a
-/// personal handle raises `LibraryMismatch`, before any request or use of the
-/// grant. The service may normalize HTML. Whole-request refusals raise
-/// `ClientError` and are retained as `Rejected`. After possible dispatch or a
-/// terminal result, the operation cannot be submitted again.
+/// Recheck the live note in the selected personal or group library and attempt
+/// one replacement at the original positive object version using `grant`. A
+/// preview from another library raises `LibraryMismatch` before any request or
+/// use of the grant. Authorization does not establish edit permission or
+/// eliminate races. The service may normalize HTML. Whole-request refusals
+/// raise `ClientError` and are retained as `Rejected`. After possible dispatch
+/// or a terminal result, the operation cannot be submitted again.
 ///
 /// ```mbt check
 /// test {
@@ -118,9 +122,9 @@ pub async fn NoteUpdateOperation::submit(
   self : NoteUpdateOperation,
   grant : Authorization,
 ) -> NoteUpdateOutcome {
-  self.notes.library.require_personal(NOTE_UPDATE)
+  let target = self.notes.library.target_id()
   let preview = self.preview
-  guard self.notes.library.target_id().same_library(preview.library) else {
+  guard target.same_library(preview.library) else {
     raise diagnostic(LibraryMismatch, operation=NOTE_UPDATE)
   }
   let client = self.notes.library.client
@@ -128,7 +132,8 @@ pub async fn NoteUpdateOperation::submit(
     raise diagnostic(InputError, operation=NOTE_UPDATE)
   }
   guard !preview.key.0.contains(grant.key) &&
-    !preview.server_id.0.contains(grant.key) else {
+    !preview.server_id.0.contains(grant.key) &&
+    !(target is Group(group) && group.0.to_string().contains(grant.key)) else {
     raise diagnostic(InputError, operation=NOTE_UPDATE)
   }
   guard client.service == grant.service &&
@@ -152,7 +157,7 @@ pub async fn NoteUpdateOperation::submit(
   ]
   let payload = @utf8.encode(data.stringify())
   let request : Request = {
-    url: client.item_write_url(Personal),
+    url: client.item_write_url(target),
     operation: NOTE_UPDATE,
     headers: {
       "Zotero-API-Version": "3",
@@ -419,7 +424,7 @@ fn NoteUpdateOperation::decode_update_report(
     fail("invalid update report")
   }
   let library_version = @string.parse_int64(library_version, radix=10)
-  let item = decode_item(raw, preview.server_id)
+  let item = decode_item(raw, preview.server_id, library=preview.library)
   let (_, parent) = item.note_update_snapshot()
   guard item.key.0 == preview.key.0 &&
     parent.map(k => k.0) == preview.parent.map(k => k.0) &&

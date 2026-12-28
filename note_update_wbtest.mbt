@@ -8,8 +8,17 @@ fn update_fixture(
   },
   remember~ : Bool = false,
   ms~ : Int32 = 3000,
+  group~ : GroupId? = None,
 ) -> Client raise {
   let base = create_fixture(id, stage, ms~)
+  let library : LibraryId = match group {
+    Some(id) => Group(id)
+    None => Personal
+  }
+  let library_json = match group {
+    Some(id) => "{\"type\":\"group\",\"id\":\{id.0}}"
+    None => "{\"type\":\"user\",\"id\":0}"
+  }
   {
     ..base,
     send: (request, _) => {
@@ -17,14 +26,14 @@ fn update_fixture(
         stage("root")
         return prompt_root(id)
       }
-      assert_eq(request.url, base.url + "users/0/items/ABCD2345")
+      assert_eq(request.url, base.url + library.api_path() + "/items/ABCD2345")
       let v = version().to_string()
       stage("detail")
       {
         status: 200,
         headers: { "Zotero-Server-ID": id, "Last-Modified-Version": v },
         body: @utf8.encode(
-          "{\"key\":\"ABCD2345\",\"version\":\{v},\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"note\",\"note\":\"BeforeMarker\"}}",
+          "{\"key\":\"ABCD2345\",\"version\":\{v},\"library\":\{library_json},\"data\":{\"itemType\":\"note\",\"note\":\"BeforeMarker\"}}",
         ),
       }
     },
@@ -37,6 +46,7 @@ fn update_fixture(
       }
     },
     open_creation: (service, req) => {
+      assert_eq(req.url, base.url + library.api_path() + "/items")
       let wire = (base.open_creation)(service, req)
       {
         ..wire,
@@ -50,8 +60,14 @@ fn update_fixture(
 }
 
 ///|
-async fn update_operation(client : Client) -> NoteUpdateOperation {
-  let notes = client.personal_library().notes()
+async fn update_operation(
+  client : Client,
+  group~ : GroupId? = None,
+) -> NoteUpdateOperation {
+  let notes = match group {
+    Some(id) => client.group_library(id).notes()
+    None => client.personal_library().notes()
+  }
   notes.update(
     notes.preview_update(ItemKey::parse("ABCD2345"), Html("AfterMarker")),
   )
@@ -234,7 +250,7 @@ async test "notes.update consumes one-shot aliases serially and accepts a rememb
 }
 
 ///|
-async test "notes.update cancellation distinguishes unsent, possibly dispatched and conflict checks" {
+async fn check_update_cancellation(group_id : GroupId?) -> Unit {
   for
     at in [
       "connect", "headers", "body", "response", "read", "unknown-check", "conflict-check",
@@ -260,6 +276,7 @@ async test "notes.update cancellation distinguishes unsent, possibly dispatched 
           @async.sleep(60000)
         }
       },
+      group=group_id,
       read_report=() => {
         match at {
           "unknown-check" => b"malformed"
@@ -270,7 +287,7 @@ async test "notes.update cancellation distinguishes unsent, possibly dispatched 
         }
       },
     )
-    let op = update_operation(client)
+    let op = update_operation(client, group=group_id)
     let grant = client.authorize("Fixture")
     @async.with_timeout(3000, () => {
       @async.with_task_group() <| group => {
@@ -299,6 +316,11 @@ async test "notes.update cancellation distinguishes unsent, possibly dispatched 
           fail("lost dispatch evidence")
         }
         assert_true(info.check is NotChecked)
+        match (group_id, info.library) {
+          (None, Personal) => ()
+          (Some(expected), Group(actual)) => assert_eq(actual.0, expected.0)
+          _ => fail("cancellation changed the target library")
+        }
         if at == "unknown-check" {
           assert_true(info.failure.reason is InvalidResponse)
           assert_eq(info.failure.http_status, Some(200))
@@ -316,7 +338,7 @@ async test "notes.update cancellation distinguishes unsent, possibly dispatched 
       }
     }
     if at != "connect" {
-      let candidate = update_operation(client)
+      let candidate = update_operation(client, group=group_id)
       let count = stages.length()
       assert_true(update_error(candidate, grant).reason is AuthRequired)
       assert_true(update_error(op, grant).reason is InputError)
@@ -324,6 +346,16 @@ async test "notes.update cancellation distinguishes unsent, possibly dispatched 
       ignore(client.authorize("Gate released"))
     }
   }
+}
+
+///|
+async test "notes.update cancellation distinguishes unsent, possibly dispatched and conflict checks" {
+  check_update_cancellation(None)
+}
+
+///|
+async test "group notes.update cancellation preserves authorization use and dispatch or check evidence" {
+  check_update_cancellation(Some(GroupId::parse("9007199254740993")))
 }
 
 ///|
@@ -515,5 +547,117 @@ async test "notes.update retries failed GETs only and leaves unreadable recovery
         }
       }
     }
+  }
+}
+
+///|
+async test "group Notes::update shares the write gate across clients with personal Items::create" {
+  for overtake in [false, true] {
+    let id = "mixed-create-update-gate"
+    let group_id = Some(GroupId::parse("9007199254740993"))
+    let entered_create = @async.Semaphore(1, initial_value=0)
+    let release_create = @async.Semaphore(1, initial_value=0)
+    let entered_detail = @async.Semaphore(1, initial_value=0)
+    let release_detail = @async.Semaphore(1, initial_value=0)
+    let leaving_detail = @async.Semaphore(1, initial_value=0)
+    let entered_attempt = @async.Semaphore(1, initial_value=0)
+    let update_stages = []
+    let create_stages = []
+    let mut stall_detail = false
+    let mut version = 7L
+    let updates = update_fixture(
+      id,
+      stage => {
+        update_stages.push(stage)
+        if stall_detail && stage == "detail" {
+          stall_detail = false
+          entered_detail.release()
+          release_detail.acquire()
+          leaving_detail.release()
+        }
+      },
+      version=() => version,
+      group=group_id,
+    )
+    let base = create_fixture(
+      id,
+      stage => {
+        create_stages.push(stage)
+        if stage == "headers" {
+          entered_create.release()
+          release_create.acquire()
+        }
+      },
+      key="SeparateCreateGrant",
+    )
+    let creates = {
+      ..base,
+      open_creation: (service, req) => {
+        assert_eq(req.url, base.url + "users/0/items")
+        let wire = (base.open_creation)(service, req)
+        {
+          ..wire,
+          read: () => {
+            b"{\"successful\":{\"0\":{\"key\":\"EFGH2345\",\"version\":8,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"note\",\"note\":\"created\"}}},\"success\":{\"0\":\"EFGH2345\"},\"unchanged\":{},\"failed\":{}}"
+          },
+        }
+      },
+    }
+    let op = update_operation(updates, group=group_id)
+    let update_grant = updates.authorize("Group replacement fixture")
+    let create = one_note(creates)
+    let create_grant = creates.authorize("Personal creation fixture")
+    update_stages.clear()
+    create_stages.clear()
+    stall_detail = overtake
+    @async.with_timeout(3000, () => {
+      @async.with_task_group() <| tasks => {
+        let submit_update = async fn() -> NoteUpdateOutcome {
+          entered_attempt.release()
+          op.submit(update_grant)
+        }
+        let (replace, creation) = if overtake {
+          let replace = tasks.spawn(submit_update)
+          entered_detail.acquire()
+          let creation = tasks.spawn(() => create.submit(create_grant))
+          entered_create.acquire()
+          release_detail.release()
+          leaving_detail.acquire()
+          (replace, creation)
+        } else {
+          let creation = tasks.spawn(() => create.submit(create_grant))
+          entered_create.acquire()
+          let replace = tasks.spawn(submit_update)
+          entered_attempt.acquire()
+          (replace, creation)
+        }
+        @async.pause()
+        assert_true(op.outcome() is None)
+        assert_eq(create_stages, ["root", "connect", "headers"])
+        assert_eq(update_stages, if overtake { ["root", "detail"] } else { [] })
+        if overtake {
+          version = 8L
+        }
+        release_create.release()
+        assert_true(creation.wait() is Created(key, _) && key.0 == "EFGH2345")
+        if overtake {
+          assert_true(
+            replace.wait() is VersionConflict(Current(c)) &&
+            c.version.0 == 8L &&
+            c.matches_before &&
+            !c.matches_after &&
+            c.same_parent,
+          )
+          assert_eq(update_stages, ["root", "detail", "root", "detail"])
+          let retry = update_operation(updates, group=group_id)
+          assert_true(retry.submit(update_grant) is Unchanged)
+        } else {
+          assert_true(replace.wait() is Unchanged)
+          assert_eq(update_stages, [
+            "root", "detail", "connect", "headers", "body", "response", "read",
+          ])
+        }
+      }
+    })
   }
 }
