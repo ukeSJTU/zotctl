@@ -5,9 +5,11 @@
 Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
-The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. In a personal or group library, use `item get`,
-`item list` and `search` to read items, or `export` to produce BibTeX.
+The SDK and CLI can identify a local Zotero service. Use `library list` to
+discover local library targets and `library get` to inspect one without reading
+its contents. The offline demo does not require Zotero. In a personal or group
+library, use `item get`, `item list` and `search` to read items, or `export` to
+produce BibTeX.
 Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
@@ -79,8 +81,8 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. `item get`, `item list`, `search` and `export` accept a group
-target. `note create` still rejects it rather than falling back to personal
+a library. `library get`, `item get`, `item list`, `search` and `export` accept a
+group target. `note create` still rejects it rather than falling back to personal
 data. CLI export supports BibTeX only. Use `--all` to ignore the configured
 page size, not an explicit `--limit`.
 
@@ -513,7 +515,7 @@ zotctl library list
 zotctl library list --start 0 --limit 10 --json
 zotctl library list --all --json
 # On the same Zotero instance, use an exact target returned by the list:
-zotctl item list --library group:7
+zotctl library get --library group:7 --json
 ```
 
 `library list` starts with `personal`, then lists local groups in service
@@ -527,8 +529,8 @@ versions) under `data[].group`; for `personal` this value is `null`. Use
 `data[].library` directly in `--library`, especially in runtimes whose JSON
 numbers cannot represent large integers exactly. `meta.server_id` identifies
 the bound instance. The list has no single target and isn't an item selection
-for `--stdin`. Configured library targets are validated for syntax but do not
-filter this list.
+for `--stdin`. `library list` does not accept `--library`; it validates
+configured library targets for syntax only and does not filter the list.
 
 Offsets count `personal` as entry 0. Pass `meta.next_start` as `--start` to
 continue with the same page size. The default size is 20; CLI settings may
@@ -543,6 +545,43 @@ pagination or `all=true`. Match `LibraryEntry::Personal` or
 `LibraryEntry::Group(group)` and use the same client to select `personal_library()`
 or `group_library(group.id)` without fetching contents. See the independent
 [Native SDK example](examples/groups/groups_test.mbt).
+
+## Inspect the selected library
+
+```sh
+zotctl library get
+zotctl library get --library personal --json
+zotctl library get --library group:9007199254740993 --json
+```
+
+`library get` uses `--library`, then `ZOTCTL_LIBRARY`, then the config file's
+`library`, and finally `personal`. A group ID must be a positive signed 64-bit
+integer; leading zeros are accepted and removed in output. Each supplied
+value must be valid even if overridden. There is no positional target or
+support for pagination, `--all`, `--keys`, or `--refs`.
+
+The command first identifies the Zotero 10 / Local API v3 instance. For
+`personal`, it only reports the target and server ID; it does not read
+account information. For a group, it reads the metadata directly from
+`GET /api/groups/{id}` on that instance. It does not inspect contents,
+check permissions, access stored credentials, authorize, or fall back to
+another library or endpoint. A group 404 is `HTTP_ERROR`, not `ITEM_NOT_FOUND`.
+An explicit instance change is `INSTANCE_CHANGED` (exit 4).
+
+JSON `data` has the same shape as a `library list` row: `library` is the
+canonical target and `group` is either `null` or the complete raw group metadata.
+The two commands do not share a snapshot; group metadata can change between
+calls. `meta` contains `schema_version`, `server_id` and `library`, not
+pagination or a library version. This output is not an item selection.
+The human-readable group detail also shows the name and sync metadata version;
+that version is not a library version or a write condition, and even a listed
+or readable target does not establish read or write access to its contents.
+
+A target string does not carry an instance ID. When reusing a target across
+processes, compare the JSON `meta.server_id` values and only reuse it on the
+same instance. If the group detail response omits its instance header, the
+CLI reports the instance bound by discovery and sent with the request; the
+detail response does not independently prove its source.
 
 ## Read local groups from the SDK
 
@@ -950,7 +989,7 @@ moon test tests/item.mbtx --deny-warn
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn
-moon test tests/library.mbtx --deny-warn  # library discovery against a synthetic service
+moon test tests/library.mbtx --deny-warn  # library discovery and details against a synthetic service
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

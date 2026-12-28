@@ -499,8 +499,14 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
-    Some(("library", library)) =>
-      run_library_list(library.subcommand().unwrap().1)
+    Some(("library", library)) => {
+      let (action, options) = library.subcommand().unwrap()
+      if action == "get" {
+        run_library_get(options)
+      } else {
+        run_library_list(options)
+      }
+    }
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
     Some(("item", item)) => {

@@ -345,17 +345,29 @@ async test "independent Native SDK consumer exports selected group items as BibT
 }
 
 ///|
-async test "independent Native SDK consumer discovers reusable library targets" {
+async test "independent Native SDK consumer discovers a library target and reads its metadata" {
+  let catalog = "/api/users/0/groups?start=0&limit=1"
+  let detail = "/api/groups/9007199254740993"
   with_group_example(
     "library-example",
     (req, conn) => {
-      assert_eq(req.path, "/api/users/0/groups?start=0&limit=1")
       assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
       assert_eq(conn.read_all(), b"")
-      conn.send_response(200, "OK", extra_headers={ "Total-Results": "1" })
       let body =
-        #|[{"id":9007199254740993,"version":4,"data":{"id":9007199254740993,"version":4,"name":"Sample group"}}]
-      conn.text.write(body)
+        #|{"id":9007199254740993,"version":4,"data":{"id":9007199254740993,"version":4,"name":"Sample group"}}
+      match req.path {
+        path if path == catalog => {
+          conn.send_response(200, "OK", extra_headers={ "Total-Results": "1" })
+          conn.text.write("[" + body + "]")
+        }
+        path if path == detail => {
+          conn.send_response(200, "OK", extra_headers={
+            "Last-Modified-Version": "4",
+          })
+          conn.text.write(body)
+        }
+        _ => fail("unexpected resource request")
+      }
     },
     (client, paths) => {
       let first : @sdk.LibraryList = client.list_libraries(limit=1)
@@ -371,12 +383,17 @@ async test "independent Native SDK consumer discovers reusable library targets" 
       assert_eq(group.server_id.0, "library-example")
       let cli_target = "group:\{group.id.0}"
       assert_eq(cli_target, "group:9007199254740993")
-      // Select on the same client; metadata does not grant access or give
-      // a library version. Choosing a target does not fetch its contents.
-      ignore(client.group_library(group.id).items())
-      assert_eq(paths, [
-        "/api/", "/api/users/0/groups?start=0&limit=1", "/api/users/0/groups?start=0&limit=1",
-      ])
+      // Choosing the target and obtaining its Items handle are offline.
+      // Reading metadata does not establish access or give a library version.
+      let library = client.group_library(group.id)
+      ignore(library.items())
+      assert_eq(paths, ["/api/", catalog, catalog])
+      let info = library.group_info()
+      assert_eq(info.id.0, group.id.0)
+      assert_eq(info.server_id.0, next.server_id.0)
+      assert_eq(info.name, "Sample group")
+      assert_eq(info.version.0, 4L)
+      assert_eq(paths, ["/api/", catalog, catalog, detail])
     },
   )
 }

@@ -15,9 +15,22 @@ fn main {
 }
 
 ///|
+fn library_root_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "library-fixture",
+  }
+}
+
+///|
 async fn with_library_service(
   respond : async (String, @http.ServerConnection) -> Unit,
   run : async (String, String, Array[String]) -> Unit,
+  root~ : async (@http.ServerConnection) -> Unit = conn => {
+    conn.send_response(200, "OK", extra_headers=library_root_headers())
+  },
 ) -> Unit {
   let home = @fs.tmpdir(prefix="zotctl-library-")
   defer @fs.remove(home, recursive=true)
@@ -41,12 +54,7 @@ async fn with_library_service(
           }
           if req.path == "/api/" {
             assert_true(req.headers.get("Zotero-Server-ID") is None)
-            conn.send_response(200, "OK", extra_headers={
-              "X-Zotero-Version": "10.0.11",
-              "Zotero-API-Version": "3",
-              "Zotero-Schema-Version": "44",
-              "Zotero-Server-ID": "library-fixture",
-            })
+            root(conn)
           } else {
             assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
             assert_eq(
@@ -68,6 +76,7 @@ async fn library_cli(
   home : String,
   url : String,
   args : Array[String],
+  action~ : String = "list",
   extra~ : Map[String, String] = {},
 ) -> @process.ProcessResult {
   let env = {
@@ -81,7 +90,7 @@ async fn library_cli(
   }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
-    ["library", "list", "--base-url", url, ..args],
+    ["library", action, "--base-url", url, ..args],
     inherit_env=false,
     extra_env=env,
     accepted_exit_code=_ => true,
@@ -359,6 +368,13 @@ fn library_error(
 }
 
 ///|
+fn assert_library_usage_error(result : @process.ProcessResult) -> Unit raise {
+  assert_eq(result.exit_code, 2)
+  assert_eq(result.stdout_text(), "")
+  assert_true(result.stderr_text().contains("Usage:"))
+}
+
+///|
 async test "Z011 library list rejects disallowed flags, prioritizes configuration, and runs help offline" {
   with_library_service((_, _) => fail("unexpected resource request"), (
     home,
@@ -373,10 +389,7 @@ async test "Z011 library list rejects disallowed flags, prioritizes configuratio
         ["--since", "0"],
         ["--sort", "title"],
       ] {
-      let r = library_cli(home, url, ["--json", ..args])
-      assert_eq(r.exit_code, 2)
-      assert_eq(r.stdout_text(), "")
-      assert_true(r.stderr_text().contains("Usage:"))
+      assert_library_usage_error(library_cli(home, url, ["--json", ..args]))
     }
     let bad = home + "/invalid.toml"
     @fs.write_text(bad, "library = 'SENSITIVE'\n")
@@ -488,6 +501,365 @@ async test "Z011 library list never emits partial output after group HTTP, insta
           ]
         }
         assert_eq(paths, [..expected, ..expected])
+      },
+    )
+  }
+}
+
+///|
+async test "library get documents target selection and rejects selectors and pagination offline" {
+  with_library_service((_, _) => fail("unexpected resource request"), (
+    home,
+    url,
+    paths,
+  ) => {
+    let bad = home + "/invalid.toml"
+    @fs.write_text(bad, "library = 'SENSITIVE'\n")
+    let help = library_cli(home, url, ["--config", bad, "--help"], action="get")
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_text(), "")
+    for
+      text in [
+        "--library", "personal", "group:<id>", "ZOTCTL_LIBRARY", "--base-url", "--config",
+        "--timeout", "--json", "--quiet", "--verbose", "--no-color", "--non-interactive",
+      ] {
+      assert_true(help.stdout_text().contains(text))
+    }
+    for
+      args in [
+        ["group:7"],
+        ["--keys"],
+        ["--refs"],
+        ["--start", "0"],
+        ["--limit", "20"],
+        ["--all"],
+        ["--since", "0"],
+        ["--sort", "title"],
+      ] {
+      assert_library_usage_error(
+        library_cli(home, url, ["--json", ..args], action="get"),
+      )
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "Z001 library get identifies the default personal target using discovery only" {
+  with_library_service(
+    (_, _) => fail("unexpected resource request"),
+    (home, url, paths) => {
+      let human = library_cli(home, url, ["--quiet"], action="get")
+      assert_eq(human.exit_code, 0)
+      assert_eq(
+        human.stdout_text(),
+        "Library: personal\nServer ID: library fixture\n",
+      )
+      assert_eq(human.stderr_text(), "")
+      let doc = library_output(
+        library_cli(home, url, ["--json", "--verbose"], action="get"),
+      )
+      let expected : Json = {
+        "data": { "library": "personal", "group": Json::null() },
+        "meta": {
+          "schema_version": 1,
+          "server_id": "library\tfixture",
+          "library": "personal",
+        },
+      }
+      assert_eq(doc, expected)
+      assert_eq(paths, ["/api/", "/api/"])
+    },
+    root=conn => {
+      let headers = library_root_headers()
+      headers["Zotero-Server-ID"] = "library\tfixture"
+      conn.send_response(200, "OK", extra_headers=headers)
+    },
+  )
+}
+
+///|
+async test "Z001 Z013 library get selects canonical groups and reuses exact list targets" {
+  let zero = library_row("7", "0")
+  let other = library_row("8", "2")
+  let large = library_row("9007199254740993", "9007199254740995")
+  let list = "/api/users/0/groups?start=0&limit=19"
+  let large_path = "/api/groups/9007199254740993"
+  with_library_service(
+    (path, conn) => {
+      if path == list {
+        return group_page(conn, 3, [zero, other, large])
+      }
+      let (version, row) = match path {
+        "/api/groups/7" => ("0", zero)
+        "/api/groups/8" => ("2", other)
+        _ if path == large_path => ("9007199254740995", large)
+        _ => fail("unexpected library path: \{path}")
+      }
+      let headers : Map[@http.CaseInsensitiveString, String] = {
+        "Last-Modified-Version": version,
+      }
+      if path != large_path {
+        headers["Zotero-Server-ID"] = "library-fixture"
+      }
+      conn.send_response(200, "OK", extra_headers=headers)
+      conn.text.write(row)
+    },
+    (home, url, paths) => {
+      let config = home + "/settings.toml"
+      @fs.write_text(config, "library = 'group:0007'\n")
+      let flags = ["--config", config, "--json", "--verbose"]
+      let env = { "ZOTCTL_LIBRARY": "group:0008" }
+      let catalog = library_output(library_cli(home, url, flags, extra=env))
+      guard catalog
+        is {
+          "data": [personal, seven, eight, high],
+          "meta": { "server_id": String(server_id), .. },
+          ..
+        } &&
+        high is { "library": String(copied_target), .. } else {
+        fail("expected selectable targets in library list")
+      }
+      assert_eq(copied_target, "group:9007199254740993")
+      for
+        (args, extra, target, row) in [
+          (flags, {}, "group:7", seven),
+          (flags, env, "group:8", eight),
+          ([..flags, "--library", copied_target], env, copied_target, high),
+          ([..flags, "--library", "personal"], env, "personal", personal),
+        ] {
+        let doc = library_output(
+          library_cli(home, url, args, action="get", extra~),
+        )
+        guard doc is { "data": data, "meta": meta, .. } &&
+          data is { "library": String(actual), .. } else {
+          fail("expected library detail: \{doc.stringify()}")
+        }
+        assert_eq(actual, target)
+        // Compare original numeric tokens, not just the decoded doubles.
+        assert_eq(data.stringify(), row.stringify())
+        let expected_meta : Json = {
+          "schema_version": 1,
+          "server_id": server_id,
+          "library": target,
+        }
+        assert_eq(meta, expected_meta)
+        assert_eq(doc, Json::object({ "data": row, "meta": expected_meta }))
+      }
+      for
+        (target, version) in [
+          ("group:7", "0"),
+          (copied_target, "9007199254740995"),
+        ] {
+        let human = library_cli(
+          home,
+          url,
+          [
+            "--library", target, "--verbose", "--no-color", "--non-interactive",
+            "--timeout", "2000",
+          ],
+          action="get",
+        )
+        assert_eq(human.exit_code, 0)
+        assert_eq(
+          human.stdout_text(),
+          "Library: \{target}\nServer ID: library-fixture\nName: 同名  群组\nMetadata Version: \{version}\n",
+        )
+        assert_eq(human.stderr_text(), "library get: ok\n")
+      }
+      assert_eq(paths, [
+        "/api/", list, "/api/", "/api/groups/7", "/api/", "/api/groups/8", "/api/",
+        large_path, "/api/", "/api/", "/api/groups/7", "/api/", large_path,
+      ])
+    },
+  )
+}
+
+///|
+async test "library get validates every configured target before discovery" {
+  with_library_service((_, _) => fail("unexpected resource request"), (
+    home,
+    url,
+    paths,
+  ) => {
+    let config = home + "/settings.toml"
+    for invalid in ["group:000", "group:9223372036854775808"] {
+      @fs.write_text(config, "library = '\{invalid}'\n")
+      for
+        (args, extra) in [
+          (
+            ["--config", config, "--library", "personal"],
+            { "ZOTCTL_LIBRARY": "group:7" },
+          ),
+          (["--library", "personal"], { "ZOTCTL_LIBRARY": invalid }),
+          (["--library", invalid], {}),
+        ] {
+        let result = library_cli(
+          home,
+          url,
+          [..args, "--json", "--verbose"],
+          action="get",
+          extra~,
+        )
+        library_error(result, 2, "INVALID_CONFIG", None)
+        assert_false(result.stderr_text().contains(invalid))
+        let human = library_cli(
+          home,
+          url,
+          [..args, "--quiet"],
+          action="get",
+          extra~,
+        )
+        assert_eq(human.exit_code, 2)
+        assert_eq(human.stdout_text(), "")
+        assert_eq(human.stderr_text(), "INVALID_CONFIG: invalid settings\n")
+      }
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "Z013 library get retries only the bound group detail after a same-instance 503" {
+  let detail = "/api/groups/7"
+  let mut attempts = 0
+  with_library_service(
+    (path, conn) => {
+      assert_eq(path, detail)
+      attempts += 1
+      if attempts == 1 {
+        conn.send_response(503, "SENSITIVE", extra_headers={
+          "Zotero-Server-ID": "library-fixture",
+          "Retry-After": "0",
+        })
+        conn.text.write("SENSITIVE")
+      } else {
+        conn.send_response(200, "OK", extra_headers={
+          "Zotero-Server-ID": "library-fixture",
+          "Last-Modified-Version": "0",
+        })
+        conn.text.write(library_row("7", "0"))
+      }
+    },
+    (home, url, paths) => {
+      let doc = library_output(
+        library_cli(
+          home,
+          url,
+          ["--library", "group:7", "--json", "--verbose"],
+          action="get",
+        ),
+      )
+      assert_true(
+        doc
+        is {
+          "data": { "library": "group:7", "group": { "version": 0, .. }, .. },
+          "meta": { "server_id": "library-fixture", .. },
+          ..
+        },
+      )
+      assert_false(doc.stringify().contains("SENSITIVE"))
+      assert_eq(paths, ["/api/", detail, detail])
+    },
+  )
+}
+
+///|
+async fn library_get_error(
+  home : String,
+  url : String,
+  target : String,
+  exit : Int32,
+  code : String,
+  status : Int32,
+) -> Unit {
+  let config = home + "/SENSITIVE-settings.toml"
+  @fs.write_text(config, "library = '" + target + "'\n")
+  let args = ["--config", config]
+  let result = library_cli(
+    home,
+    url,
+    [..args, "--json", "--verbose"],
+    action="get",
+  )
+  library_error(result, exit, code, Some(status))
+  assert_false(result.stderr_text().contains(target))
+  for display in ["--quiet", "--verbose"] {
+    let result = library_cli(home, url, [..args, display], action="get")
+    assert_eq(result.exit_code, exit)
+    assert_eq(result.stdout_text(), "")
+    let stderr = result.stderr_text()
+    assert_true(stderr.has_prefix(code + ": "))
+    assert_true(stderr.has_suffix(" (HTTP \{status})\n"))
+    assert_eq(stderr.split("\n").count(), 2)
+    assert_false(
+      stderr.contains("SENSITIVE") ||
+      stderr.contains(": ok") ||
+      stderr.contains(target),
+    )
+  }
+}
+
+///|
+async test "Z013 library get rejects group instance, HTTP and metadata failures without fallback" {
+  let detail = "/api/groups/7"
+  for
+    (status, instance, version, returned, code, exit) in [
+      (503, "SENSITIVE-other-instance", Some("0"), "7", "INSTANCE_CHANGED", 4),
+      (412, "library-fixture", Some("0"), "7", "INSTANCE_CHANGED", 4),
+      (404, "library-fixture", Some("0"), "7", "HTTP_ERROR", 1),
+      (200, "library-fixture", None, "7", "INVALID_RESPONSE", 1),
+      (200, "library-fixture", Some("1"), "7", "INVALID_RESPONSE", 1),
+      (200, "library-fixture", Some("0"), "8", "INVALID_RESPONSE", 1),
+    ] {
+    with_library_service(
+      (path, conn) => {
+        assert_eq(path, detail)
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "Zotero-Server-ID": instance,
+        }
+        if version is Some(value) {
+          headers["Last-Modified-Version"] = value
+        }
+        if status == 503 {
+          headers["Retry-After"] = "0"
+        }
+        conn.send_response(status, "SENSITIVE", extra_headers=headers)
+        conn.text.write(library_row(returned, "0", name="SENSITIVE"))
+      },
+      (home, url, paths) => {
+        library_get_error(home, url, "group:0007", exit, code, status)
+        assert_eq(paths, ["/api/", detail, "/api/", detail, "/api/", detail])
+      },
+    )
+  }
+}
+
+///|
+async test "Z001 library get requires successful root discovery before either target can succeed" {
+  let cases : Array[(Int32, @http.CaseInsensitiveString?, String, String)] = [
+    (403, None, "3", "API_DISABLED"),
+    (200, Some("Zotero-Server-ID"), "3", "INVALID_RESPONSE"),
+    (200, Some("Zotero-Schema-Version"), "3", "INVALID_RESPONSE"),
+    (200, None, "4", "UNSUPPORTED_VERSION"),
+  ]
+  for (status, missing, api, code) in cases {
+    with_library_service(
+      (_, _) => fail("unexpected request after root failure"),
+      (home, url, paths) => {
+        for target in ["personal", "group:0007"] {
+          library_get_error(home, url, target, 1, code, status)
+        }
+        assert_eq(paths, Array::make(6, "/api/"))
+      },
+      root=conn => {
+        let headers = library_root_headers()
+        if missing is Some(header) {
+          headers.remove(header)
+        }
+        headers["Zotero-API-Version"] = api
+        conn.send_response(status, "SENSITIVE", extra_headers=headers)
+        conn.text.write("SENSITIVE")
       },
     )
   }
