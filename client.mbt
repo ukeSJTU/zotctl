@@ -95,6 +95,7 @@ pub enum Reason {
 #derive(Debug)
 pub struct Failure {
   operation : String
+  item_key : ItemKey?
   reason : Reason
   http_status : Int32?
   retry_after_seconds : BigInt?
@@ -167,6 +168,7 @@ pub fn Client::new(
   guard timeout_ms > 0 && local_url(base_url) else {
     raise ClientError({
       operation: "new",
+      item_key: None,
       reason: InputError,
       http_status: None,
       retry_after_seconds: None,
@@ -191,9 +193,11 @@ fn diagnostic(
   status? : Int32,
   delay? : BigInt,
   operation~ : String = "server_info",
+  item_key? : ItemKey,
 ) -> ClientError {
   ClientError({
     operation,
+    item_key,
     reason,
     http_status: status,
     retry_after_seconds: delay,

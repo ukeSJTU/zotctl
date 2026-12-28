@@ -15,6 +15,7 @@ fn command() -> @clap.Command {
   .about(
     "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo.",
   )
+  .subcommand(search_command())
   .subcommand(
     local_options(
       @clap.Command::new("status").about(
@@ -118,14 +119,18 @@ fn decimal_digits(s : StringView) -> Bool {
 }
 
 ///|
+fn number(options : @clap.ArgMatches, name : String) -> Int32? raise {
+  options
+  .get_one(name)
+  .map(s => {
+    guard decimal_digits(s) else { fail("invalid number") }
+    @string.parse_int(s, radix=10)
+  })
+}
+
+///|
 fn client_from_options(options : @clap.ArgMatches) -> @sdk.Client raise {
-  let timeout_ms = match options.get_one("timeout") {
-    None => None
-    Some(s) => {
-      guard decimal_digits(s) else { fail("Invalid timeout") }
-      Some(@string.parse_int(s, radix=10))
-    }
-  }
+  let timeout_ms = number(options, "timeout")
   @sdk.Client::new(base_url?=options.get_one("base-url"), timeout_ms?)
 }
 
@@ -143,8 +148,9 @@ async fn configured_client(options : @clap.ArgMatches) -> @sdk.Client {
 }
 
 ///|
-async fn report_failure(json : Bool, f : @sdk.Failure, key? : String) -> Unit {
+async fn report_failure(json : Bool, f : @sdk.Failure) -> Unit {
   let (code, message, exit) = match f.reason {
+    InputError => ("INVALID_INPUT", "Invalid input", 2)
     InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
     NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
     Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
@@ -162,29 +168,34 @@ async fn report_failure(json : Bool, f : @sdk.Failure, key? : String) -> Unit {
     code,
     message,
     exit,
-    key?=if f.reason is NotFound { key } else { None },
+    key?=if f.reason is NotFound { f.item_key.map(k => k.0) } else { None },
     status?=f.http_status,
     delay?=f.retry_after_seconds,
   )
 }
 
 ///|
+fn creator_names(b : @sdk.BibliographicData) -> String {
+  b.creators
+  .map(c => {
+    match c {
+      Person(_, first, last) =>
+        if first.is_empty() {
+          last
+        } else {
+          first + " " + last
+        }
+      Institution(_, name) => name
+    }
+  })
+  .join(", ")
+}
+
+///|
 fn item_details(item : @sdk.Item) -> String {
   let header = "Library: personal\nKey: \{item.key.0}\nVersion: \{item.version.0}\nType: \{item.item_type}\n"
   guard item.data is Bibliography(b) else { return header }
-  let names = b.creators
-    .map(c => {
-      match c {
-        Person(_, first, last) =>
-          if first.is_empty() {
-            last
-          } else {
-            first + " " + last
-          }
-        Institution(_, name) => name
-      }
-    })
-    .join(", ")
+  let names = creator_names(b)
   let doi = b.doi.unwrap_or("(missing)")
   header +
   "Title: \{b.title}\nCreators: \{names}\nDate: \{b.date}\nDOI: \{doi}\n"
@@ -195,13 +206,15 @@ async fn main {
   let args = @env.args()
   // clap parses a separate negative value as a short option. Keep genuine
   // unknown options on the usage-error path.
-  for i in 2..<args.length() {
-    if args[i - 1] == "--timeout" &&
+  for i = 2; i < args.length(); i = i + 1 {
+    if args[i - 1] == "--" {
+      break
+    }
+    if args[i - 1] is ("--timeout" | "--start" | "--limit") &&
       args[i].strip_prefix("-") is Some(digits) &&
       decimal_digits(digits) {
-      args[i - 1] = "--timeout=" + args[i]
+      args[i - 1] = args[i - 1] + "=" + args[i]
       ignore(args.remove(i))
-      break
     }
   }
   let cli = command()
@@ -216,6 +229,7 @@ async fn main {
     }
   }
   match matches.subcommand() {
+    Some(("search", options)) => run_search(options)
     Some(("item", item)) => {
       let (_, options) = item.subcommand().unwrap()
       let json = options.get_flag("json")
@@ -224,7 +238,7 @@ async fn main {
       }
       let client = configured_client(options)
       let value = client.personal_library().items().get(key) catch {
-          @sdk.ClientError(f) => return report_failure(json, f, key=key.0)
+          @sdk.ClientError(f) => return report_failure(json, f)
           e => raise e
         }
       if !json {

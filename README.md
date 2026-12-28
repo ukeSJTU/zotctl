@@ -101,6 +101,38 @@ Only revalidate a positive object version from the same key, library and
 database instance. A 304 response does not carry a new object. Inspect
 `item.data` for typed bibliography fields or `item.raw` for the entire object.
 
+## Search across pages
+
+```sh
+zotctl search --author Smith --year 2024 --limit 2 --json
+zotctl search "attention" --fulltext --year 2020..2025 --all
+```
+
+Zotero handles keywords and sorting (`--sort dateModified --direction desc`
+by default). Add `--fulltext` to include indexed text. Zotctl reads candidate
+pages in order, resolves child hits to their parent bibliography, then filters
+by author and year before applying `--start` and `--limit` (0 and 20 by default).
+This may require a full library scan. Use `--include-children` to see the
+individual matches instead. Author substrings match personal or institutional
+authors, ignoring ASCII case and repeated whitespace. Years use the first
+standalone four-digit year in the bibliographic date.
+
+`--all` cannot be combined with explicit page bounds. In JSON, `meta.total`
+counts final matches, `meta.next_start` is null on the last page, and
+`meta.sources` maps each result key to its matching keys. `LIBRARY_CHANGED`
+warns that a scan may be incomplete; run it again against a stable library.
+
+```moonbit
+fn main {
+  let items = @sdk.Client::new().personal_library().items()
+  let query = @sdk.ItemQuery::new(author="Smith", year="2024")
+  let page = items.search(query, limit=2)
+  for item in page.entries {
+    println(item.key.0)
+  }
+}
+```
+
 ## Development
 
 The default build target is Native. The root package contains the SDK.
@@ -114,6 +146,7 @@ moon check --deny-warn
 moon test
 moon build --release
 moon test tests/item.mbtx --deny-warn
+moon test tests/search.mbtx --deny-warn
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

@@ -27,4 +27,5 @@ jobs:
       - run: moon build --target native --release
       - run: moon test tests/status.mbtx --deny-warn
       - run: moon test tests/item.mbtx --deny-warn
+      - run: moon test tests/search.mbtx --deny-warn
       - run: moon run cmd/zotctl --target native --release -- demo --json

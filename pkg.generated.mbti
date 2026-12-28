@@ -27,6 +27,7 @@ pub struct BibliographicData {
   collections : Array[CollectionKey]
   creators : Array[Creator]
 }
+pub fn BibliographicData::year(Self) -> String?
 
 type Client
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
@@ -48,6 +49,7 @@ pub enum Creator {
 #derive(@debug.Debug)
 pub struct Failure {
   operation : String
+  item_key : ItemKey?
   reason : Reason
   http_status : Int32?
   retry_after_seconds : @bigint.BigInt?
@@ -71,12 +73,25 @@ pub enum ItemData {
   Unknown
 }
 
+#derive(@debug.Debug)
 pub struct ItemKey(String)
 pub fn ItemKey::parse(String) -> Self raise ClientError
+
+pub(all) struct ItemQuery {
+  author : String?
+  year : String?
+  keyword : String
+  fulltext : Bool
+  sort : String
+  direction : String?
+  include_children : Bool
+}
+pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
 
 type Items
 pub async fn Items::get(Self, ItemKey) -> Item
 pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item]
+pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library
 pub fn Library::items(Self) -> Items
@@ -85,7 +100,21 @@ pub enum LibraryId {
   Personal
 }
 
+pub struct LibraryVersion(Int64)
+
 pub struct ObjectVersion(Int64)
+
+pub struct Page[T] {
+  start : Int32
+  limit : Int32?
+  entries : Array[T]
+  total : Int32
+  next_start : Int32?
+  version : LibraryVersion
+  server_id : ServerId
+  warnings : Array[String]
+  sources : Map[String, Array[String]]
+}
 
 #derive(Eq, @debug.Debug)
 pub enum Reason {

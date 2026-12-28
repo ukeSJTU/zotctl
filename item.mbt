@@ -1,4 +1,5 @@
 ///|
+#derive(Debug)
 pub struct ItemKey(String)
 
 ///|
@@ -161,7 +162,7 @@ async fn Items::read_detail(
       412 => InstanceChanged
       _ => HttpError
     }
-    raise diagnostic(reason, operation~, status=reply.status)
+    raise diagnostic(reason, operation~, status=reply.status, item_key=key)
   }
   try {
     guard reply.headers.get("Last-Modified-Version") is Some(v) && digits(v) else {

@@ -1,0 +1,341 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(args : Array[String]) -> @process.ProcessResult {
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    args,
+    accepted_exit_code=_ => true,
+    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+async fn search(
+  args : Array[String],
+  failure~ : Int32 = 0,
+  ancestor_status~ : Int32 = 404,
+  missing~ : Bool = false,
+  changed~ : Bool = false,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(
+          req.headers.get("Authorization") is None &&
+          req.headers.get("Zotero-API-Key") is None,
+        )
+        if req.path != "/api/" {
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+        }
+        if req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else if req.path.contains("items/") {
+          conn.send_response(ancestor_status, "Test")
+        } else {
+          let first = req.path.contains("start=0")
+          if !first && failure > 0 {
+            conn.send_response(failure, "Test")
+            if failure != 304 {
+              conn.write(b"SENSITIVE")
+            }
+          } else {
+            let headers = service_headers()
+            headers["Total-Results"] = "4"
+            headers["Last-Modified-Version"] = if changed && !first {
+              "10"
+            } else {
+              "9"
+            }
+            conn.send_response(200, "OK", extra_headers=headers)
+            let note : Json = {
+              "key": "NATE2222",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "note",
+                "parentItem": if missing {
+                  "ZZZZ2222"
+                } else {
+                  "ABCD2345"
+                },
+              },
+            }
+            let file : Json = {
+              "key": "FILE2222",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": { "itemType": "attachment", "title": "Document.pdf" },
+            }
+            let a : Json = {
+              "key": "ABCD2345",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "book",
+                "date": "May 2024",
+                "title": "A\nB\u001b[0m",
+                "creators": [{ "creatorType": "author", "name": "Smith\tLab" }],
+              },
+            }
+            let b : Json = {
+              "key": "EFGH5678",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "book",
+                "date": "2024",
+                "title": "Second",
+                "creators": [{ "creatorType": "author", "lastName": "Smith" }],
+                "DOI": "10.1/second",
+              },
+            }
+            let body : Json = if first { [note, file] } else { [b, a] }
+            conn.text.write(body.stringify())
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        ["search", "--base-url", "http://\{server.local_addr()}/api/", ..args],
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "search JSON contains final page and sources" {
+  let (r, paths) = search([
+    "C++", "--author", "Smith", "--year", "2024", "--limit", "1", "--json",
+  ])
+  assert_eq(r.stderr_text(), "")
+  assert_eq(r.exit_code, 0)
+  assert_eq(paths.length(), 3)
+  assert_true(paths[1].contains("q=C%2B%2B"))
+  assert_true(r.stdout_text().has_suffix("\n"))
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        { "key": "ABCD2345", "data": { "title": "A\nB\u001b[0m", .. }, .. },
+      ],
+      "meta": {
+        "total": 2,
+        "start": 0,
+        "limit": 1,
+        "next_start": 1,
+        "server_id": "fixture-01",
+        "library": "personal",
+        "schema_version": 1,
+        "library_version": 9,
+        "sources": { "ABCD2345": ["NATE2222", "ABCD2345"], .. },
+        "warnings": [],
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "all matches and explicit offsets, with changes" {
+  let (all, paths) = search(
+    [
+      "topic", "--all", "--fulltext", "--include-children", "--sort", "title", "--direction",
+      "desc", "--json",
+    ],
+    changed=true,
+  )
+  assert_eq(all.exit_code, 0)
+  assert_eq(paths.length(), 3)
+  assert_true(
+    paths[1].contains("qmode=everything") &&
+    paths[1].contains("sort=title") &&
+    paths[1].contains("direction=desc"),
+  )
+  assert_true(
+    @json.parse(all.stdout_text())
+    is {
+      "meta": {
+        "total": 4,
+        "start": 0,
+        "limit": Null,
+        "next_start": Null,
+        "library_version": 10,
+        "warnings": ["LIBRARY_CHANGED"],
+        ..
+      },
+      ..
+    },
+  )
+  let (second, _) = search(["--start", "1", "--limit", "1", "--json"])
+  assert_true(
+    @json.parse(second.stdout_text())
+    is {
+      "data": [{ "key": "EFGH5678", .. }],
+      "meta": { "start": 1, "total": 2, "next_start": Null, .. },
+      ..
+    },
+  )
+  let (empty, _) = search(["--year", "1999", "--json"])
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is { "data": [], "meta": { "total": 0, "server_id": "fixture-01", .. }, .. },
+  )
+}
+
+///|
+fn check_error(
+  result : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+  status : Int32?,
+) -> Unit raise {
+  assert_eq(result.exit_code, exit)
+  assert_eq(result.stdout_text(), "")
+  let err = result.stderr_text()
+  assert_true(err.has_suffix("\n") && !err.contains("SENSITIVE"))
+  let doc = @json.parse(err)
+  guard doc
+    is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(err)
+  }
+  assert_true(
+    fields.get("message") is Some(String(message)) && !message.is_empty(),
+  )
+  assert_eq(fields.get("code"), Some(Json::string(code)))
+  assert_eq(
+    fields.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+}
+
+///|
+async test "bad search arguments do not contact Zotero" {
+  for
+    args in [
+      ["--year", "202X"],
+      ["--start", "-1"],
+      ["--start", "-1", "--limit", "-2"],
+      ["--limit", "0"],
+      ["--limit", "bad"],
+      ["--limit", "-3"],
+      ["--author", " "],
+      ["--all", "--limit", "1"],
+      ["--all", "--start", "0"],
+    ] {
+    let (r, paths) = search(["SENSITIVE", "--verbose", "--json", ..args])
+    assert_eq(paths, [])
+    check_error(r, "INVALID_INPUT", 2, None)
+  }
+}
+
+///|
+async test "no partial output for failed scans or ancestor lookups" {
+  let args = ["SENSITIVE", "--json", "--verbose"]
+  for
+    (status, code) in [
+      (404, "HTTP_ERROR"),
+      (304, "INVALID_RESPONSE"),
+      (412, "INSTANCE_CHANGED"),
+    ] {
+    let (r, paths) = search(args, failure=status)
+    assert_eq(paths.length(), 3)
+    check_error(r, code, if status == 412 { 4 } else { 1 }, Some(status))
+  }
+  let (missing, _) = search(args, missing=true)
+  check_error(missing, "ITEM_NOT_FOUND", 1, Some(404))
+  assert_true(
+    @json.parse(missing.stderr_text())
+    is {
+      "error": {
+        "details": { "library": "personal", "key": "ZZZZ2222", .. },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "table shows bibliography fields without terminal control injection" {
+  let (r, _) = search(["--all"], changed=true)
+  assert_eq(r.exit_code, 0)
+  assert_true(r.stderr_text().contains("LIBRARY_CHANGED"))
+  let output = r.stdout_text()
+  for
+    part in [
+      "personal", "ABCD2345", "A B [0m", "Smith Lab", "2024", "(missing)", "EFGH5678",
+      "10.1/second",
+    ] {
+    assert_true(output.contains(part))
+  }
+  assert_false(output.contains("\u001b") || output.contains("\t"))
+}
+
+///|
+async test "child rows show titles or explicit missing fields" {
+  let (r, _) = search(["--include-children"])
+  assert_eq(r.exit_code, 0)
+  let out = r.stdout_text()
+  assert_true(out.contains("Document.pdf"))
+  assert_false(out.contains("attachment") || out.contains("note"))
+}
+
+///|
+async test "ancestor failures retain HTTP stage and never leak partial results" {
+  for
+    (status, code, exit) in [
+      (304, "INVALID_RESPONSE", 1),
+      (412, "INSTANCE_CHANGED", 4),
+    ] {
+    let (r, paths) = search(
+      ["--json", "--verbose"],
+      missing=true,
+      ancestor_status=status,
+    )
+    check_error(r, code, exit, Some(status))
+    assert_eq(paths.last(), Some("/api/users/0/items/ZZZZ2222"))
+  }
+}
+
+///|
+async test "end of options preserves positional usage errors" {
+  let (r, paths) = search(["--json", "--", "--limit", "-2"])
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+  assert_true(r.stderr_text().contains("Usage:"))
+  assert_true(paths.is_empty())
+}
