@@ -47,6 +47,13 @@ fn command() -> @clap.Command {
   .subcommand(
     @clap.Command::new("auth")
     .about("Manage local write permission")
+    .subcommand(
+      local_options(
+        @clap.Command::new("clear").about(
+          "Use a trusted loopback service. Forget only its local credential; does not revoke Zotero permission",
+        ),
+      ),
+    )
     .subcommand_required(true)
     .subcommand(
       local_options(
@@ -380,15 +387,23 @@ async fn main {
 }
 
 ///|
-async fn run_status(options : @clap.ArgMatches, credential~ : Bool) -> Unit {
+priv enum StatusAction {
+  Service
+  Saved
+  Clear
+}
+
+///|
+async fn run_status(options : @clap.ArgMatches, action : StatusAction) -> Unit {
   let json = options.get_flag("json")
   let client = request_client(request_settings(options))
   let info = client.server_info() catch {
     @sdk.ClientError(f) => return report_failure(json, f)
     e => raise e
   }
-  if credential {
-    return print_auth_status(info, json)
+  match action {
+    Service => ()
+    Saved | Clear => return run_credential_action(info, json, action)
   }
   if !json {
     @stdio.stdout.text.write(
@@ -410,8 +425,8 @@ async fn run_status(options : @clap.ArgMatches, credential~ : Bool) -> Unit {
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
     Some(("auth", auth)) => {
-      let (_, options) = auth.subcommand().unwrap()
-      run_status(options, credential=true)
+      let (name, options) = auth.subcommand().unwrap()
+      run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
     Some(("search", options)) => run_search(options)
@@ -450,7 +465,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       }
       @stdio.stdout.text.write(result.stringify() + "\n")
     }
-    Some(("status", options)) => run_status(options, credential=false)
+    Some(("status", options)) => run_status(options, Service)
     _ => @stdio.stdout.text.write(render_offline(cli, matches))
   }
 }

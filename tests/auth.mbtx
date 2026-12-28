@@ -29,7 +29,7 @@ async fn copy_deps(src : String, dst : String) -> Unit {
 }
 
 ///|
-async fn fixture_build(root : String) -> String {
+async fn fixture_build(root : String, fallback : String) -> String {
   let cmd = root + "/cmd/zotctl"
   @fs.mkdir(cmd, recursive=true)
   for dir in ["", "/cmd/zotctl"] {
@@ -39,7 +39,15 @@ async fn fixture_build(root : String) -> String {
         name == "stage.c" ||
         (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
         let path = dir + "/" + name
-        let source = @fs.read_text(".." + path)
+        let raw = @fs.read_text(".." + path)
+        if path == "/client.mbt" || path == "/cmd/zotctl/config.mbt" {
+          assert_true(raw.contains("http://localhost:23119/api/"))
+        }
+        let source = raw.replace(
+          old="http://localhost:23119/api/",
+          new=fallback,
+        )
+        assert_false(source.contains(":23119/"))
         let source = if name == "main.mbt" {
           source.replace(
             old="async fn main {",
@@ -102,7 +110,8 @@ fn check_failure(
   assert_eq(result.stdout_text(), "")
   let err = result.stderr_text()
   assert_false(err.contains("SensitiveMarker"))
-  guard @json.parse(err) is { "error": Object(fields), .. } else {
+  guard @json.parse(err)
+    is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
     fail("expected one error")
   }
   assert_eq(fields.get("code"), Some(Json::string(code)))
@@ -124,33 +133,50 @@ priv enum RootResponse {
 }
 
 ///|
-async test "auth status checks only the discovered instance in the isolated adapter" {
+async test "auth status and clear isolate credentials by discovered instance" {
   let root = @fs.tmpdir(prefix="zotctl-auth-")
   defer @fs.remove(root, recursive=true)
   let home = root + "/home"
   @fs.mkdir(home)
-  let exe = fixture_build(root)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let fallback_url = "http://\{fallback.local_addr()}/api/"
+  let exe = fixture_build(root, fallback_url)
   let proof = run_auth(exe, home, ["--fixture"])
   assert_eq(proof.exit_code, 0)
   assert_eq(proof.stdout_text(), "isolated-731\n")
   @fs.write_text(home + "/lookups", "")
+  @fs.write_text(home + "/clears", "")
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let url = "http://\{server.local_addr()}/api/"
+  let third = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let mut routing = false
+  let targets = []
   let mut id = "A:1"
   let mut gets = 0
   let mut mode : RootResponse = Healthy
   let alternate = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   @async.with_task_group() <| group => {
-    for service in [server, alternate] {
+    for
+      (service, identity) in [
+        (server, "A:1"),
+        (alternate, "B:1"),
+        (third, "a:1"),
+        (fallback, "unexpected"),
+      ] {
       group.spawn_bg(no_wait=true, () => {
         service.run_forever((req, conn) => {
           gets += 1
+          targets.push(identity)
           assert_true(req.meth is Get)
           assert_eq(req.path, "/api/")
           assert_true(req.headers.get("Zotero-API-Key") is None)
           assert_true(req.headers.get("Authorization") is None)
           let headers : Map[@http.CaseInsensitiveString, String] = {
-            "Zotero-Server-ID": id,
+            "Zotero-Server-ID": if routing {
+              identity
+            } else {
+              id
+            },
             "Zotero-API-Version": "3",
             "Zotero-Schema-Version": "44",
             "X-Zotero-Version": "10.0.11",
@@ -213,14 +239,15 @@ async test "auth status checks only the discovered instance in the isolated adap
     )
     assert_eq(@fs.read_text(home + "/lookups"), "")
     assert_eq(gets, 0)
+    let discovery_errors = [
+      (RootResponse::Disabled, "API_DISABLED", 1, Some(403)),
+      (Denied, "AUTH_REQUIRED", 3, Some(401)),
+      (Old, "UNSUPPORTED_VERSION", 1, Some(200)),
+      (NoIdentity, "INVALID_RESPONSE", 1, Some(200)),
+    ]
     for
-      (scenario, code, exit, status) in [
-        (RootResponse::Disabled, "API_DISABLED", 1, Some(403)),
-        (Denied, "AUTH_REQUIRED", 3, Some(401)),
-        (Old, "UNSUPPORTED_VERSION", 1, Some(200)),
-        (NoIdentity, "INVALID_RESPONSE", 1, Some(200)),
-        (Stall, "TIMEOUT", 1, None),
-      ] {
+      (scenario, code, exit, status) in discovery_errors +
+      [(Stall, "TIMEOUT", 1, None)] {
       mode = scenario
       let flags = if mode is Stall { ["--timeout", "50"] } else { [] }
       let err = run_auth(exe, home, args + flags + ["--json", "--verbose"])
@@ -295,5 +322,130 @@ async test "auth status checks only the discovered instance in the isolated adap
       @fs.read_text(home + "/lookups"),
       expected_log + "zotctl.local.v1/413a31\n",
     )
+    let clear = ["auth", "clear", "--base-url", url]
+    let file = home + "/chosen.toml"
+    let contents = "library='group:9'\nbase_url='" + url + "'\n"
+    @fs.write_text(file, contents)
+    let before = @fs.readdir(home, include_hidden=true, sort=true)
+    assert_eq(@fs.read_text(home + "/clears"), "")
+    let before_lookups = @fs.read_text(home + "/lookups")
+    gets = 0
+    let clear_help = run_auth(exe, home, clear + ["--help"])
+    assert_eq(clear_help.exit_code, 0)
+    assert_true(clear_help.stdout_text().contains("trusted"))
+    let rejected = run_auth(
+      exe,
+      home,
+      clear + ["--library", "personal", "--json"],
+    )
+    assert_eq(rejected.exit_code, 2)
+    assert_eq(rejected.stdout_text(), "")
+    assert_true(rejected.stderr_text().contains("Usage"))
+    for flags in [["--config", bad], ["--timeout", "0"]] {
+      check_failure(
+        run_auth(exe, home, clear + flags + ["--json"]),
+        2,
+        "INVALID_CONFIG",
+        None,
+      )
+    }
+    assert_eq(gets, 0)
+    for (scenario, code, exit, status) in discovery_errors {
+      mode = scenario
+      check_failure(
+        run_auth(exe, home, clear + ["--json", "--verbose"]),
+        exit,
+        code,
+        status,
+      )
+    }
+    assert_eq(@fs.read_text(home + "/clears"), "")
+    assert_eq(@fs.read_text(home + "/lookups"), before_lookups)
+    mode = Retry
+    gets = 0
+    let deleted = run_auth(exe, home, clear + ["--json", "--verbose"])
+    assert_eq(deleted.exit_code, 0)
+    assert_eq(gets, 2)
+    let cleared : Json = {
+      "data": { "credential_status": "missing" },
+      "meta": { "schema_version": 1, "server_id": "A:1" },
+    }
+    assert_eq(deleted.stdout_text(), cleared.stringify() + "\n")
+    assert_eq(deleted.stderr_text(), "")
+    assert_eq(@fs.read_text(home + "/clears"), "zotctl.local.v1/413a31\n")
+    assert_eq(
+      run_auth(exe, home, args).stdout_text(),
+      "Credential: missing (validity not checked)\n",
+    )
+    let again = run_auth(exe, home, clear + ["--verbose"])
+    assert_eq(again.exit_code, 0)
+    assert_eq(
+      again.stdout_text(),
+      "No credential saved locally. Zotero permission was not revoked.\n",
+    )
+    assert_eq(again.stderr_text(), "auth clear: ok\n")
+    for name in ["locked", "unavailable", "unknown"] {
+      id = name
+      let err = run_auth(exe, home, clear + ["--verbose", "--json"])
+      check_failure(err, 1, "IO_ERROR", None)
+      assert_false(err.stderr_text().contains(name))
+    }
+    let log = @fs.read_text(home + "/clears")
+    assert_eq(
+      log, "zotctl.local.v1/413a31\nzotctl.local.v1/413a31\nzotctl.local.v1/6c6f636b6564\nzotctl.local.v1/756e617661696c61626c65\nzotctl.local.v1/756e6b6e6f776e\n",
+    )
+    id = "x".repeat(257)
+    let observed = @fs.read_text(home + "/lookups")
+    check_failure(run_auth(exe, home, clear + ["--json"]), 1, "IO_ERROR", None)
+    assert_eq(@fs.read_text(home + "/lookups"), observed)
+    assert_eq(@fs.read_text(home + "/clears"), log)
+    id = "x".repeat(256)
+    assert_eq(run_auth(exe, home, clear).exit_code, 0)
+    assert_eq(
+      @fs.read_text(home + "/clears"),
+      log + "zotctl.local.v1/" + "78".repeat(256) + "\n",
+    )
+    @fs.remove(home + "/cleared-A")
+    @fs.write_text(home + "/clears", "")
+    let env_url = "http://\{alternate.local_addr()}/api/"
+    let cli_url = "http://\{third.local_addr()}/api/"
+    let from_file = ["auth", "clear", "--config", file, "--json"]
+    routing = true
+    let saved = "Credential: saved (validity not checked)\n"
+    let missing = "Credential: missing (validity not checked)\n"
+    let b = ["auth", "status", "--base-url", env_url]
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(run_auth(exe, home, b).stdout_text(), saved)
+    targets.clear()
+    let c = run_auth(exe, home, from_file + ["--base-url", cli_url], env={
+      "ZOTCTL_BASE_URL": env_url,
+    })
+    assert_eq(c.exit_code, 0)
+    assert_eq(targets, ["a:1"])
+    assert_eq(@fs.read_text(home + "/clears"), "zotctl.local.v1/613a31\n")
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(run_auth(exe, home, b).stdout_text(), saved)
+    targets.clear()
+    assert_eq(
+      run_auth(exe, home, from_file, env={ "ZOTCTL_BASE_URL": env_url }).exit_code,
+      0,
+    )
+    assert_eq(targets, ["B:1"])
+    assert_eq(run_auth(exe, home, args).stdout_text(), saved)
+    assert_eq(run_auth(exe, home, b).stdout_text(), missing)
+    targets.clear()
+    assert_eq(run_auth(exe, home, from_file).exit_code, 0)
+    assert_eq(targets, ["A:1"])
+    assert_eq(
+      @fs.read_text(home + "/clears"),
+      "zotctl.local.v1/613a31\nzotctl.local.v1/423a31\nzotctl.local.v1/413a31\n",
+    )
+    routing = false
+    id = "A:1"
+    assert_eq(run_auth(exe, home, b).stdout_text(), missing)
+    assert_eq(@fs.read_text(file), contents)
+    assert_eq(@fs.read_text(bad), "SensitiveMarker =")
+    let after = @fs.readdir(home, include_hidden=true, sort=true)
+    assert_eq(after.filter(n => n != "cleared-A" && n != "cleared-B"), before)
   }
 }

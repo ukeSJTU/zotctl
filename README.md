@@ -6,7 +6,7 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` to read one personal library item. Only `auth status` checks the system credential store.
+not require Zotero. Use `item get` to read one personal library item. Only the `auth` commands access the system credential store.
 
 ## Try the demo
 
@@ -145,8 +145,12 @@ and never copies it into the CLI result.
 are successful checks (exit 0); `unavailable` means that presence could not
 be determined, including when the server ID exceeds 256 UTF-8 bytes.
 `meta.server_id` identifies the database. Service and configuration errors
-use the same diagnostics as `status`. Credential creation and removal are
-not yet CLI commands.
+use the same diagnostics as `status`. Use `zotctl auth clear` only with a trusted local service: its reported
+database ID selects the credential to remove. This command forgets the
+local entry, **not** the permission in Zotero. Repeating it when nothing
+is saved succeeds. With `--json`, success reports `missing`. If removal
+cannot be confirmed, it exits 1 with `IO_ERROR`; check the state again.
+Revoke remembered permissions in Zotero itself.
 
 The offline `moon test tests/auth.mbtx --deny-warn` suite builds a separate
 executable with a synthetic provider instead of the OS adapter. It checks

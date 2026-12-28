@@ -2,12 +2,12 @@
 #include <stdint.h>
 #include <string.h>
 
-// Query a single generic credential. Never return a payload or a diagnostic
+// Inspect or forget a single local credential. Never return a payload or a diagnostic
 // from the provider. 1 = exists, 0 = explicitly absent, -1 = unavailable.
 #if defined(__APPLE__)
 #include <dlfcn.h>
 
-static int presence(const char *service, const char *account) {
+static int credential(const char *service, const char *account, int clear) {
     void *security = dlopen("/System/Library/Frameworks/Security.framework/Security",
                             RTLD_NOW | RTLD_LOCAL);
     if (!security) return -1;
@@ -16,12 +16,29 @@ static int presence(const char *service, const char *account) {
     int32_t (*find)(const void *, uint32_t, const char *, uint32_t, const char *,
                     uint32_t *, void **, void **) =
         dlsym(security, "SecKeychainFindGenericPassword");
+    int32_t (*delete_item)(void *) = dlsym(security, "SecKeychainItemDelete");
+    void (*release)(const void *) = dlsym(security, "CFRelease");
+    if (clear && (!delete_item || !release)) {
+        dlclose(security);
+        return -1;
+    }
     uint8_t previous;
     int result = -1;
     if (get_ui && set_ui && find && !get_ui(&previous) && !set_ui(0)) {
-        // All three optional output parameters are NULL: no password retrieval.
+        // Request only an item reference for deletion, never password data.
+        void *item = NULL;
         int32_t status = find(NULL, (uint32_t)strlen(service), service,
+                              (uint32_t)strlen(account), account, NULL, NULL, clear ? &item : NULL);
+        if (clear && !status) {
+            // A second keychain could still contain the same logical item.
+            if (!item || delete_item(item)) {
+                status = -1;
+            } else {
+                status = find(NULL, (uint32_t)strlen(service), service,
                               (uint32_t)strlen(account), account, NULL, NULL, NULL);
+            }
+        }
+        if (item) release(item);
         if (!set_ui(previous)) {
             if (status == 0) result = 1;
             if (status == -25300) result = 0; // errSecItemNotFound
@@ -35,7 +52,7 @@ static int presence(const char *service, const char *account) {
 #include <windows.h>
 #include <wincred.h>
 
-static int presence(const char *service, const char *account) {
+static int credential(const char *service, const char *account, int clear) {
     // Both components are ASCII and the encoded account contains no slash.
     WCHAR target[600];
     size_t a = strlen(service), b = strlen(account);
@@ -46,6 +63,15 @@ static int presence(const char *service, const char *account) {
 
     HMODULE dll = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return -1;
+    if (clear) {
+        BOOL (WINAPI *forget)(LPCWSTR, DWORD, DWORD) =
+            (void *)GetProcAddress(dll, "CredDeleteW");
+        int result = -1;
+        if (forget && (forget(target, CRED_TYPE_GENERIC, 0) ||
+                       GetLastError() == ERROR_NOT_FOUND)) result = 0;
+        FreeLibrary(dll);
+        return result;
+    }
     BOOL (WINAPI *read_entry)(LPCWSTR, DWORD, DWORD, PCREDENTIALW *) =
         (void *)GetProcAddress(dll, "CredReadW");
     void (WINAPI *release)(PVOID) = (void *)GetProcAddress(dll, "CredFree");
@@ -69,7 +95,7 @@ static int presence(const char *service, const char *account) {
 #elif defined(__linux__)
 #include <dlfcn.h>
 
-static int presence(const char *service, const char *account) {
+static int credential(const char *service, const char *account, int clear) {
     // libsecret is optional. Keep the module loaded for GLib's registered
     // types. Search metadata only: no UNLOCK or LOAD_SECRETS flags.
     static void *lib;
@@ -87,6 +113,22 @@ static int presence(const char *service, const char *account) {
     void *schema = schema_new("org.zotctl.Local", 0, "service", 0, "account", 0, NULL);
     if (!schema) return -1;
     void *error = NULL;
+    if (clear) {
+        int (*forget)(const void *, void *, void **, ...) =
+            dlsym(lib, "secret_password_clear_sync");
+        if (!forget) {
+            unref(schema);
+            return -1;
+        }
+        // A false return without an error can mean there was no match.
+        // Even successful removal can leave locked entries: check metadata.
+        forget(schema, NULL, &error, "service", service, "account", account, NULL);
+        if (error) {
+            free_error(error);
+            unref(schema);
+            return -1;
+        }
+    }
     void *matches = search(schema, 0, NULL, &error,
                            "service", service, "account", account, NULL);
     int result = error ? -1 : matches ? 1 : 0;
@@ -96,10 +138,15 @@ static int presence(const char *service, const char *account) {
     return result;
 }
 #else
-static int presence(const char *service, const char *account) { return -1; }
+static int credential(const char *service, const char *account, int clear) { return -1; }
 #endif
 
 MOONBIT_FFI_EXPORT int32_t zotctl_credential_status(moonbit_bytes_t service,
                                                   moonbit_bytes_t account) {
-    return presence((const char *)service, (const char *)account);
+    return credential((const char *)service, (const char *)account, 0);
+}
+
+MOONBIT_FFI_EXPORT int32_t zotctl_credential_clear(moonbit_bytes_t service,
+                                                 moonbit_bytes_t account) {
+    return credential((const char *)service, (const char *)account, 1);
 }
