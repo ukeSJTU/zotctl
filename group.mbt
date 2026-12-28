@@ -176,9 +176,8 @@ pub async fn Client::get_group(self : Client, id : GroupId) -> Group {
 ///|
 /// Select a group library without connecting or changing the client binding.
 /// A `GroupId` has no source; use the client for the intended instance.
-/// Deriving `items()` or `notes()` is also offline. Groups support item `get`,
-/// `get_if_modified`, `get_many`, `list`, `list_if_modified`, `search`,
-/// `export_items`, and `export_keys`; other content operations fail with
+/// Deriving `items()` or `notes()` is also offline. See `Library::items` for
+/// the supported group item operations; other content operations fail with
 /// `InputError`.
 ///
 /// ```mbt check

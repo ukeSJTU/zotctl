@@ -68,10 +68,9 @@ pub async fn Items::get_many(
     let batch = valid[start:end]
     let page = self.scan_pages(
       ItemQuery::new(),
-      false,
+      ItemsByKey(batch.to_owned()),
       None,
       "items.get_many",
-      keys=batch.to_owned(),
     )
     if !page.warnings.is_empty() ||
       (version is Some(v) && v.0 != page.version.0) {

@@ -27,7 +27,7 @@ async fn CreateBatchOperation::reconcile_batch(
 
   let query = ItemQuery::new()
   for start = 0, bounds = None {
-    let path = query.page_path(false, start, 100, None)
+    let path = query.page_path(LibraryItems, start, 100, None)
     let operation = "items.create_batch.check"
     let reply = client.read({
       url: client.url + library.api_path() + "/" + path,

@@ -13,7 +13,7 @@ async fn CreateOperation::reconcile(
   let query = ItemQuery::new()
   let seen : Set[String] = Set([])
   for start = 0, bounds = None {
-    let path = query.page_path(false, start, 100, None)
+    let path = query.page_path(LibraryItems, start, 100, None)
     let operation = "items.create.check"
     let reply = client.read({
       url: client.url + library.api_path() + "/" + path,

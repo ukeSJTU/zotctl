@@ -23,6 +23,14 @@ priv struct ItemPageIdentity {
 }
 
 ///|
+priv enum ItemPageScope {
+  LibraryItems
+  TopLevelItems
+  ItemsByKey(Array[ItemKey])
+  DirectChildren(ItemKey)
+}
+
+///|
 fn decode_page(
   query_path : String,
   library : LibraryId,
@@ -31,6 +39,7 @@ fn decode_page(
   offset : Int32,
   size : Int32,
   operation : String,
+  scope~ : ItemPageScope = LibraryItems,
 ) -> Page[Item] raise ClientError {
   reply.require_collection_success(operation)
   let (total, library_version, values) = try {
@@ -64,11 +73,20 @@ fn decode_page(
   }
 
   for item in values {
-    ignore(item.parent_key(operation~))
+    let link = item.parent_key(operation~)
+    if scope is DirectChildren(expected) {
+      guard link is Some(actual) && actual.0 == expected.0 else {
+        raise diagnostic(InvalidResponse, operation~, status=200)
+      }
+    }
   }
   let next = offset + values.length()
   {
-    identity: Some({ query_path, library, }),
+    identity: if scope is DirectChildren(_) {
+      None
+    } else {
+      Some({ query_path, library, })
+    },
     entries: values,
     total,
     next_start: if next < total {
@@ -88,12 +106,16 @@ fn decode_page(
 ///|
 fn ItemQuery::page_path(
   self : ItemQuery,
-  top : Bool,
+  scope : ItemPageScope,
   start : Int32,
   limit : Int32,
   since : Int64?,
 ) -> String {
-  let scope = if top { "items/top" } else { "items" }
+  let route = match scope {
+    LibraryItems | ItemsByKey(_) => "items"
+    TopLevelItems => "items/top"
+    DirectChildren(key) => "items/\{key.0}/children"
+  }
   let direction = self.direction.unwrap_or(
     if self.sort.has_prefix("date") {
       "desc"
@@ -101,13 +123,18 @@ fn ItemQuery::page_path(
       "asc"
     },
   )
-  let base = "\{scope}?start=\{start}&limit=\{limit}&sort=\{self.sort}&direction=\{direction}"
+  let base = "\{route}?start=\{start}&limit=\{limit}&sort=\{self.sort}&direction=\{direction}"
   let base = if since is Some(n) { base + "&since=\{n}" } else { base }
-  if self.keyword.is_empty() {
+  let base = if self.keyword.is_empty() {
     base
   } else {
     let mode = if self.fulltext { "everything" } else { "titleCreatorYear" }
     base + "&q=\{percent_encode(self.keyword)}&qmode=\{mode}"
+  }
+  if scope is ItemsByKey(keys) {
+    base + "&itemKey=" + keys.map(key => key.0).join(",")
+  } else {
+    base
   }
 }
 
@@ -139,33 +166,30 @@ pub async fn Items::list(
   since? : Int64,
 ) -> Page[Item] {
   let query = ItemQuery::new(keyword~, sort~, direction?)
+  let scope = if top { TopLevelItems } else { LibraryItems }
+  self.list_pages(query, scope, start, limit, all, since, "items.list")
+}
+
+///|
+async fn Items::list_pages(
+  self : Items,
+  query : ItemQuery,
+  scope : ItemPageScope,
+  start : Int32?,
+  limit : Int32?,
+  all : Bool,
+  since : Int64?,
+  operation : String,
+) -> Page[Item] {
   if all && (start is Some(_) || limit is Some(_)) {
-    raise diagnostic(InputError, operation="items.list")
+    raise diagnostic(InputError, operation~)
   }
   let (start, limit) = (start.unwrap_or(0), limit.unwrap_or(20))
-  query.check_bounds(start, limit, since, "items.list")
+  query.check_bounds(start, limit, since, operation)
   if all {
-    let page = self.scan_pages(query, top, since, "items.list")
-    let entries = page.records.values().to_array()
-    return {
-      identity: None,
-      entries,
-      total: entries.length(),
-      start: 0,
-      limit: None,
-      next_start: None,
-      server_id: page.server_id,
-      version: page.version,
-      warnings: page.warnings,
-      sources: Map([]),
-    }
+    return self.scan_pages(query, scope, since, operation).to_page()
   }
-  self.fetch_page(
-    query.page_path(top, start, limit, since),
-    start,
-    limit,
-    "items.list",
-  )
+  self.fetch_page(query, scope, start, limit, since, operation)
 }
 
 ///|
@@ -193,13 +217,29 @@ priv struct Scan {
 }
 
 ///|
+fn Scan::to_page(self : Scan) -> Page[Item] {
+  let entries = self.records.values().to_array()
+  {
+    identity: None,
+    entries,
+    total: entries.length(),
+    start: 0,
+    limit: None,
+    next_start: None,
+    server_id: self.server_id,
+    version: self.version,
+    warnings: self.warnings,
+    sources: Map([]),
+  }
+}
+
+///|
 async fn Items::scan_pages(
   self : Items,
   query : ItemQuery,
-  top : Bool,
+  scope : ItemPageScope,
   since : Int64?,
   operation : String,
-  keys? : Array[ItemKey],
 ) -> Scan {
   let records : Map[String, Item] = Map([])
   let mut version = 0L
@@ -207,17 +247,7 @@ async fn Items::scan_pages(
   // Follow offsets, never URLs supplied in Link. Shrink the initial bound
   // after deletions and do not chase concurrent additions indefinitely.
   for offset = 0, size = 100, bound = 2147483647 {
-    let page = self.fetch_page(
-      query.page_path(top, offset, size, since) +
-      (if keys is Some(k) {
-        "&itemKey=" + k.map(key => key.0).join(",")
-      } else {
-        ""
-      }),
-      offset,
-      size,
-      operation,
-    )
+    let page = self.fetch_page(query, scope, offset, size, since, operation)
     let (values, total, library_version) = (
       page.entries,
       page.total,
@@ -255,12 +285,14 @@ async fn Items::scan_pages(
 ///|
 async fn Items::fetch_page(
   self : Items,
-  path : String,
+  query : ItemQuery,
+  scope : ItemPageScope,
   start : Int32,
   limit : Int32,
+  since : Int64?,
   operation : String,
 ) -> Page[Item] {
-  match self.read_page(path, start, limit, None, operation) {
+  match self.read_page(query, scope, start, limit, since, None, operation) {
     Modified(p) => p
     NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
   }
@@ -297,10 +329,13 @@ pub async fn Items::list_if_modified(
 ) -> ConditionalRead[Page[Item]] {
   let query = ItemQuery::new(keyword~, sort~, direction?)
   query.check_bounds(start, limit, since, "items.list_if_modified")
+  let scope = if top { TopLevelItems } else { LibraryItems }
   self.read_page(
-    query.page_path(top, start, limit, since),
+    query,
+    scope,
     start,
     limit,
+    since,
     Some(cached),
     "items.list_if_modified",
   )
@@ -309,12 +344,15 @@ pub async fn Items::list_if_modified(
 ///|
 async fn Items::read_page(
   self : Items,
-  query_path : String,
+  query : ItemQuery,
+  scope : ItemPageScope,
   start : Int32,
   limit : Int32,
+  since : Int64?,
   cached : Page[Item]?,
   operation : String,
 ) -> ConditionalRead[Page[Item]] {
+  let query_path = query.page_path(scope, start, limit, since)
   let library = self.library.target_id()
   if cached is Some(p) {
     guard p.identity is Some(origin) &&
@@ -343,5 +381,7 @@ async fn Items::read_page(
   if reply.status == 304 && cached is Some(_) {
     return NotModified
   }
-  Modified(decode_page(query_path, library, reply, id, start, limit, operation))
+  Modified(
+    decode_page(query_path, library, reply, id, start, limit, operation, scope~),
+  )
 }

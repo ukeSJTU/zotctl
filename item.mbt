@@ -56,7 +56,7 @@ pub fn Client::personal_library(self : Client) -> Library {
 ///|
 /// Obtain an item handle without connecting, sharing the client's binding.
 /// Group libraries support `get`, `get_if_modified`, `get_many`, `list`,
-/// `list_if_modified`, `search`, `export_items`, and `export_keys`.
+/// `list_if_modified`, `children`, `search`, `export_items`, and `export_keys`.
 ///
 /// ```mbt check
 /// test {

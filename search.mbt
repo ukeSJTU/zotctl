@@ -259,7 +259,7 @@ pub async fn Items::search(
     (!all || (start is None && limit is None)) else {
     raise diagnostic(InputError, operation=SEARCH_ITEMS)
   }
-  let page = self.scan_pages(query, false, None, SEARCH_ITEMS)
+  let page = self.scan_pages(query, LibraryItems, None, SEARCH_ITEMS)
   let records = page.records
   let hits : Array[Item] = []
   let sources : Map[String, Array[String]] = Map([])

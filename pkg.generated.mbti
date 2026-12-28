@@ -182,6 +182,7 @@ pub(all) struct ItemQuery {
 pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
 
 type Items
+pub async fn Items::children(Self, ItemKey, start? : Int32, limit? : Int32, all? : Bool, sort? : String, direction? : String, since? : Int64) -> Page[Item]
 pub fn Items::create(Self, NewItem) -> CreateOperation
 pub fn Items::create_batch(Self, Array[NewItem]) -> CreateBatchOperation raise ClientError
 pub fn Items::create_many(Self, Array[NewItem]) -> CreateManyOperation

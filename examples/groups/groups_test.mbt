@@ -397,3 +397,78 @@ async test "independent Native SDK consumer discovers a library target and reads
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer reads a group book, its attachment and a synthetic annotation" {
+  let book_path = "/api/groups/9007199254740993/items/ABCD2345"
+  let children_path = book_path +
+    "/children?start=0&limit=20&sort=dateModified&direction=desc"
+  let marks_path = "/api/groups/9007199254740993/items/FILE2345/children?start=0&limit=20&sort=dateModified&direction=desc"
+  with_group_example(
+    "group-children-example",
+    (req, conn) => {
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      match req.path {
+        path if path == book_path => {
+          conn.send_response(200, "OK", extra_headers={
+            "Last-Modified-Version": "4",
+          })
+          let body =
+            #|{"key":"ABCD2345","version":4,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"book","title":"Sample book"}}
+          conn.text.write(body)
+        }
+        path if path == children_path => {
+          conn.send_response(200, "OK", extra_headers={
+            "Total-Results": "1",
+            "Last-Modified-Version": "9007199254740997",
+          })
+          let body =
+            #|[{"key":"FILE2345","version":5,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"attachment","parentItem":"ABCD2345"}}]
+          conn.text.write(body)
+        }
+        path if path == marks_path => {
+          conn.send_response(200, "OK", extra_headers={
+            "Total-Results": "1",
+            "Last-Modified-Version": "9007199254740998",
+            "Zotero-Server-ID": "group-children-example",
+          })
+          let body =
+            #|[{"key":"MARK2345","version":6,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"annotation","parentItem":"FILE2345"}}]
+          conn.text.write(body)
+        }
+        _ => fail("unexpected direct-child example request")
+      }
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let items = client.group_library(id).items()
+      let book = items.get(@sdk.ItemKey::parse("ABCD2345"))
+      assert_true(
+        book.data is Bibliography(data) && data.title == "Sample book",
+      )
+      let attachments : @sdk.Page[@sdk.Item] = items.children(book.key)
+      guard attachments.entries is [attachment] && attachment.data is Attachment else {
+        fail("expected one attachment directly below the book")
+      }
+      let marks : @sdk.Page[@sdk.Item] = items.children(attachment.key)
+      guard marks.entries is [annotation] && annotation.data is Annotation else {
+        fail("expected one annotation in the synthetic service response")
+      }
+      assert_eq(attachments.version.0, 9007199254740997L)
+      assert_eq(marks.version.0, 9007199254740998L)
+      assert_eq(attachments.server_id.0, "group-children-example")
+      assert_eq(marks.server_id.0, attachments.server_id.0)
+      for
+        (item, parent) in [(attachment, book.key), (annotation, attachment.key)] {
+        assert_true(item.library is Group(group) && group.0 == id.0)
+        assert_eq(item.server_id.0, book.server_id.0)
+        assert_true(
+          item.raw is { "data": { "parentItem": String(link), .. }, .. } &&
+          link == parent.0,
+        )
+      }
+      assert_eq(paths, ["/api/", book_path, children_path, marks_path])
+    },
+  )
+}

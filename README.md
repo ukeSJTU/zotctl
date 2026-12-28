@@ -9,7 +9,7 @@ The SDK and CLI can identify a local Zotero service. Use `library list` to
 discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
 library, use `item get`, `item list` and `search` to read items, or `export` to
-produce BibTeX.
+produce BibTeX. The SDK also reads [direct item children](#read-direct-item-children-with-the-sdk).
 Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
@@ -728,6 +728,42 @@ Only HTTP 304 means `NotModified`; a 200 page can still be empty. A list 404
 is `HttpError`, not proof that the group is missing. Neither list method reads
 group metadata first or falls back to the personal library.
 
+### Read direct item children with the SDK
+
+Call `Items::children(parent)` on the selected personal or group library.
+Pass a bibliography key to read its direct notes and attachments, then pass an
+attachment's own key to read any direct annotations returned by the service.
+This does not read the parent, recurse, or make separate content requests.
+Fields already present in the response, such as inline note HTML, are
+preserved in `Item.raw`. There is no CLI command for this SDK method yet.
+
+```moonbit
+async fn read_attachment_children(
+  client : @sdk.Client,
+  attachment : @sdk.ItemKey,
+) -> @sdk.Page[@sdk.Item] {
+  let group = @sdk.GroupId::parse("9007199254740993")
+  client.group_library(group).items().children(attachment, limit=10)
+}
+```
+
+Rows must belong to that library and point directly to the requested key.
+`Item.library` and `Item.server_id` identify the returned rows; an empty page
+has the request's `server_id` and the reported library version, but no item
+from which to read `Item.library`. If the response omits the instance header,
+`server_id` records the request binding, not independent proof of which
+instance answered. A successful empty page does not prove that the parent
+exists or that there are no annotations. Zotero may omit annotations from
+this endpoint; the synthetic example does not establish desktop support.
+HTTP 404 is `HttpError`, not proof that the parent is missing.
+
+Single pages preserve order and duplicates. `all=true` keeps the first row
+for each key and the last page's library version; concurrent changes are not
+a snapshot and a changed page version adds `LIBRARY_CHANGED`. `since` filters
+changed objects, not deletions. Like raw lists, these pages have no `sources`
+map entries, but neither single nor aggregate children pages can be used with
+`list_if_modified`.
+
 ### Read selected group items by key
 
 Call `client.group_library(id).items().get_many(keys)` for one or more keys.
@@ -770,8 +806,8 @@ a grant.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
 for library discovery, group metadata, single-item and multi-key reads,
-top-level pages with conditional 304, search through a child note, and
-BibTeX export. It uses a synthetic loopback service:
+top-level pages with conditional 304, direct children including a synthetic
+annotation, search through a child note, and BibTeX export. It uses a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)
