@@ -55,6 +55,15 @@ ZOTCTL_LIMIT=5 zotctl search "transformer" --keys
 ```
 
 Export rejects an output path matching the selected configuration file.
+An explicit `--format` takes precedence over a recognized output suffix,
+then the environment, file setting and finally BibTeX. Suffixes are
+case-insensitive: `.bib` selects BibTeX and `.json` selects Zotero JSON.
+Zotero JSON is not available yet, so an inferred JSON export fails before
+contacting Zotero or changing the file. For example, this still writes BibTeX:
+
+```sh
+ZOTCTL_EXPORT_FORMAT=csv zotctl export ABCD2345 -o refs.bib
+```
 
 The default location is `$XDG_CONFIG_HOME/zotctl/config.toml` or
 `~/.config/zotctl/config.toml` on Unix and

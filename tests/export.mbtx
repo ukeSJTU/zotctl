@@ -19,27 +19,40 @@ fn main {
 async fn cli(
   args : Array[String],
   input~ : @process.ProcessInput = Empty,
+  env_format? : String,
 ) -> @process.ProcessResult {
   let home = @fs.tmpdir(prefix="zotctl-home-")
   defer @fs.remove(home, recursive=true)
-  cli_command(args, home).run(stdin=input, stdout=Collect, stderr=Collect)
+  cli_command(args, home, env_format?).run(
+    stdin=input,
+    stdout=Collect,
+    stderr=Collect,
+  )
 }
 
 ///|
-fn cli_command(args : Array[String], home : String) -> @process.Cmd {
+fn cli_command(
+  args : Array[String],
+  home : String,
+  env_format? : String,
+) -> @process.Cmd {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if env_format is Some(v) {
+    env["ZOTCTL_EXPORT_FORMAT"] = v
+  }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
     args,
     accepted_exit_code=_ => true,
     inherit_env=false,
-    extra_env={
-      "HOME": home,
-      "USERPROFILE": home,
-      "XDG_CONFIG_HOME": home,
-      "APPDATA": home,
-      "HTTP_PROXY": "http://127.0.0.1:1",
-      "NO_PROXY": "",
-    },
+    extra_env=env,
   )
 }
 
@@ -64,6 +77,7 @@ async fn export_cli(
   media~ : String = "text/plain",
   invalid_utf8~ : Bool = false,
   stdin? : Bytes,
+  env_format? : String,
   from_search? : String,
   retry_root~ : Bool = false,
   reject_page~ : Bool = false,
@@ -148,9 +162,9 @@ async fn export_cli(
       defer @fs.remove(dir, recursive=true)
       let path = dir + "/selection"
       @fs.write_binary(path, bytes)
-      result = Some(cli(command, input=FromFile(path[:])))
+      result = Some(cli(command, env_format?, input=FromFile(path[:])))
     } else {
-      result = Some(cli(command))
+      result = Some(cli(command, env_format?))
     }
   }
   (result.unwrap(), paths)
@@ -572,6 +586,112 @@ async test "selection syntax precedes target availability and library comparison
       ["--stdin", "--config", path, "-o", out, ..flags],
       stdin=bytes,
     )
+    assert_eq(paths, [])
+    assert_true(r.exit_code == 2 && r.stderr_text().contains(code))
+    assert_eq(@fs.read_text(out), "old")
+  }
+}
+
+///|
+async test "bib suffix overrides environment and file for either selection" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "export.format='ris'")
+  for name in ["refs.BiB", ".bib"] {
+    let out = dir + "/" + name
+    let (r, paths) = if name == ".bib" {
+      export_cli(
+        ["--stdin", "--output", out, "--config", path],
+        stdin=b"ABCD2345\nEFGH5678\n",
+      )
+    } else {
+      export_cli(
+        ["ABCD2345", "EFGH5678", "-o", out, "--config", path],
+        env_format="csv",
+      )
+    }
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stdout_text() + r.stderr_text(), "")
+    assert_eq(paths.filter(p => p.contains("format=bibtex")).length(), 1)
+    assert_eq(@fs.read_text(out), NATIVE_BIB)
+  }
+}
+
+///|
+async test "json chooses Zotero exchange unless explicitly overridden" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let missing = dir + "/missing.json"
+  let (rejected, requests) = export_cli(["ABCD2345", "-o", missing])
+  assert_eq(rejected.exit_code, 2)
+  assert_eq(requests, [])
+  assert_false(@fs.exists(missing))
+  let out = dir + "/refs.JSON"
+  @fs.write_text(out, "old")
+  let args = ["ABCD2345", "EFGH5678", "-o", out]
+  let (r, paths) = export_cli(args, env_format="csljson")
+  assert_eq(paths, [])
+  assert_true(
+    r.exit_code == 2 &&
+    r.stderr_text().contains("INVALID_INPUT") &&
+    r.stderr_text().contains("zotero"),
+  )
+  assert_eq(r.stdout_text(), "")
+  assert_eq(@fs.read_text(out), "old")
+  let (ok, _) = export_cli([..args, "--format", "bibtex"])
+  assert_eq(ok.exit_code, 0)
+  assert_eq(@fs.read_text(out), NATIVE_BIB)
+}
+
+///|
+async test "unknown suffixes keep configured format and never bypass validation" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  @fs.mkdir(dir + "/dir.bib")
+  for flags in [[], ["-o", dir + "/dir.bib/out"], ["-o", dir + "/refs.bib.tmp"]] {
+    let (r, paths) = export_cli(["ABCD2345", ..flags], env_format="csv")
+    assert_true(r.exit_code == 2 && r.stderr_text().contains("csv"))
+    assert_eq(paths, [])
+  }
+  let path = dir + "/settings.bib"
+  @fs.write_text(path, "limit=3")
+  for
+    (flags, env, code) in [
+      (["--config", path], "bibtex", "INVALID_INPUT"),
+      ([], "SECRET", "INVALID_CONFIG"),
+      (["--format", "SECRET"], "csv", "INVALID_INPUT"),
+    ] {
+    let (r, paths) = export_cli(
+      ["ABCD2345", "-o", path, ..flags],
+      env_format=env,
+    )
+    assert_eq(paths, [])
+    assert_true(
+      r.exit_code == 2 &&
+      r.stderr_text().contains(code) &&
+      !r.stderr_text().contains("SECRET"),
+    )
+    assert_eq(@fs.read_text(path), "limit=3")
+  }
+}
+
+///|
+async test "format inference follows explicit input, configuration and library checks" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/broken"
+  @fs.write_text(path, "bad=[")
+  let input = selection(library="group:9", data="[\"ABCD2345\"]")
+  for
+    (args, suffix, code) in [
+      (["--format", "csv", "--config", path], ".bib", "INVALID_INPUT"),
+      (["--config", path], ".json", "INVALID_CONFIG"),
+      ([], ".json", "LIBRARY_MISMATCH"),
+    ] {
+    let out = dir + "/old" + suffix
+    @fs.write_text(out, "old")
+    let (r, paths) = export_cli(["--stdin", "-o", out, ..args], stdin=input)
     assert_eq(paths, [])
     assert_true(r.exit_code == 2 && r.stderr_text().contains(code))
     assert_eq(@fs.read_text(out), "old")

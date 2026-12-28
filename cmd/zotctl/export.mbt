@@ -14,7 +14,13 @@ fn export_command() -> @clap.Command {
   )
   .arg(@clap.Arg::new("library").long("library"))
   .arg(@clap.Arg::new("output").short('o').long("output"))
-  .arg(@clap.Arg::new("format").long("format"))
+  .arg(
+    @clap.Arg::new("format")
+    .long("format")
+    .help(
+      "Override .bib (bibtex) or .json (zotero) inference; only bibtex is available",
+    ),
+  )
   .arg(@clap.Arg::new("key").index(1).num_args(@clap.ValueRange::at_least(1)))
 }
 
@@ -70,8 +76,23 @@ async fn run_export(options : @clap.ArgMatches) -> Unit {
       "LIBRARY_MISMATCH", "selection belongs to another library", 2,
     )
   }
-  if values["export.format"].value != "bibtex" {
-    return export_error("INVALID_INPUT", "unsupported export format", 2)
+  let format = values["export.format"]
+  let name = options.get_one("output").unwrap_or("").to_lower()
+  let selected = if format.source == "cli" {
+    format.value
+  } else if name.has_suffix(".bib") {
+    "bibtex"
+  } else if name.has_suffix(".json") {
+    "zotero"
+  } else {
+    format.value
+  }
+  if selected != "bibtex" {
+    return export_error(
+      "INVALID_INPUT",
+      "unsupported export format: " + selected,
+      2,
+    )
   }
   if options.get_one("output") is Some(output) {
     let conflict = matches_config(output, config_path(options)) catch {
