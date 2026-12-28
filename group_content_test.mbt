@@ -12,17 +12,6 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Items::search is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    expect_library_input("items.search", () => {
-      ignore(group.items().search(@zotctl.ItemQuery::new(keyword="example")))
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
 async test "group Items::export_items is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())

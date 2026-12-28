@@ -223,12 +223,19 @@ async fn Items::ancestor(
 }
 
 ///|
-/// Search all candidate pages before applying the final page boundaries.
-/// Inspect warnings for changes to the library during the scan.
+/// Search the selected personal or group library. Candidate pages are scanned
+/// before missing ancestors are read from that same library and instance.
+/// By default, child hits resolve to their owning bibliography. With
+/// `include_children`, return the actual hits instead. Author and year filters
+/// apply to the owning bibliography before the final result page is sliced.
+/// `sources` lists the actual hit keys for each entry on that page.
+/// The scan is not a snapshot; `LIBRARY_CHANGED` warns of a version change
+/// between candidate pages. A search result cannot revalidate a list page.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let id = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(id).items()
 ///   let q = @zotctl.ItemQuery::new(year="2024")
 ///   let read : async () -> @zotctl.Page[@zotctl.Item] = () => {
 ///     items.search(q, limit=1)
@@ -243,7 +250,6 @@ pub async fn Items::search(
   limit? : Int32,
   all~ : Bool = false,
 ) -> Page[Item] {
-  self.library.require_personal(SEARCH_ITEMS)
   let filters = query.filters()
   let offset = start.unwrap_or(0)
   let size = limit.unwrap_or(20)

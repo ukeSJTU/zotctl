@@ -261,3 +261,49 @@ async test "independent Native SDK consumer reads explicitly selected group item
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer searches a group and resolves a child hit" {
+  let route = "/api/groups/9007199254740993/items?start=0&limit=100&sort=dateModified&direction=desc&q=sample&qmode=titleCreatorYear"
+  let parent = "/api/groups/9007199254740993/items/ABCD2345"
+  with_group_example(
+    "group-search-example",
+    (req, conn) => {
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      if req.path == route {
+        conn.send_response(200, "OK", extra_headers={
+          "Total-Results": "1",
+          "Last-Modified-Version": "5",
+        })
+        let body =
+          #|[{"key":"NATE2345","version":3,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"note","parentItem":"ABCD2345","note":"A sample hit"}}]
+        conn.text.write(body)
+      } else {
+        assert_eq(req.path, parent)
+        conn.send_response(200, "OK", extra_headers={
+          "Last-Modified-Version": "2",
+        })
+        let body =
+          #|{"key":"ABCD2345","version":2,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"book","title":"Book found through its note"}}
+        conn.text.write(body)
+      }
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let items = client.group_library(id).items()
+      let query = @sdk.ItemQuery::new(keyword="sample")
+      let page : @sdk.Page[@sdk.Item] = items.search(query, all=true)
+      guard page.entries is [item] else {
+        fail("expected the note's parent book")
+      }
+      assert_true(item.library is Group(group) && group.0 == id.0)
+      assert_true(
+        item.data is Bibliography(book) &&
+        book.title == "Book found through its note",
+      )
+      assert_eq(page.sources.get(item.key.0), Some(["NATE2345"]))
+      assert_eq(page.version.0, 5L)
+      assert_eq(paths, ["/api/", route, parent])
+    },
+  )
+}

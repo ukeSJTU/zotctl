@@ -660,13 +660,30 @@ succeeds, the report carries the library version from the last page. Traversal
 is not a snapshot: `LIBRARY_CHANGED` warns of a version change between pages
 or batches.
 
-Group search, exports, previews, and write submissions remain unsupported
+### Search group items
+
+Use `client.group_library(id).items().search(query)` to search a selected
+group without reading its metadata first. A child may be the only hit:
+missing ancestors are read from the same group and bound instance, never from
+the personal library. By default, search merges hits into their owning
+bibliographies. With `include_children`, it returns the actual hits instead.
+Author and year filters use the owning bibliography before final pagination.
+`sources` maps each result key on the returned page to the matching keys,
+including the result itself if it was a direct hit. Search is not a snapshot:
+`LIBRARY_CHANGED` warns of version changes between candidate pages, and the
+page reports the last candidate page's version. A search page cannot be used
+as a conditional list cache. A failure returns no partial page. A missing
+ancestor reports the usual item `NotFound`, which does not establish that
+the group itself is absent.
+
+Group exports, previews, and write submissions remain unsupported
 (`InputError`). A rejected submission does not spend a grant. Group selection
 remains SDK-only.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for group metadata, single-item and multi-key reads, and top-level pages with
-conditional 304 against a synthetic loopback service:
+for group metadata, single-item and multi-key reads, top-level pages with
+conditional 304, and search that finds a book through a matching child note.
+It uses a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)
