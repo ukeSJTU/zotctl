@@ -1942,3 +1942,305 @@ async fn checked(
   }
   result
 }
+
+///|
+const EXPECTED_HTML : String = "<p>A &amp; &lt;B&gt;<br>第二行</p>"
+
+///|
+fn initial_books() -> Map[String, Json] {
+  {
+    "AAAA2345": { "itemType": "book", "title": "First" },
+    "BBBB2345": { "itemType": "book", "title": "Second" },
+    "CCCC2345": {
+      "itemType": "note",
+      "parentItem": "AAAA2345",
+      "note": "old A",
+      "version": 7,
+    },
+    "DDDD2345": {
+      "itemType": "note",
+      "parentItem": "BBBB2345",
+      "note": "old B",
+      "version": 7,
+    },
+  }
+}
+
+///|
+fn envelope(key : String, data : Json) -> Json {
+  {
+    "key": key,
+    "version": 7,
+    "library": { "type": "user", "id": 0 },
+    "data": data,
+  }
+}
+
+///|
+fn alter_detail(mode : String, key : String, data : Json) -> Json {
+  match mode {
+    "wrong-key" => envelope("GGGG2345", data)
+    "body" =>
+      envelope(key, {
+        "itemType": "note",
+        "parentItem": "AAAA2345",
+        "note": "different",
+      })
+    "parent" =>
+      envelope(key, {
+        "itemType": "note",
+        "parentItem": "BBBB2345",
+        "note": EXPECTED_HTML,
+      })
+    _ => envelope(key, data)
+  }
+}
+
+///|
+fn success_doc(r : @process.ProcessResult) -> Json raise {
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  @json.parse(r.stdout_text())
+}
+
+///|
+async test "read back the submitted child across three isolated processes" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let fallback_url = "http://\{fallback.local_addr()}/api/"
+  let exe = fixture_build(root, fallback_url)
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+
+  let file = home + "/body.txt"
+  let text = "A & <B>\n第二行"
+  @fs.write_text(file, text)
+  for
+    (key, mode) in [
+      ("EEEE2345", "match"),
+      ("FFFF2345", "match"),
+      ("EEEE2345", "gone"),
+      ("EEEE2345", "other"),
+      ("EEEE2345", "wrong-key"),
+      ("EEEE2345", "body"),
+      ("EEEE2345", "parent"),
+      ("EEEE2345", "moved"),
+    ] {
+    let first = initial_books()
+    let second = initial_books()
+    let expected : Json = {
+      "itemType": "note",
+      "parentItem": "AAAA2345",
+      "note": EXPECTED_HTML,
+    }
+    let mut active = ("A:1", first)
+    let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+    let trace = []
+    let url = "http://\{server.local_addr()}/api/"
+    let args = [
+      "note", "create", "--file", "body.txt", "--format", "text", "--parent", "AAAA2345",
+      "--json", "--base-url", url,
+    ]
+    @async.with_task_group() <| group => {
+      group.spawn_bg(no_wait=true) <| () => {
+        server.run_forever() <| ((req, conn) => {
+          let body = conn.read_all()
+          let verb = match req.meth {
+            Get => "GET "
+            Post => "POST "
+            _ => fail("unexpected HTTP method")
+          }
+          trace.push(verb + req.path)
+          for
+            h in [
+              "Authorization", "Cookie", "If-Match", "If-None-Match", "If-Modified-Since-Version",
+              "If-Unmodified-Since-Version",
+            ] {
+            assert_true(req.headers.get(h) is None)
+          }
+          if req.path != "/api/users/0/items" {
+            assert_true(
+              req.headers.get("Zotero-API-Key") is None &&
+              req.headers.get("Zotero-Write-Token") is None,
+            )
+          }
+          let (id, current) = active
+          if req.path != "/api/" {
+            assert_true(req.headers.get("Zotero-Server-ID") == Some(id))
+          }
+          let readback = req.path == "/api/users/0/items/" + key
+          if readback && mode == "gone" {
+            conn.send_response(404, "Gone", extra_headers={
+              "Zotero-Server-ID": "A:1",
+            })
+            conn.end_response()
+            return
+          }
+          conn.send_response(200, "Synthetic", extra_headers={
+            "Zotero-Server-ID": id,
+            "Zotero-API-Version": "3",
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-Schema-Version": "44",
+            "Last-Modified-Version": "7",
+          })
+          match (req.meth, req.path) {
+            (Get, "/api/") => ()
+            (Post, "/api/local/authorize") =>
+              conn.write(b"{\"key\":\"SyntheticOnly\",\"remember\":false}")
+            (Post, "/api/users/0/items") => {
+              assert_true(
+                req.headers.get("Zotero-API-Key") == Some("SyntheticOnly"),
+              )
+              guard req.headers.get("Zotero-Write-Token") is Some(token) else {
+                fail("no token")
+              }
+              assert_true(
+                token.length() >= 5 &&
+                token.length() <= 32 &&
+                token
+                .iter()
+                .all(c => c is ('a'..<='z' | 'A'..<='Z' | '0'..<='9')),
+              )
+              assert_true(req.headers.get("Zotero-API-Version") == Some("3"))
+              guard @json.parse(@utf8.decode(body)) is [entry] else {
+                fail("not a single create")
+              }
+              assert_eq(entry, expected)
+              assert_false(current.contains(key))
+              current[key] = entry
+              let report : Json = {
+                "successful": { "0": envelope(key, entry) },
+                "success": { "0": key },
+                "failed": {},
+                "unchanged": {},
+              }
+              conn.write(@utf8.encode(report.stringify()))
+            }
+            (Get, path) => {
+              let target = if path == "/api/users/0/items/AAAA2345" {
+                "AAAA2345"
+              } else {
+                key
+              }
+              assert_eq(path, "/api/users/0/items/" + target)
+              let found = if readback && mode == "other" {
+                Some(expected)
+              } else {
+                current.get(target)
+              }
+              guard found is Some(data) else { fail("missing record") }
+              let returned = if readback {
+                alter_detail(mode, key, data)
+              } else {
+                envelope(target, data)
+              }
+              conn.write(@utf8.encode(returned.stringify()))
+            }
+            _ => fail("unexpected request")
+          }
+          conn.end_response()
+        })
+      }
+
+      let before = @fs.readdir(home, include_hidden=true).length()
+      let plan = success_doc(run_auth(exe, home, args + ["--dry-run"]))
+      guard plan
+        is {
+          "data": { "after": proposed, .. },
+          "meta": {
+            "dry_run": true,
+            "server_id": String(planned),
+            "library": "personal",
+            ..
+          },
+          ..
+        } else {
+        fail("bad preview")
+      }
+      assert_eq(proposed, expected)
+      assert_eq(planned, "A:1")
+      assert_eq(trace, ["GET /api/", "GET /api/users/0/items/AAAA2345"])
+      assert_eq(first, initial_books())
+      assert_eq(second, initial_books())
+      assert_eq(@fs.readdir(home, include_hidden=true).length(), before)
+      assert_false(@fs.readdir(home).contains("reads"))
+      if mode == "moved" {
+        active = ("B:1", second)
+      }
+      let result = success_doc(
+        run_auth(exe, home, args, env={
+          "FIXTURE_TERMINALS": "both",
+          "FIXTURE_LOAD": "missing",
+        }),
+      )
+      guard result
+        is {
+          "data": { "key": String(created), "parent": "AAAA2345", .. },
+          "meta": {
+            "storage": "single_use",
+            "server_id": String(written),
+            "library": "personal",
+            ..
+          },
+          ..
+        } else {
+        fail("missing receipt")
+      }
+      assert_eq(written, active.0)
+      assert_eq(created, key)
+      let after = initial_books()
+      after[created] = expected
+      assert_eq(after.length(), 5)
+      if mode == "other" {
+        active = ("B:1", second)
+      }
+      let detail = run_auth(exe, home, [
+        "item", "get", created, "--json", "--base-url", url,
+      ])
+      if mode == "gone" {
+        check_failure(detail, 1, "ITEM_NOT_FOUND", Some(404))
+      } else if mode == "wrong-key" {
+        check_failure(detail, 1, "INVALID_RESPONSE", Some(200))
+      } else {
+        let doc = success_doc(detail)
+        guard doc
+          is {
+            "meta": { "server_id": String(read_id), "library": "personal", .. },
+            "data": { "key": String(returned), "data": data, .. },
+            ..
+          } else {
+          fail("bad detail")
+        }
+        assert_eq(read_id, active.0)
+        let verified = planned == written &&
+          written == read_id &&
+          returned == created &&
+          data == expected
+        assert_eq(verified, mode == "match")
+      }
+      assert_eq(first, if written == "A:1" { after } else { initial_books() })
+      assert_eq(second, if written == "B:1" { after } else { initial_books() })
+      assert_eq(trace, [
+        "GET /api/",
+        "GET /api/users/0/items/AAAA2345",
+        "GET /api/",
+        "GET /api/users/0/items/AAAA2345",
+        "POST /api/local/authorize",
+        "GET /api/",
+        "GET /api/users/0/items/AAAA2345",
+        "POST /api/users/0/items",
+        "GET /api/",
+        "GET /api/users/0/items/" + created,
+      ])
+      assert_eq(@fs.read_binary(file), @utf8.encode(text))
+      assert_eq(@fs.read_text(home + "/reads"), "r")
+      @fs.remove(home + "/reads")
+      assert_eq(@fs.readdir(home, include_hidden=true).length(), before)
+    }
+  }
+}

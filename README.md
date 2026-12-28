@@ -189,6 +189,31 @@ server. The command rechecks the target before sending one note.
   keys, candidates and scan completeness in `error.details`. Check Zotero
   before trying again, even after an individual item failure.
 
+## Read back the new child
+
+Use a controlled test library. In separate invocations at the same trusted
+address, set `BASE` to that library's trusted local API URL and keep the JSON from each step:
+
+1. Preview with `zotctl note create --base-url "$BASE" --dry-run --parent ABCD2345 --format text --file summary.txt --json`.
+   Check the instance, library, parent and intended HTML.
+2. **Only to write**, repeat with the same `--base-url "$BASE"` but without `--dry-run`. Keep the successful
+   receipt, especially `meta.server_id`, `meta.library` and `data.key`.
+3. Run `zotctl item get NEW_KEY --base-url "$BASE" --json`, replacing NEW_KEY with that
+   returned key. Verify all three instance IDs and libraries agree.
+   Check `data.key`, then `data.data.itemType`, `parentItem` and `note`
+   against the intended child.
+
+A preview cannot pin the target across processes. Comparing receipts can
+detect a switch only after it happens. If a check fails, keep the creation
+receipt and inspect the library; do not create again. Zotero may normalize
+HTML, so a difference alone does not mean the write failed.
+
+For synthetic examples that do not access your library or credential
+store, run `moon test tests/auth.mbtx --filter 'read back*'` in this
+repository and `moon test --target native ./preview --filter 'read back*'`
+in `examples/writing`. Both compare the old notes before and after the
+write, and check a hand-derived HTML example.
+
 ## Submit one note with the SDK
 
 Use only a trusted, controlled local endpoint. Prepare a draft, check
