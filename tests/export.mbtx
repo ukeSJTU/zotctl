@@ -443,9 +443,14 @@ async test "unknown version, invalid identities and malformed input cannot acces
 
 ///|
 async test "a group selection cannot redirect a personal export" {
-  let (r, paths) = export_cli(["--stdin"], stdin=selection(library="group:42"))
-  assert_eq(r.exit_code, 2)
-  assert_true(paths.is_empty() && r.stderr_text().contains("LIBRARY_MISMATCH"))
+  for library in ["group:42", "group:9223372036854775808"] {
+    let (r, paths) = export_cli(["--stdin"], stdin=selection(library~))
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(
+      paths.is_empty() && r.stderr_text().contains("LIBRARY_MISMATCH"),
+    )
+  }
 }
 
 ///|

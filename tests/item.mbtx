@@ -15,23 +15,36 @@ fn main {
 }
 
 ///|
-async fn cli(args : Array[String]) -> @process.ProcessResult {
+async fn cli(
+  args : Array[String],
+  env_library? : String,
+  config_text? : String,
+  input~ : @process.ProcessInput = Empty,
+) -> @process.ProcessResult {
   let home = @fs.tmpdir(prefix="zotctl-home-")
   defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if env_library is Some(value) {
+    env["ZOTCTL_LIBRARY"] = value
+  }
+  if config_text is Some(text) {
+    @fs.mkdir(home + "/zotctl")
+    @fs.write_text(home + "/zotctl/config.toml", text)
+  }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
     args,
     accepted_exit_code=_ => true,
     inherit_env=false,
-    extra_env={
-      "HOME": home,
-      "USERPROFILE": home,
-      "XDG_CONFIG_HOME": home,
-      "APPDATA": home,
-      "HTTP_PROXY": "http://127.0.0.1:1",
-      "NO_PROXY": "",
-    },
-  ).run(stdout=Collect, stderr=Collect)
+    extra_env=env,
+  ).run(stdin=input, stdout=Collect, stderr=Collect)
 }
 
 ///|
@@ -58,6 +71,9 @@ async fn detail(
   root~ : Int32 = 200,
   changed~ : Bool = false,
   second_status? : Int32,
+  env_library? : String,
+  config_text? : String,
+  wrong_library~ : Bool = false,
 ) -> (@process.ProcessResult, Array[String]) {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
@@ -66,21 +82,32 @@ async fn detail(
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever() <| ((req, conn) => {
         paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie", "If-Modified-Since-Version",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
         if req.path == "/api/" {
           conn.send_response(root, "Root", extra_headers=service_headers())
         } else {
-          assert_true(req.meth is Get)
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
           assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
-          assert_true(
-            req.headers.get("Authorization") is None &&
-            req.headers.get("Zotero-API-Key") is None,
-          )
           let many = req.path.contains("itemKey=")
           let headers = service_headers()
+          let group_item = req.path.has_prefix("/api/groups/")
           if many {
-            headers["Total-Results"] = "1"
+            headers["Total-Results"] = if group_item { "3" } else { "1" }
           }
-          headers["Last-Modified-Version"] = "7"
+          headers["Last-Modified-Version"] = if group_item && many {
+            "9007199254740997"
+          } else if group_item {
+            "9007199254740993"
+          } else {
+            "7"
+          }
           if changed {
             headers["Zotero-Server-ID"] = "different"
           }
@@ -91,12 +118,38 @@ async fn detail(
             status
           }
           if is_second_batch {
-            headers["Last-Modified-Version"] = "8"
+            headers["Last-Modified-Version"] = if group_item {
+              "9007199254740999"
+            } else {
+              "8"
+            }
           }
           conn.send_response(status, "Resource", extra_headers=headers)
           if status == 200 {
             let body =
               #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":0},"data":{"itemType":"book","title":"Fixture Alpha","date":"2024","creators":[{"creatorType":"author","name":"Lab"}],"future":42}}
+            let body = if req.path.split("/").to_array()
+              is [_, "api", "groups", id, ..] {
+              let key = if req.path.contains("itemKey=KEYS2222,") {
+                "KEYS2222"
+              } else {
+                "ABCD2345"
+              }
+              let book_library_id = if wrong_library { "8"[:] } else { id }
+              let book =
+                $|{"key":"\{key}","version":9007199254740993,"library":{"type":"group","id":\{book_library_id}},"data":{"itemType":"book","title":"Group fixture","date":"2024","creators":[],"future":9007199254740995}}
+              if many {
+                let second =
+                  $|{"key":"BCDE2345","version":8,"library":{"type":"group","id":\{id}},"data":{"itemType":"book","title":"Second group fixture"}}
+                let child =
+                  $|{"key":"NATE2345","version":9,"library":{"type":"group","id":\{id}},"data":{"itemType":"note","parentItem":"\{key}"}}
+                "\{book},\{child},\{second}"
+              } else {
+                book
+              }
+            } else {
+              body
+            }
             conn.text.write(
               if is_second_batch && second_status is Some(200) {
                 "SENSITIVE"
@@ -122,6 +175,8 @@ async fn detail(
           "http://\{server.local_addr()}/api/",
           ..args,
         ],
+        env_library?,
+        config_text?,
       ),
     )
   }
@@ -411,4 +466,500 @@ async test "partial report never adds a success line and quiet preserves errors"
   assert_eq(json.exit_code, 5)
   assert_eq(json.stderr_text(), "")
   assert_true(@json.parse(json.stdout_text()) is { "data": Array(_), .. })
+}
+
+///|
+async test "single item get reads exactly the selected group with a canonical ID" {
+  for
+    (input, id) in [
+      ("0007", "7"),
+      ("9007199254740993", "9007199254740993"),
+      ("9223372036854775807", "9223372036854775807"),
+    ] {
+    let (r, paths) = detail([
+      "ABCD2345",
+      "--library",
+      "group:" + input,
+      "--json",
+      "--verbose",
+    ])
+    assert_eq(paths, ["/api/", "/api/groups/\{id}/items/ABCD2345"])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_text(), "")
+    let out = r.stdout_text()
+    assert_eq(out.split("\n").to_array().length(), 2)
+    assert_true(out.contains("\"version\":9007199254740993"))
+    assert_true(out.contains("\"future\":9007199254740995"))
+    assert_true(
+      @json.parse(out)
+      is {
+        "data": {
+          "key": "ABCD2345",
+          "data": { "title": "Group fixture", .. },
+          ..
+        },
+        "meta": {
+          "schema_version": 1,
+          "server_id": "fixture-01",
+          "library": String(library),
+          ..
+        },
+        ..
+      } &&
+      library == "group:" + id,
+    )
+  }
+}
+
+///|
+async test "single item get renders the requested group and identifies missing keys" {
+  let group = ["--library", "group:0007", "ABCD2345"]
+  let (r, paths) = detail(group)
+  assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+  assert_eq(r.exit_code, 0)
+  assert_true(r.stdout_text().has_prefix("Library: group:7\n"))
+  assert_true(r.stdout_text().contains("Title: Group fixture\n"))
+  let (missing, paths) = detail([..group, "--json", "--verbose"], status=404)
+  assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+  check_error(missing, "ITEM_NOT_FOUND", 1, Some(404))
+  assert_true(
+    @json.parse(missing.stderr_text())
+    is {
+      "error": {
+        "details": { "library": "group:7", "key": "ABCD2345", .. },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "group single 404 emits no selection bytes in either selection mode" {
+  for mode in ["--keys", "--refs"] {
+    let (r, paths) = detail(
+      ["--library", "group:0007", "ABCD2345", mode, "--verbose"],
+      status=404,
+    )
+    assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_binary(), b"")
+    assert_eq(r.stderr_text(), "Item not found\n")
+  }
+}
+
+///|
+async test "group single lookup rejects an otherwise valid item from another group" {
+  let (r, paths) = detail(
+    ["--library", "group:7", "ABCD2345", "--json", "--verbose"],
+    wrong_library=true,
+  )
+  assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+  check_error(r, "INVALID_RESPONSE", 1, Some(200))
+  assert_false(r.stderr_text().contains("Group fixture"))
+}
+
+///|
+async test "group single lookup rejects a conflicting instance on 412" {
+  let (r, paths) = detail(
+    ["--library", "group:7", "ABCD2345", "--json", "--verbose"],
+    status=412,
+    changed=true,
+  )
+  assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+  check_error(r, "INSTANCE_CHANGED", 4, Some(412))
+}
+
+///|
+async test "group single lookup classifies 412 without a conflicting instance header" {
+  let (r, paths) = detail(
+    ["--library", "group:7", "ABCD2345", "--json", "--verbose"],
+    status=412,
+  )
+  assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345"])
+  check_error(r, "INSTANCE_CHANGED", 4, Some(412))
+}
+
+///|
+fn library_priority_cases() -> Array[
+  (Array[String], String?, String?, String, String),
+] {
+  let file = "library='group:0007'"
+  [
+    ([], None, None, "users/0", "personal"),
+    ([], None, Some(file), "groups/7", "group:7"),
+    ([], Some("group:8"), Some(file), "groups/8", "group:8"),
+    (
+      ["--library", "group:9"],
+      Some("group:8"),
+      Some(file),
+      "groups/9",
+      "group:9",
+    ),
+    (
+      ["--library", "personal"],
+      Some("group:8"),
+      Some(file),
+      "users/0",
+      "personal",
+    ),
+  ]
+}
+
+///|
+async test "single item get selects CLI then environment then file then personal" {
+  for
+    (flags, env_library, config_text, route, library) in library_priority_cases() {
+    let (r, paths) = detail(["ABCD2345", ..flags], env_library?, config_text?)
+    assert_eq(paths, ["/api/", "/api/\{route}/items/ABCD2345"])
+    assert_eq(r.exit_code, 0)
+    assert_true(r.stdout_text().has_prefix("Library: \{library}\n"))
+    let title = if library == "personal" {
+      "Fixture Alpha"
+    } else {
+      "Group fixture"
+    }
+    assert_true(r.stdout_text().contains("Title: \{title}\n"))
+  }
+}
+
+///|
+async test "single item get validates even overridden library settings before discovery" {
+  for
+    value in [
+      "group:9223372036854775808", "group:0009223372036854775808", "group:000", "group:+7",
+      "group:-7", "group:７", "group:7 ", "",
+    ] {
+    for
+      (flags, env_library, config_text) in [
+        (["--library", value], None, None),
+        (["--library", "personal"], Some(value), None),
+        (["--library", "personal"], Some("group:7"), Some("library='\{value}'")),
+      ] {
+      let (r, paths) = detail(
+        ["ABCD2345", ..flags, "--json", "--verbose"],
+        env_library?,
+        config_text?,
+      )
+      assert_true(paths.is_empty())
+      check_error(r, "INVALID_CONFIG", 2, None)
+      if !value.is_empty() {
+        assert_false(r.stderr_text().contains(value))
+      }
+      assert_true(
+        @json.parse(r.stderr_text())
+        is {
+          "error": { "message": "INVALID_CONFIG: invalid settings", .. },
+          ..
+        },
+      )
+    }
+  }
+  let (bad_key, paths) = detail(
+    ["bad", "--json"],
+    env_library="group:9223372036854775808",
+  )
+  assert_true(paths.is_empty())
+  check_error(bad_key, "INVALID_INPUT", 2, None)
+}
+
+///|
+fn batch_path(route : String, keys : String) -> String {
+  "/api/\{route}/items?start=0&limit=100&sort=dateModified&direction=desc&itemKey=\{keys}"
+}
+
+///|
+async test "group batch preserves first indices, ignores extra children and identifies the target" {
+  let args = ["ABCD2345", "bad", "ABCD2345", "EFGH5678", "BCDE2345"]
+  let (r, paths) = detail(
+    [..args, "--json", "--verbose"],
+    config_text="library='group:0009007199254740993'",
+  )
+  assert_eq(paths, [
+    "/api/",
+    batch_path("groups/9007199254740993", "ABCD2345,EFGH5678,BCDE2345"),
+  ])
+  assert_eq(r.exit_code, 5)
+  assert_eq(r.stderr_text(), "")
+  let out = r.stdout_text()
+  assert_true(out.contains("\"library_version\":9007199254740997"))
+  assert_true(out.contains("\"version\":9007199254740993"))
+  assert_true(
+    @json.parse(out)
+    is {
+      "data": [
+        {
+          "index": 0,
+          "key": "ABCD2345",
+          "status": "Found",
+          "item": { "data": { "title": "Group fixture", .. }, .. },
+          ..
+        },
+        {
+          "index": 1,
+          "key": "bad",
+          "status": "Failed",
+          "error": { "code": "INVALID_INPUT", .. },
+          ..
+        },
+        {
+          "index": 3,
+          "key": "EFGH5678",
+          "status": "Failed",
+          "error": { "code": "ITEM_NOT_FOUND", .. },
+          ..
+        },
+        { "index": 4, "key": "BCDE2345", "status": "Found", .. },
+      ],
+      "meta": {
+        "warnings": [],
+        "library": "group:9007199254740993",
+        "server_id": "fixture-01",
+        "schema_version": 1,
+        ..
+      },
+      ..
+    },
+  )
+  let (table, _) = detail([..args, "--library", "group:0007"])
+  assert_eq(table.exit_code, 5)
+  assert_true(table.stdout_text().has_prefix("Library: group:7\n"))
+  assert_true(table.stdout_text().contains("Group fixture"))
+  let (personal, _) = detail(args)
+  assert_false(personal.stdout_text().contains("Library:"))
+}
+
+///|
+async test "batch selection uses the same source priority even after deduplication" {
+  for
+    (flags, env_library, config_text, route, library) in library_priority_cases() {
+    let (r, paths) = detail(
+      ["ABCD2345", "ABCD2345", "--json", ..flags],
+      env_library?,
+      config_text?,
+    )
+    assert_eq(paths, ["/api/", batch_path(route, "ABCD2345")])
+    assert_eq(r.exit_code, 0)
+    assert_true(
+      @json.parse(r.stdout_text())
+      is {
+        "data": [{ "index": 0, "status": "Found", .. }],
+        "meta": { "library": String(target), .. },
+        ..
+      } &&
+      target == library,
+    )
+  }
+  let (invalid, paths) = detail([
+    "bad", "bad", "--library", "group:0007", "--json", "--verbose",
+  ])
+  assert_true(paths.is_empty())
+  assert_eq(invalid.exit_code, 5)
+  assert_eq(invalid.stderr_text(), "")
+  assert_true(
+    @json.parse(invalid.stdout_text())
+    is {
+      "data": [{ "index": 0, "key": "bad", "status": "Failed", .. }],
+      "meta": {
+        "server_id": Null,
+        "library_version": Null,
+        "library": "group:7",
+        ..
+      },
+      ..
+    },
+  )
+  let value = "group:9223372036854775808"
+  let (bad_source, paths) = detail(
+    ["ABCD2345", "BCDE2345", "--library", "personal", "--json"],
+    env_library=value,
+  )
+  assert_eq(paths, [])
+  check_error(bad_source, "INVALID_CONFIG", 2, None)
+  assert_false(bad_source.stderr_text().contains(value))
+}
+
+///|
+async test "group list 404 on the second batch never emits any first-batch bytes" {
+  let keys = batch_keys()
+  // The fixture returns KEYS2222 on this first page. Verify it is a hit
+  // when both batches complete, rather than testing an empty first page.
+  let (report, _) = detail(["--library", "group:7", "--json", ..keys])
+  assert_eq(report.exit_code, 5)
+  assert_true(
+    @json.parse(report.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "KEYS2222",
+          "status": "Found",
+          "item": { "library": { "type": "group", "id": 7, .. }, .. },
+          ..
+        },
+        ..,
+      ],
+      "meta": { "warnings": ["LIBRARY_CHANGED"], .. },
+      ..
+    },
+  )
+  for mode in ["--json", "--keys", "--refs"] {
+    let (r, paths) = detail(
+      ["--library", "group:7", mode, "--verbose", ..keys],
+      second_status=404,
+    )
+    assert_eq(paths, [
+      "/api/",
+      batch_path("groups/7", keys[:50].to_owned().join(",")),
+      batch_path("groups/7", keys[50]),
+    ])
+    assert_eq(r.stdout_binary(), b"")
+    if mode == "--json" {
+      check_error(r, "HTTP_ERROR", 1, Some(404))
+    } else {
+      assert_eq(r.exit_code, 1)
+      assert_eq(r.stderr_text(), "Local API request failed\n")
+    }
+  }
+}
+
+///|
+async test "group selections carry canonical identity only in refs" {
+  for
+    (keys, expected) in [
+      (["ABCD2345"], ["ABCD2345"]),
+      (["BCDE2345", "ABCD2345", "BCDE2345"], ["BCDE2345", "ABCD2345"]),
+    ] {
+    let (refs, _) = detail(
+      ["--library", "group:0007", "--refs", "--verbose", ..keys],
+    )
+    assert_eq(refs.exit_code, 0)
+    assert_eq(refs.stderr_text(), "item get: ok\n")
+    assert_eq(refs.stdout_text().split("\n").to_array().length(), 2)
+    assert_true(
+      @json.parse(refs.stdout_text())
+      is {
+        "data": Array(data),
+        "meta": {
+          "schema_version": 1,
+          "server_id": "fixture-01",
+          "library": "group:7",
+          ..
+        },
+        ..
+      } &&
+      data == expected.map(Json::string),
+    )
+    let (bare, _) = detail(
+      ["--library", "group:0007", "--keys", "--quiet", ..keys],
+    )
+    assert_eq(bare.exit_code, 0)
+    assert_eq(bare.stderr_binary(), b"")
+    assert_eq(bare.stdout_text(), expected.join("\n") + "\n")
+  }
+}
+
+///|
+async test "group refs passed byte for byte to personal export never redirect it" {
+  let (refs, _) = detail([
+    "--library", "group:0007", "--refs", "BCDE2345", "ABCD2345",
+  ])
+  assert_eq(refs.exit_code, 0)
+  let dir = @fs.tmpdir(prefix="zotctl-selection-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selection"
+  @fs.write_binary(path, refs.stdout_binary())
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        conn.send_response(403, "Unexpected request")
+        conn.end_response()
+      })
+    }
+    let url = "http://\{server.local_addr()}/api/"
+    let output = cli(
+      ["export", "--stdin", "--base-url", url],
+      input=FromFile(path[:]),
+    )
+    assert_eq(output.exit_code, 2)
+    assert_eq(output.stdout_binary(), b"")
+    assert_true(output.stderr_text().contains("LIBRARY_MISMATCH"))
+    assert_eq(paths, [])
+  }
+}
+
+///|
+async test "group get suppresses partial selections and preserves diagnostics and option conflicts" {
+  let keys = batch_keys()
+  for mode in ["--refs", "--keys"] {
+    let (quiet, _) = detail(["--library", "group:7", mode, "--quiet", ..keys])
+    let (verbose, _) = detail(
+      ["--library", "group:7", mode, "--verbose", ..keys],
+    )
+    for r in [quiet, verbose] {
+      assert_eq(r.exit_code, 5)
+      assert_eq(r.stdout_binary(), b"")
+      assert_true(r.stderr_text().contains("1 ITEM_NOT_FOUND"))
+      assert_false(r.stderr_text().contains("KEYS"))
+    }
+    assert_eq(verbose.stderr_text(), "LIBRARY_CHANGED\n" + quiet.stderr_text())
+  }
+  for
+    flags in [
+      ["--refs", "--keys"],
+      ["--refs", "--json"],
+      ["--keys", "--json"],
+      ["--quiet", "--verbose"],
+    ] {
+    let (r, paths) = detail(["--library", "group:7", "ABCD2345", ..flags])
+    assert_eq(paths, [])
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+  }
+}
+
+///|
+async test "legacy overflow config is inspectable, not rewritten by get, and removable" {
+  let dir = @fs.tmpdir(prefix="zotctl-config-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings.toml"
+  let value = "group:0009223372036854775808"
+  let text = "# Legacy setting\nlibrary='\{value}'\nlimit=9\n"
+  @fs.write_text(path, text)
+  let get = cli(["config", "get", "library", "--config", path])
+  assert_eq(get.exit_code, 0)
+  assert_eq(get.stdout_text(), value + "\tfile\n")
+  let list = cli(["config", "list", "--config", path, "--json"])
+  assert_eq(list.exit_code, 0)
+  assert_true(
+    @json.parse(list.stdout_text()) is { "data": Array(fields), .. } &&
+    fields
+    .iter()
+    .any(field => {
+      field
+      is { "field": "library", "value": String(old), "source": "file", .. } &&
+      old == value
+    }),
+  )
+  let (failed, paths) = detail(["ABCD2345", "--config", path, "--json"])
+  assert_eq(paths, [])
+  check_error(failed, "INVALID_CONFIG", 2, None)
+  assert_false(failed.stderr_text().contains(value))
+  assert_eq(@fs.read_text(path), text)
+  let unset = cli(["config", "unset", "library", "--config", path])
+  assert_eq(unset.exit_code, 0)
+  let (success, paths) = detail(["ABCD2345", "--config", path, "--json"])
+  assert_eq(success.exit_code, 0)
+  assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+}
+
+///|
+async test "item get help explains group targeting without contacting Zotero" {
+  let (r, paths) = detail(["--help"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(paths, [])
+  assert_true(r.stdout_text().contains("group:<id>"))
+  assert_true(r.stdout_text().contains("--library"))
 }

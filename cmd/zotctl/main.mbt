@@ -99,13 +99,15 @@ fn command() -> @clap.Command {
   )
   .subcommand(
     @clap.Command::new("item")
-    .about("Inspect personal library items")
+    .about("Inspect items in a Zotero library")
     .subcommand_required(true)
     .subcommand(list_command())
     .subcommand(
       selection_options(
         @clap.Command::new("get")
-        .about("Read one item or report multiple keys in input order")
+        .about(
+          "Read one item or report multiple keys in input order. Select personal (default) or group:<id> with --library, ZOTCTL_LIBRARY, or config library.",
+        )
         .arg(
           @clap.Arg::new("key")
           .index(1)
@@ -162,17 +164,12 @@ async fn[T] report(
   exit : Int32,
   status? : Int32,
   delay? : BigInt,
-  key? : String,
   details~ : Map[String, Json] = {},
   storage? : String,
 ) -> T {
   let fields : Map[String, Json] = { "code": code, "message": message }
   if status is Some(n) {
     fields["http_status"] = Json::number(n.to_double())
-  }
-  if key is Some(k) {
-    details["library"] = "personal"
-    details["key"] = Json::string(k)
   }
   if delay is Some(n) {
     details["retry_after_seconds"] = Json::number(
@@ -248,6 +245,7 @@ async fn report_failure(
   json : Bool,
   f : @sdk.Failure,
   include_code_and_status~ : Bool = false,
+  library~ : String = "personal",
   storage? : String,
 ) -> Unit {
   let (code, message, exit) = failure_label(f)
@@ -260,12 +258,18 @@ async fn report_failure(
   } else {
     message
   }
+  let details : Map[String, Json] = if f.reason is NotFound &&
+    f.item_key is Some(key) {
+    { "library": library, "key": key.0 }
+  } else {
+    {}
+  }
   report(
     json,
     code,
     message,
     exit,
-    key?=if f.reason is NotFound { f.item_key.map(k => k.0) } else { None },
+    details~,
     status?=f.http_status,
     delay?=f.retry_after_seconds,
     storage?,
@@ -312,8 +316,8 @@ fn creator_names(b : @sdk.BibliographicData) -> String {
 }
 
 ///|
-fn item_details(item : @sdk.Item) -> String {
-  let header = "Library: personal\nKey: \{item.key.0}\nVersion: \{item.version.0}\nType: \{item.item_type}\n"
+fn item_details(item : @sdk.Item, library : String) -> String {
+  let header = "Library: \{library}\nKey: \{item.key.0}\nVersion: \{item.version.0}\nType: \{item.item_type}\n"
   guard item.data is Bibliography(b) else { return header }
   let names = creator_names(b)
   let doi = b.doi.unwrap_or("(missing)")
@@ -509,22 +513,27 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       let key = @sdk.ItemKey::parse(keys[0]) catch {
         _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
       }
-      let client = personal_client(options)
-      let value = client.personal_library().items().get(key) catch {
-          @sdk.ClientError(f) => return report_failure(json, f)
-          e => raise e
-        }
+      let (items, library) = item_get_target(options)
+      let value = items.get(key) catch {
+        @sdk.ClientError(f) => return report_failure(json, f, library~)
+        e => raise e
+      }
       if selecting(options) {
-        return print_selection(options, value.server_id, [value.key.0])
+        return print_selection(
+          options,
+          value.server_id,
+          [value.key.0],
+          library~,
+        )
       }
       if !json {
-        return @stdio.stdout.text.write(item_details(value))
+        return @stdio.stdout.text.write(item_details(value, library))
       }
       let result : Json = {
         "data": value.raw,
         "meta": {
           "schema_version": 1,
-          "library": "personal",
+          "library": library,
           "server_id": value.server_id.0,
         },
       }

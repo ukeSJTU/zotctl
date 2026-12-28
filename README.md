@@ -6,7 +6,7 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` to read one personal library item. Only `auth` and actual writes access the system credential store.
+not require Zotero. Use `item get` to read items from a personal or group library. Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
 
@@ -76,11 +76,11 @@ zotctl --config settings.toml config get limit --limit 30
 The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
-run the demo. Status uses the connection settings without selecting a
-library. Search, item and export commands also select a library. A group
-selection fails rather than falling back to personal data; only the
-personal library and BibTeX exports are supported so far. Use `--all`
-to ignore the configured page size, not an explicit `--limit`.
+run the demo. Status and auth use the connection settings without selecting
+a library. Only `item get` accepts a group target; `item list`, `search`,
+`export` and `note create` reject it rather than falling back to personal
+data. CLI export supports BibTeX only. Use `--all` to ignore the configured
+page size, not an explicit `--limit`.
 
 ### Apply settings to local requests
 
@@ -602,7 +602,8 @@ nonpositive version returns `InputError`. A different library then returns
 last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
 the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
-is `LIBRARY_MISMATCH` (exit 2); the CLI still has no group selection support.
+is `LIBRARY_MISMATCH` (exit 2). In the CLI, only [`item get`](#read-an-item-by-key)
+accepts a group target.
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -682,7 +683,7 @@ Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
 keys, or use `export_keys` for raw strings. Preflight and native conversion use
 only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
-for selection and validation rules. Group selection remains SDK-only; group
+for selection and validation rules. Group export remains SDK-only; group
 previews and write submissions still fail locally (`InputError`), and a
 rejected submission does not spend a grant.
 
@@ -695,20 +696,35 @@ synthetic loopback service:
 (cd examples/groups && moon test --target native --deny-warn .)
 ```
 
-## Read a personal library item
+## Read an item by key
 
 Replace the sample key with an existing key. Keys have eight characters:
-uppercase A–Z except O, and digits 2–9.
+uppercase A–Z except O, and digits 2–9. To read from a group, replace
+`GROUP_ID` with its numeric ID.
 
 ```sh
 zotctl item get ABCD2345
-zotctl item get ABCD2345 --json
+zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
 ```
 
-JSON preserves the original response in `data`, including unknown fields.
-`meta` identifies the server, personal library and output schema. Invalid keys
-exit 2 before any request. Missing items exit 1 with `ITEM_NOT_FOUND`;
-a changed database exits 4 with `INSTANCE_CHANGED`.
+For both single and multiple keys, the `item get` option `--library` overrides
+`ZOTCTL_LIBRARY`, then the config file's `library`, then the default `personal`.
+Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
+fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
+reported as `group:7`). `item get` checks all supplied settings, including
+ones overridden by another source. `config get` and `config list` still show
+library strings as configured; use `config unset library` on the offending
+file to remove an old out-of-range value.
+
+On success, human-readable output identifies the library. JSON preserves the
+original item in `data`, including unknown fields and exact numbers. `meta`
+identifies the server, selected library and output schema. An invalid single
+key exits 2 before any request. For a missing item, the command exits 1. With
+`--json`, stderr reports `ITEM_NOT_FOUND`, HTTP status 404, and the requested
+library and key in `error.details`. Human-readable stderr says `Item not found`
+without the library or key. A group 404 does not establish whether the group
+itself is missing. A changed instance exits 4 with `INSTANCE_CHANGED`. Reads
+never fall back to another library.
 
 ```moonbit
 fn main {
@@ -738,10 +754,12 @@ zero-based input index. Extra children are ignored unless explicitly selected.
 The JSON `data` array contains `Found` rows with an `item`, or `Failed` rows
 with `error.code` set to `INVALID_INPUT` or `ITEM_NOT_FOUND`. Exit 5 means
 at least one row failed. A request failure emits no partial report.
+Group tables identify the target library. JSON always includes the selected
+library; if every key is invalid, there is no request and the server ID and
+library version are `null`.
 
 The SDK's `Items::get_many` also accepts a single key. Inspect each entry's
 `result` for `Found(item)`, `InvalidKey` or `Missing`. Invalid keys stay local.
-If none are valid, the report has no server ID or library version.
 
 ## Browse personal library items
 
@@ -805,8 +823,10 @@ zotctl item list --top --keys | zotctl export --stdin
 
 Use `--refs` to carry the server ID and library with the ordered keys.
 `export --stdin` reads through EOF, checks the whole document and rejects
-a different library or instance. It also accepts bare keys, one per line;
-these refer to the receiving library and cannot verify the source. Prefer
+a different library or instance. In particular, group refs from `item get`
+are rejected by personal export (`LIBRARY_MISMATCH`); export never adopts
+the source library. It also accepts bare keys, one per line; these refer
+to the receiving library and cannot verify the source. Prefer
 `--refs` when possible. Empty selections cannot be exported.
 
 `search`, `item list` and `item get` emit selections only on complete

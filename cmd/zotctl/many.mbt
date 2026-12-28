@@ -29,10 +29,11 @@ fn lookup_json(entry : @sdk.Lookup) -> Json {
 ///|
 async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
   let json = options.get_flag("json")
-  let r = personal_client(options).personal_library().items().get_many(keys) catch {
-      @sdk.ClientError(f) => return report_failure(json, f)
-      e => raise e
-    }
+  let (items, library) = item_get_target(options)
+  let r = items.get_many(keys) catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+    e => raise e
+  }
   print_warnings(options, r.warnings)
   if selecting(options) {
     let failures : Array[String] = []
@@ -48,6 +49,7 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
       options,
       r.server_id.unwrap(),
       r.entries.map(e => e.key),
+      library~,
     )
   }
   if !json {
@@ -59,12 +61,19 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
       }
       rows.push([e.index.to_string(), cell(e.key), status, cell(detail)])
     }
-    @stdio.stdout.text.write(@tabular.Table::from_rows(rows).to_string() + "\n")
+    let heading = if library == "personal" {
+      ""
+    } else {
+      "Library: \{library}\n"
+    }
+    @stdio.stdout.text.write(
+      heading + @tabular.Table::from_rows(rows).to_string() + "\n",
+    )
   } else {
     let doc : Json = {
       "data": Json::array(r.entries.map(lookup_json)),
       "meta": {
-        "library": "personal",
+        "library": library,
         "schema_version": 1,
         "warnings": Json::array(r.warnings.map(Json::string)),
         "server_id": match r.server_id {

@@ -122,11 +122,12 @@ async fn print_selection(
   options : @clap.ArgMatches,
   id : @sdk.ServerId,
   keys : Array[String],
+  library~ : String = "personal",
 ) -> Unit {
   if options.get_flag("refs") {
     let doc : Json = {
       "data": Json::array(keys.map(Json::string)),
-      "meta": { "server_id": id.0, "schema_version": 1, "library": "personal" },
+      "meta": { "server_id": id.0, "schema_version": 1, "library": library },
     }
     @stdio.stdout.text.write(doc.stringify() + "\n")
   } else if !keys.is_empty() {

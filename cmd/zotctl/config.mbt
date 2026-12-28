@@ -240,6 +240,7 @@ fn effective_settings(
   options : @clap.ArgMatches,
   file : Map[String, String],
   inspect~ : Bool,
+  item_get~ : Bool = false,
 ) -> Map[String, ResolvedSetting] raise {
   let result = Map([])
   for setting in settings {
@@ -254,7 +255,16 @@ fn effective_settings(
       (inspect || field is ("base_url" | "timeout_ms" | "library")) {
       check_setting(field, v)
     }
-    let (value, source) = match (flag, variable, file.get(field)) {
+    let stored = file.get(field)
+    if item_get && field == "library" {
+      // Validate every configured target, even when a higher source wins.
+      for source in [flag, variable, stored] {
+        if source is Some(value) {
+          ignore(parse_group_target(value))
+        }
+      }
+    }
+    let (value, source) = match (flag, variable, stored) {
       (Some(v), _, _) => (v, "cli")
       (_, Some(v), _) => (v, "env")
       (_, _, Some(v)) => (v, "file")
@@ -266,21 +276,26 @@ fn effective_settings(
 }
 
 ///|
+async fn[T] report_invalid_request_settings(options : @clap.ArgMatches) -> T {
+  report(
+    options.get_flag("json"),
+    "INVALID_CONFIG",
+    "INVALID_CONFIG: invalid settings",
+    2,
+  )
+}
+
+///|
 async fn request_settings(
   options : @clap.ArgMatches,
+  item_get~ : Bool = false,
 ) -> Map[String, ResolvedSetting] {
   try {
     let path = config_path(options)
     let file = file_values(path, options.get_one("config") is Some(_))
-    effective_settings(options, file, inspect=false)
+    effective_settings(options, file, inspect=false, item_get~)
   } catch {
-    _ =>
-      report(
-        options.get_flag("json"),
-        "INVALID_CONFIG",
-        "INVALID_CONFIG: invalid settings",
-        2,
-      )
+    _ => report_invalid_request_settings(options)
   }
 }
 
@@ -290,6 +305,30 @@ fn request_client(values : Map[String, ResolvedSetting]) -> @sdk.Client raise {
     base_url=values["base_url"].value,
     timeout_ms=@string.parse_int(values["timeout_ms"].value, radix=10),
   )
+}
+
+///|
+fn parse_group_target(value : String) -> @sdk.GroupId? raise {
+  if value == "personal" {
+    return None
+  }
+  guard value.strip_prefix("group:") is Some(id) else {
+    fail("invalid library")
+  }
+  Some(@sdk.GroupId::parse(id.trim_start(chars="0").to_owned()))
+}
+
+///|
+async fn item_get_target(options : @clap.ArgMatches) -> (@sdk.Items, String) {
+  let values = request_settings(options, item_get=true)
+  let target = parse_group_target(values["library"].value) catch {
+    _ => return report_invalid_request_settings(options)
+  }
+  let client = request_client(values)
+  match target {
+    None => (client.personal_library().items(), "personal")
+    Some(id) => (client.group_library(id).items(), "group:\{id.0}")
+  }
 }
 
 ///|

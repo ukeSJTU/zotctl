@@ -764,13 +764,17 @@ async test "resource commands reject unavailable libraries before discovery" {
         ["export", "ABCD2345"],
       ] {
       let json = if args[0] == "export" { [] } else { ["--json", "--verbose"] }
-      for
-        flags in [
+      let flags_to_reject = if args[1] == "get" {
+        [["--library", "group:0"], ["--library", ""]]
+      } else {
+        [
           ["--library", "group:9"],
           ["--library", "group:0"],
           ["--library", ""],
           ["--config", path],
-        ] {
+        ]
+      }
+      for flags in flags_to_reject {
         let r = config([..args, ..flags, ..json, "--base-url", url], {
           "HOME": dir,
           "USERPROFILE": dir,
@@ -779,6 +783,27 @@ async test "resource commands reject unavailable libraries before discovery" {
         assert_eq(r.stdout_text(), "")
         assert_true(r.stderr_text().contains("INVALID_CONFIG"))
       }
+    }
+    // This command has no --library flag. Its group settings must fail
+    // before the personal preview that would precede credential lookup.
+    for
+      (flags, env) in [
+        (["--config", path], { "HOME": dir, "USERPROFILE": dir }),
+        ([], { "HOME": dir, "USERPROFILE": dir, "ZOTCTL_LIBRARY": "group:9" }),
+      ] {
+      let r = config(
+        [
+          "note", "create", "--dry-run", "--text", "Fixture", "--json", "--base-url",
+          url, ..flags,
+        ],
+        env,
+      )
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_binary(), b"")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+      )
     }
     assert_true(paths.is_empty())
   })
