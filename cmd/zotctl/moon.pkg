@@ -4,6 +4,8 @@ import {
   "ukeSJTU/zotctl" @sdk,
   "moonbitlang/core/async/stdio",
   "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/os_error",
+  "moonbitlang/core/path",
   "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
   "moonbit-community/clap",

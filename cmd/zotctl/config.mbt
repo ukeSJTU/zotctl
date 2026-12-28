@@ -3,6 +3,10 @@ fn config_command() -> @clap.Command {
   @clap.Command::new("config")
   .about("Inspect user configuration")
   .subcommand_required(true)
+  .subcommand(edit_command("unset"))
+  .subcommand(
+    edit_command("set").arg(@clap.Arg::new("value").index(2).required(true)),
+  )
   .subcommand(
     setting_options(
       @clap.Command::new("get")
@@ -20,6 +24,14 @@ fn config_command() -> @clap.Command {
     .about("Show the selected configuration path")
     .arg(@clap.Arg::new("json").long("json").action(SetTrue)),
   )
+}
+
+///|
+fn edit_command(name : String) -> @clap.Command {
+  @clap.Command::new(name)
+  .about("Update the selected configuration file")
+  .arg(@clap.Arg::new("field").index(1).required(true))
+  .arg(@clap.Arg::new("json").long("json").action(SetTrue))
 }
 
 ///|
@@ -167,11 +179,17 @@ fn check_setting(field : String, value : String) -> Unit raise {
 
 ///|
 async fn file_values(path : String, explicit : Bool) -> Map[String, String] {
-  let result : Map[String, String] = Map([])
-  if !explicit && !@fs.exists(path) {
-    return result
+  let kind = @fs.kind(path, follow_symlink=false) catch {
+    @os_error.OsError(NotFound, ..) if !explicit => return Map([])
+    e => raise e
   }
-  let text = @fs.read_text(path)
+  guard kind is Regular else { fail("expected regular file") }
+  parse_settings(@fs.read_text(path))
+}
+
+///|
+fn parse_settings(text : String) -> Map[String, String] raise {
+  let result : Map[String, String] = Map([])
   if text.replace_all(old="\r\n", new="\n").contains("\r") {
     fail("bare CR")
   }
@@ -214,7 +232,7 @@ async fn file_values(path : String, explicit : Bool) -> Map[String, String] {
 ///|
 async fn run_config(command : @clap.ArgMatches) -> Unit {
   let (action, options) = command.subcommand().unwrap()
-  if action == "get" &&
+  if action is ("get" | "set" | "unset") &&
     !settings.iter().any(s => Some(s.field) == options.get_one("field")) {
     return report(
       options.get_flag("json"),
@@ -232,18 +250,90 @@ async fn run_config(command : @clap.ArgMatches) -> Unit {
         2,
       )
   }
+  let editing = action is ("set" | "unset")
+  let json = options.get_flag("json")
+  let explicit = options.get_one("config") is Some(_)
+  let file = if action == "path" {
+    Map([])
+  } else {
+    file_values(path, explicit) catch {
+      @os_error.OsError(NotDirectory, ..) if editing && !explicit =>
+        return report(
+          json, "IO_ERROR", "IO_ERROR: invalid configuration directory", 1,
+        )
+      _ =>
+        return report(
+          json, "INVALID_CONFIG", "INVALID_CONFIG: cannot load configuration", 2,
+        )
+    }
+  }
+  if editing {
+    let field = options.get_one("field").unwrap()
+    let before = file.get(field)
+    if options.get_one("value") is Some(raw) {
+      check_setting(field, raw) catch {
+        _ =>
+          return report(
+            json, "INVALID_CONFIG", "INVALID_CONFIG: invalid value", 2,
+          )
+      }
+      file[field] = if numeric_setting(field) {
+        @string.parse_int(raw, radix=10).to_string()
+      } else {
+        raw
+      }
+    } else {
+      file.remove(field)
+    }
+    let changed = before != file.get(field)
+    if changed {
+      let content = StringBuilder()
+      for s in settings {
+        if file.get(s.field) is Some(v) {
+          let literal = if numeric_setting(s.field) {
+            v
+          } else {
+            Json::string(v).stringify()
+          }
+          content.write_string(s.field + " = " + literal + "\n")
+        }
+      }
+      let text = content.to_string()
+      guard parse_settings(text) == file else { fail("invalid configuration") }
+      try {
+        if options.get_one("config") is None {
+          @fs.mkdir(
+            @path.Path(path).dirname().to_string(),
+            recursive=true,
+            allow_existing=true,
+            permission=0o700,
+          )
+        }
+        replace_output(path, text)
+      } catch {
+        _ =>
+          return report(
+            json, "IO_ERROR", "IO_ERROR: cannot save configuration", 1,
+          )
+      }
+    }
+    let doc : Json = {
+      "data": { "field": field, "changed": changed },
+      "meta": { "schema_version": 1 },
+    }
+    return @stdio.stdout.text.write(
+      (if options.get_flag("json") {
+        doc.stringify()
+      } else {
+        field + (if changed { " changed" } else { " unchanged" })
+      }) +
+      "\n",
+    )
+  }
   if action != "path" {
     let mut single = ""
     let table = [["Field", "Value", "Source"]]
-    let file = file_values(path, options.get_one("config") is Some(_)) catch {
-      _ =>
-        return report(
-          options.get_flag("json"),
-          "INVALID_CONFIG",
-          "INVALID_CONFIG: cannot load configuration",
-          2,
-        )
-    }
+
     let rows : Array[Json] = []
     for setting in settings {
       let field = setting.field

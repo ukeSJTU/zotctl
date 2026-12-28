@@ -28,7 +28,7 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
-## Inspect user settings offline
+## Manage user settings offline
 
 ```sh
 zotctl config path
@@ -55,6 +55,20 @@ Project files are not searched. Never put credentials in this file.
 | export.format | ZOTCTL_EXPORT_FORMAT | --format | bibtex |
 | citation.style | ZOTCTL_CITATION_STYLE | --style | chicago-shortened-notes-bibliography |
 | citation.locale | ZOTCTL_CITATION_LOCALE | --locale | en-US |
+
+### Save and unset values
+
+```sh
+zotctl config set limit 30
+zotctl config unset limit
+```
+
+Only values from the selected file are saved, never environment overrides.
+A changed file is rewritten as canonical TOML **without comments**. An
+unchanged file is left untouched. The default file can be created by
+`set`; an explicit `--config` file must already exist. Use regular files,
+not symlinks. Changes use the same exclusive staging and replacement as
+exports. Avoid editing the same file concurrently.
 
 ## Identify a local service
 

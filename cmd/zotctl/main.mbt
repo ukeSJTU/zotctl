@@ -230,6 +230,43 @@ fn item_details(item : @sdk.Item) -> String {
 }
 
 ///|
+fn negative_decimal(value : String) -> Bool {
+  value.strip_prefix("-") is Some(n) && decimal_digits(n)
+}
+
+///|
+// clap treats negative positionals as flags. Find the actual command and
+// field before moving its numeric value behind an option terminator.
+fn normalize_set_value(args : Array[String]) -> Unit {
+  let positional : Array[String] = []
+  for i = 1; i < args.length(); i = i + 1 {
+    let arg = args[i]
+    if arg == "--" {
+      return
+    }
+    if arg == "--config" {
+      continue i + 2
+    }
+    if arg.has_prefix("--config=") || arg == "--json" {
+      continue
+    }
+    if positional.length() == 3 {
+      if positional is ["config", "set", field] &&
+        numeric_setting(field) &&
+        negative_decimal(arg) {
+        ignore(args.remove(i))
+        if !args.contains("--") {
+          args.push("--")
+        }
+        args.push(arg)
+      }
+      return
+    }
+    positional.push(arg)
+  }
+}
+
+///|
 async fn main {
   let args = @env.args()
   // clap parses a separate negative value as a short option. Keep genuine
@@ -239,12 +276,12 @@ async fn main {
       break
     }
     if args[i - 1] is ("--timeout" | "--start" | "--limit" | "--since") &&
-      args[i].strip_prefix("-") is Some(digits) &&
-      decimal_digits(digits) {
+      negative_decimal(args[i]) {
       args[i - 1] = args[i - 1] + "=" + args[i]
       ignore(args.remove(i))
     }
   }
+  normalize_set_value(args)
   let cli = command()
   let matches = cli.try_get_matches_from(args) catch {
     e => {

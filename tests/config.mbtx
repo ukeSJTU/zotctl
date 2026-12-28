@@ -333,7 +333,14 @@ async test "inspection never contacts the API and broken explicit config cannot 
       })
     }
     @fs.write_text(path, "base_url = '\{url}'")
-    for args in [["list"], ["path"], ["get", "base_url"]] {
+    for
+      args in [
+        ["list"],
+        ["path"],
+        ["get", "base_url"],
+        ["set", "limit", "5"],
+        ["unset", "limit"],
+      ] {
       assert_eq(config(["config", ..args, "--config", path], {}).exit_code, 0)
     }
     @fs.write_text(path, "broken = [")
@@ -442,4 +449,272 @@ async test "reject a bare CR in a TOML continuation" {
   let path = dir + "/config.toml"
   @fs.write_text(path, "citation.style=\"\"\"a\\\rb\"\"\"")
   assert_eq(config(["config", "list", "--config", path], {}).exit_code, 2)
+}
+
+///|
+async test "set creates the default file without persisting overrides" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "XDG_CONFIG_HOME": dir,
+    "APPDATA": dir,
+    "ZOTCTL_LIMIT": "bad",
+    "ZOTCTL_LIBRARY": "group:9",
+  }
+  let r = config(["config", "set", "limit", "030", "--json"], env)
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": { "field": "limit", "changed": True, .. },
+      "meta": { "schema_version": 1, .. },
+      ..
+    },
+  )
+  let path = dir + "/zotctl/config.toml"
+  assert_eq(@fs.read_text(path), "limit = 30\n")
+  assert_eq(
+    config(["config", "get", "limit", "--config", path], {}).stdout_text(),
+    "30\tfile\n",
+  )
+}
+
+///|
+async test "set preserves existing file settings and round trips TOML strings" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selected"
+  @fs.write_text(
+    path, "limit = 4\nexport.format='csv'\n[citation]\nlocale='es-ES'",
+  )
+  let value = "技术\\A\"Book"
+  let r = config(
+    ["config", "set", "citation.style", value, "--config", "selected"],
+    {},
+    cwd=dir,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stdout_text(), "citation.style changed\n")
+  for
+    (key, v) in [
+      ("limit", "4"),
+      ("export.format", "csv"),
+      ("citation.locale", "es-ES"),
+      ("citation.style", value),
+    ] {
+    assert_eq(
+      config(["config", "get", key, "--config", path], {}).stdout_text(),
+      v + "\tfile\n",
+    )
+  }
+}
+
+///|
+async test "unset removes only selected field and never writes inherited values" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selected"
+  @fs.write_text(path, "limit=5\nlibrary='personal'")
+  for field in ["limit", "library"] {
+    let r = config(["config", "unset", field, "--config", path], {
+      "ZOTCTL_LIBRARY": "group:7",
+    })
+    assert_eq(r.stdout_text(), field + " changed\n")
+    if field == "limit" {
+      assert_eq(
+        config(["config", "get", "library", "--config", path], {}).stdout_text(),
+        "personal\tfile\n",
+      )
+    }
+  }
+  assert_eq(@fs.read_text(path), "")
+  assert_eq(
+    config(["config", "get", "limit", "--config", path], {}).stdout_text(),
+    "20\tdefault\n",
+  )
+}
+
+///|
+async test "no-op edits bypass staging and preserve original bytes" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selected"
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  let empty = config(["config", "unset", "limit"], env)
+  assert_eq(empty.stdout_text(), "limit unchanged\n")
+  assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+  let original = "# keep\nlimit=5"
+  @fs.write_text(path, original)
+  @fs.write_text(path + ".zotctl.tmp", "other")
+  for args in [["set", "limit", "005"], ["unset", "library"]] {
+    let r = config(["config", ..args, "--config", path, "--json"], {})
+    assert_eq(r.exit_code, 0)
+    assert_true(
+      @json.parse(r.stdout_text()) is { "data": { "changed": False, .. }, .. },
+    )
+    assert_eq(@fs.read_text(path), original)
+  }
+}
+
+///|
+async test "invalid edits and missing explicit files cannot change user data" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  for
+    (args, code) in [
+      (["unset", "SECRET"], "INVALID_INPUT"),
+      (["set", "limit", "0"], "INVALID_CONFIG"),
+      (["set", "base_url", "http://SECRET.example/"], "INVALID_CONFIG"),
+      (["set", "limit", "2", "--config", dir + "/missing"], "INVALID_CONFIG"),
+    ] {
+    let r = config(["config", ..args, "--json"], env)
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      @json.parse(r.stderr_text()) is { "error": { "code": String(c), .. }, .. } &&
+      c == code,
+    )
+    assert_false(r.stderr_text().contains("SECRET"))
+    assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+  }
+  let path = dir + "/broken"
+  @fs.write_text(path, "SECRET=[")
+  let r = config(["config", "unset", "limit", "--config", path], env)
+  assert_eq(r.exit_code, 2)
+  assert_true(
+    r.stderr_text().contains("INVALID_CONFIG") &&
+    !r.stderr_text().contains("SECRET"),
+  )
+  assert_eq(@fs.read_text(path), "SECRET=[")
+}
+
+///|
+async test "negative numeric value is a structured configuration error" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  let r = config(["config", "set", "limit", "-1", "--json"], env)
+  assert_eq(r.exit_code, 2)
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+  )
+  assert_true(
+    config(["config", "set", "limit", "--bad"], env)
+    .stderr_text()
+    .contains("Usage:"),
+  )
+}
+
+///|
+async test "config writes reject links, directories and FIFOs before reading" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let file = dir + "/original"
+  @fs.write_text(file, "limit=5")
+  let paths = [dir]
+  if @env.get_env_var("OS") != Some("Windows_NT") {
+    for target in [file, dir + "/absent"] {
+      let link = target + ".link"
+      @fs.symlink(target~, link)
+      paths.push(link)
+    }
+    let pipe = dir + "/fifo"
+    ignore(@process.Cmd("mkfifo", [pipe]).run())
+    paths.push(pipe)
+  }
+  for path in paths {
+    let r = @async.with_timeout(5000, () => {
+      config(["config", "set", "limit", "3", "--config", path], {})
+    })
+    assert_eq(r.exit_code, 2)
+    assert_true(r.stderr_text().contains("INVALID_CONFIG"))
+  }
+  assert_eq(@fs.read_text(file), "limit=5")
+  if paths.length() > 1 {
+    assert_true(@fs.kind(paths[1], follow_symlink=false) is SymLink)
+  }
+}
+
+///|
+async test "failed staging preserves original and foreign files" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selected"
+  @fs.write_text(path, "limit=5")
+  @fs.write_text(path + ".zotctl.tmp", "other")
+  for
+    args in [
+      ["config", "set", "limit", "6", "--config", path],
+      ["config", "set", "limit", "6"],
+    ] {
+    let r = config([..args, "--json"], {
+      "XDG_CONFIG_HOME": path,
+      "APPDATA": path,
+    })
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "IO_ERROR", .. }, .. },
+    )
+    assert_eq(@fs.read_text(path), "limit=5")
+    assert_eq(@fs.read_text(path + ".zotctl.tmp"), "other")
+  }
+}
+
+///|
+async test "negative config values skip options but never change other commands" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  let path = dir + "/limit"
+  @fs.write_text(path, "limit=2")
+  for
+    args in [
+      ["config", "set", "limit", "--json", "-1"],
+      ["config", "set", "timeout_ms", "--config", "limit", "-2", "--json"],
+    ] {
+    let r = config(args, env, cwd=dir)
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+  }
+  for
+    args in [
+      ["item", "get", "config", "set", "limit", "-1"],
+      ["config", "set", "citation.style", "--config", "limit", "-1"],
+    ] {
+    let r = config(args, env, cwd=dir)
+    assert_true(r.exit_code == 2 && r.stderr_text().contains("Usage:"))
+  }
+  assert_eq(@fs.read_text(path), "limit=2")
+}
+
+///|
+async test "list reports file then default after set and unset" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  for
+    (args, source) in [
+      (["set", "limit", "7"], "file"),
+      (["unset", "limit"], "default"),
+    ] {
+    assert_eq(config(["config", ..args], env).exit_code, 0)
+    let r = config(["config", "list", "--json"], env)
+    assert_true(
+      @json.parse(r.stdout_text())
+      is {
+        "data": [_, _, _, { "field": "limit", "source": String(v), .. }, ..],
+        ..
+      } &&
+      v == source,
+    )
+  }
 }
