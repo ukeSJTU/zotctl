@@ -28,6 +28,25 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
+## Try the writing workflow offline
+
+After preparing dependencies, run these commands from the checkout:
+
+```sh
+moon build --target native --release
+(cd examples/writing && moon build --target native --release --deny-warn .)
+moon test tests/writing.mbtx --deny-warn
+```
+
+The [example module](examples/writing/main.mbt) uses a local MoonBit workspace
+to import the SDK from this checkout. The test supplies the fixture address;
+do not point the example at a personal library. It compares search pages,
+details, export errors and bibliography bytes, then connects two Native
+processes directly: `search --author Smith --year 2024 --all --refs` feeds
+`export --stdin -o references.bib`. Both use a temporary loopback server.
+The [LaTeX example](examples/writing/paper.tex) uses the same synthetic
+bibliography. Compiling it is separate from the offline test.
+
 ## Control diagnostics
 
 Use `--quiet` to suppress library-change warnings on stderr, or

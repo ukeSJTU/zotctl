@@ -30,4 +30,7 @@ jobs:
       - run: moon test tests/search.mbtx --deny-warn
       - run: moon test tests/export.mbtx --deny-warn
       - run: moon test tests/config.mbtx --deny-warn
+      - run: moon build --target native --release --deny-warn .
+        working-directory: examples/writing
+      - run: moon test tests/writing.mbtx --deny-warn
       - run: moon run cmd/zotctl --target native --release -- demo --json

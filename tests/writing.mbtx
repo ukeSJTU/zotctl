@@ -1,0 +1,368 @@
+----
+import {
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/fs",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+const EXAMPLE = "../examples/writing/_build/native/release/build/example/writing/writing.exe"
+
+///|
+async test "independent consumer requires an explicit fixture URL" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let r = command(EXAMPLE, [], dir).run(stdout=Collect, stderr=Collect)
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+}
+
+///|
+const BIB = "@book{smithAlpha2024, author={Jo Smith}, title={Alpha}, year={2024}}\n@book{smithBeta2024, author={Jo Smith}, title={Beta}, year={2024}}\n"
+
+///|
+const CLI = "../_build/native/release/build/cmd/zotctl/zotctl.exe"
+
+///|
+fn command(
+  program : String,
+  args : Array[String],
+  home : String,
+) -> @process.Cmd {
+  @process.Cmd(
+    program,
+    args,
+    inherit_env=false,
+    extra_env={
+      "HOME": home,
+      "USERPROFILE": home,
+      "APPDATA": home,
+      "XDG_CONFIG_HOME": home,
+    },
+    accepted_exit_code=_ => true,
+  )
+}
+
+///|
+fn record(key : String, data : Json) -> Json {
+  {
+    "key": key,
+    "version": 7,
+    "library": { "type": "user", "id": 0 },
+    "data": data,
+  }
+}
+
+///|
+fn sample() -> Array[Json] {
+  let author : Json = [
+    { "creatorType": "author", "firstName": "Jo", "lastName": "Smith" },
+  ]
+  [
+    record("ABCD2345", {
+      "itemType": "book",
+      "title": "Alpha",
+      "date": "2024",
+      "creators": author,
+      "DOI": "10.1234/alpha",
+    }),
+    record("FILE2222", {
+      "itemType": "attachment",
+      "contentType": "application/pdf",
+      "parentItem": "ABCD2345",
+    }),
+    record("NATE2222", { "itemType": "note", "parentItem": "ABCD2345" }),
+    record("BKKK2222", {
+      "itemType": "book",
+      "title": "Other",
+      "date": "2021",
+      "creators": author,
+      "DOI": "10.1234/other",
+    }),
+    record("EFGH5678", {
+      "itemType": "book",
+      "title": "Beta",
+      "date": "2024",
+      "creators": author,
+    }),
+  ]
+}
+
+///|
+priv struct Traffic {
+  paths : Array[String]
+  versions : Array[String]
+  mut conversions : Int32
+}
+
+///|
+async fn writing(run : async (String, String, Traffic) -> Unit) -> Unit {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let traffic : Traffic = { paths: [], versions: [], conversions: 0, }
+  let rows = sample()
+  @async.with_timeout(20000, () => {
+    @async.with_task_group() <| group => {
+      group.spawn_bg(no_wait=true) <| () => {
+        server.run_forever() <| ((req, conn) => {
+          assert_true(req.meth is Get)
+          assert_true(
+            req.headers.get("Authorization") is None &&
+            req.headers.get("Zotero-API-Key") is None,
+          )
+          let path = req.path
+          traffic.paths.push(path)
+          let h : Map[@http.CaseInsensitiveString, String] = {
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "fixture-01",
+          }
+          if path == "/api/" {
+            conn.send_response(200, "OK", extra_headers=h)
+          } else {
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+            if path.has_prefix("/api/users/0/items/top?") {
+              assert_eq(
+                path, "/api/users/0/items/top?itemKey=ABCD2345,EFGH5678&format=bibtex",
+              )
+              traffic.conversions += 1
+              h["Content-Type"] = "text/plain"
+              conn.send_response(200, "OK", extra_headers=h)
+              conn.text.write(BIB)
+              conn.end_response()
+              return
+            }
+            if path.contains("itemKey=") {
+              assert_true(path.has_prefix("/api/users/0/items?"))
+              let found = if path.has_suffix("&itemKey=ABCD2345,EFGH5678") {
+                [rows[0], rows[1], rows[2], rows[4]]
+              } else {
+                assert_true(
+                  path.has_suffix("&itemKey=ABCD2345,ZZZZ2222,FILE2222"),
+                )
+                [rows[0], rows[1], rows[2]]
+              }
+              h["Total-Results"] = found.length().to_string()
+              h["Last-Modified-Version"] = "42"
+              conn.send_response(200, "OK", extra_headers=h)
+              conn.text.write(Json::array(found).stringify())
+              conn.end_response()
+              return
+            }
+            if req.headers.get("If-Modified-Since-Version") is Some(version) {
+              let detail = path == "/api/users/0/items/ABCD2345"
+              assert_true(
+                detail || path.has_prefix("/api/users/0/items?start=0&limit=2&"),
+              )
+              assert_eq(version, if detail { "7" } else { "42" })
+              traffic.versions.push(version)
+              conn.send_response(304, "Not Modified", extra_headers=h)
+              conn.end_response()
+              return
+            }
+            if path == "/api/users/0/items/ABCD2345" {
+              h["Last-Modified-Version"] = "7"
+              conn.send_response(200, "OK", extra_headers=h)
+              conn.text.write(rows[0].stringify())
+              conn.end_response()
+              return
+            }
+            assert_true(path.has_prefix("/api/users/0/items?"))
+            h["Total-Results"] = "5"
+            h["Last-Modified-Version"] = "42"
+            conn.send_response(200, "OK", extra_headers=h)
+            if path.contains("start=0&") {
+              conn.text.write(Json::array(rows[:2].to_owned()).stringify())
+            } else {
+              assert_true(path.contains("start=2&"))
+              conn.text.write(Json::array(rows[2:].to_owned()).stringify())
+            }
+          }
+          conn.end_response()
+        })
+      }
+      run("http://\{server.local_addr()}/api/", dir, traffic)
+    }
+  })
+}
+
+///|
+async test "independent SDK and CLI agree on final search pages" {
+  writing() <| ((url, dir, traffic) => {
+    @fs.mkdir(dir + "/zotctl")
+    @fs.write_text(dir + "/zotctl/config.toml", "limit=1")
+    let sdk = command(EXAMPLE, [url], dir).run(stdout=Collect, stderr=Collect)
+    if sdk.stderr_text() != "" {
+      fail(traffic.paths.join(",") + sdk.stderr_text())
+    }
+    assert_eq(sdk.exit_code, 0)
+    assert_true(traffic.paths.any(p => p.contains("start=2&")))
+    let doc = @json.parse(sdk.stdout_text())
+    assert_true(doc is { "bib": String(text), .. } && text == BIB)
+    assert_eq(traffic.conversions, 1)
+    let raw = command(
+      CLI,
+      ["export", "ABCD2345", "EFGH5678", "ABCD2345", "--base-url", url],
+      dir,
+    ).run(stdout=Collect, stderr=Collect)
+    assert_eq(raw.exit_code, 0)
+    assert_eq(raw.stdout_text(), BIB)
+    assert_eq(traffic.conversions, 2)
+    let out = dir + "/references.bib"
+    @fs.write_text(out, "old")
+    let bad = command(
+      CLI,
+      [
+        "export", "ABCD2345", "bad", "ZZZZ2222", "FILE2222", "--base-url", url, "-o",
+        out,
+      ],
+      dir,
+    ).run(stdout=Collect, stderr=Collect)
+    assert_eq(bad.exit_code, 2)
+    assert_eq(bad.stdout_text(), "")
+    let errors = [
+      "1 bad InvalidKey", "2 ZZZZ2222 Missing", "3 FILE2222 NotBibliography",
+    ]
+    assert_true(
+      doc is { "errors": issues, .. } &&
+      issues == Json::array(errors.map(Json::string)),
+    )
+    assert_eq(
+      bad.stderr_text(),
+      "INVALID_INPUT: invalid export selection\n" + errors.join("\n") + "\n",
+    )
+    assert_eq(@fs.read_text(out), "old")
+    assert_eq(traffic.conversions, 2)
+    assert_true(
+      traffic.versions.contains("7") && traffic.versions.contains("42"),
+    )
+    let detail = command(
+      CLI,
+      ["item", "get", "ABCD2345", "--base-url", url, "--json"],
+      dir,
+    ).run(stdout=Collect, stderr=Collect)
+    assert_eq(detail.exit_code, 0)
+    assert_true(
+      @json.parse(detail.stdout_text()) is { "data": value, .. } &&
+      value == sample()[0],
+    )
+    assert_true(doc is { "detail": value, .. } && value == sample()[0])
+    guard doc is { "pages": Array(pages), .. } else {
+      fail("expected SDK pages")
+    }
+    let cases : Array[(String, String, Int32, Json, Json, Json)] = [
+      ("Smith", "2024", 0, [sample()[0]], 2, 1),
+      ("Smith", "2024", 1, [sample()[4]], 2, Json::null()),
+      ("Smith", "1999", 0, [], 0, Json::null()),
+      ("Jones", "2024", 0, [], 0, Json::null()),
+    ]
+    assert_eq(pages.length(), cases.length())
+    for i, (author, year, start, expected, count, next) in cases {
+      let r = command(
+        CLI,
+        [
+          "search",
+          "--base-url",
+          url,
+          "--author",
+          author,
+          "--year",
+          year,
+          "--start",
+          start.to_string(),
+          "--json",
+        ],
+        dir,
+      ).run(stdout=Collect, stderr=Collect)
+      assert_eq(r.exit_code, 0)
+
+      for page in [pages[i], @json.parse(r.stdout_text())] {
+        guard page
+          is {
+            "data": data,
+            "meta": {
+              "library": "personal",
+              "total": total,
+              "next_start": n,
+              "limit": 1,
+              ..
+            },
+            ..
+          } else {
+          fail(page.stringify())
+        }
+        assert_eq(data, expected)
+        assert_eq(total, count)
+        assert_eq(n, next)
+      }
+    }
+  })
+}
+
+///|
+async test "direct OS pipe writes the selected bibliography and protects it on empty input" {
+  writing() <| ((url, dir, traffic) => {
+    @fs.mkdir(dir + "/zotctl")
+    @fs.write_text(dir + "/zotctl/config.toml", "limit=1\nexport.format='csv'")
+    let out = dir + "/references.bib"
+    let upstream = dir + "/search.err"
+    let downstream = dir + "/export.err"
+    let stdout = dir + "/export.out"
+    for year in ["2024", "1999"] {
+      @async.with_task_group() <| group => {
+        let (input, output) = @process.pipe_between_process()
+        let sink = {
+          defer input.close()
+          errdefer output.close()
+          command(CLI, ["export", "--base-url", url, "--stdin", "-o", out], dir).spawn(
+            group,
+            stdin=Shared(input),
+            stdout=ToFile(stdout[:]),
+            stderr=ToFile(downstream[:]),
+          )
+        }
+        let source = {
+          defer output.close()
+          command(
+            CLI,
+            [
+              "search", "--base-url", url, "--author", "Smith", "--year", year, "--all",
+              "--refs",
+            ],
+            dir,
+          ).spawn(group, stdout=Shared(output), stderr=ToFile(upstream[:]))
+        }
+        assert_eq(source.wait(), 0)
+        assert_eq(sink.wait(), if year == "2024" { 0 } else { 2 })
+      }
+      assert_eq(@fs.read_text(upstream), "")
+      assert_eq(@fs.read_text(stdout), "")
+      if year == "2024" {
+        assert_eq(@fs.read_text(downstream), "")
+      } else {
+        assert_true(@fs.read_text(downstream).contains("INVALID_INPUT"))
+      }
+      assert_eq(@fs.read_text(out), BIB)
+      assert_eq(traffic.conversions, 1)
+    }
+  })
+}
+
+///|
+async test "the LaTeX example cites both synthetic records" {
+  assert_eq(@fs.read_text("../examples/writing/references.bib"), BIB)
+  let tex = @fs.read_text("../examples/writing/paper.tex")
+  assert_true(tex.contains("\\cite{smithAlpha2024,smithBeta2024}"))
+  assert_true(tex.contains("\\bibliography{references}"))
+}
