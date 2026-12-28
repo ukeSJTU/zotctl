@@ -28,6 +28,34 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
+## Inspect user settings offline
+
+```sh
+zotctl config path
+zotctl config list --json
+zotctl --config settings.toml config get limit --limit 30
+```
+
+The inspection commands show values and sources in precedence order:
+command options, environment, UTF-8 TOML, then defaults. All supplied
+values must be valid, even when overridden. No configuration is needed to
+run the demo. This release only reads settings in the config commands.
+
+The default location is `$XDG_CONFIG_HOME/zotctl/config.toml` or
+`~/.config/zotctl/config.toml` on Unix and
+`%APPDATA%\\zotctl\\config.toml` on Windows. An explicit file replaces it.
+Project files are not searched. Never put credentials in this file.
+
+| Field | Environment | Option | Default |
+| --- | --- | --- | --- |
+| library | ZOTCTL_LIBRARY | --library | personal |
+| base_url | ZOTCTL_BASE_URL | --base-url | http://localhost:23119/api/ |
+| timeout_ms | ZOTCTL_TIMEOUT_MS | --timeout | 10000 |
+| limit | ZOTCTL_LIMIT | --limit | 20 |
+| export.format | ZOTCTL_EXPORT_FORMAT | --format | bibtex |
+| citation.style | ZOTCTL_CITATION_STYLE | --style | chicago-shortened-notes-bibliography |
+| citation.locale | ZOTCTL_CITATION_LOCALE | --locale | en-US |
+
 ## Identify a local service
 
 Enable communication with other applications in Zotero's advanced settings.
@@ -223,6 +251,7 @@ moon build --release
 moon test tests/item.mbtx --deny-warn
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
+moon test tests/config.mbtx --deny-warn
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 

@@ -21,6 +21,8 @@ fn command() -> @clap.Command {
   .about(
     "An independent CLI for Zotero. Read items, diagnose the service or run an offline demo.",
   )
+  .arg(@clap.Arg::new("config").long("config").global(true).value_name("PATH"))
+  .subcommand(config_command())
   .subcommand(search_command())
   .subcommand(export_command())
   .subcommand(
@@ -254,7 +256,40 @@ async fn main {
       return
     }
   }
+  if matches.get_one("config") is Some(_) &&
+    matches.subcommand() is Some((name, sub)) &&
+    name != "config" &&
+    name != "demo" {
+    let options = if sub.subcommand() is Some((_, leaf)) { leaf } else { sub }
+    return report(
+      name != "export" && options.get_flag("json"),
+      "INVALID_CONFIG",
+      "INVALID_CONFIG: --config is only available for config commands",
+      2,
+    )
+  }
   match matches.subcommand() {
+    Some(("config", options)) => {
+      let mut seen = false
+      for arg in args {
+        if arg == "--" {
+          break
+        }
+        if arg == "--config" || arg.has_prefix("--config=") {
+          if seen {
+            let (_, leaf) = options.subcommand().unwrap()
+            return report(
+              leaf.get_flag("json"),
+              "INVALID_CONFIG",
+              "INVALID_CONFIG: repeated --config",
+              2,
+            )
+          }
+          seen = true
+        }
+      }
+      run_config(options)
+    }
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
     Some(("item", item)) => {

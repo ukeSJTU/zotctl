@@ -1,0 +1,445 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn config(
+  args : Array[String],
+  env : Map[String, String],
+  cwd? : String,
+) -> @process.ProcessResult {
+  @process.Cmd(
+    @env.current_dir().unwrap() +
+    "/../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    cwd?=cwd.map(p => p[:]),
+    args,
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+async test "config path is offline and honors overrides at every command level" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = {
+    "HOME": dir,
+    "XDG_CONFIG_HOME": dir + "/xdg",
+    "APPDATA": dir + "/xdg",
+    "USERPROFILE": dir,
+  }
+  let r = config(["config", "path"], env)
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_eq(
+    r.stdout_text().replace_all(old="\\", new="/"),
+    dir.replace_all(old="\\", new="/") + "/xdg/zotctl/config.toml\n",
+  )
+  for
+    args in [
+      ["--config", "file", "config", "path"],
+      ["config", "--config", "file", "path"],
+      ["config", "path", "--config", "file"],
+    ] {
+    let result = config([..args, "--json"], env)
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "path": "file", .. },
+        "meta": { "schema_version": 1, .. },
+        ..
+      },
+    )
+  }
+  assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+}
+
+///|
+async test "config path rejects relative environment roots and handles absent home" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  for
+    env in [
+      {
+        "HOME": dir,
+        "USERPROFILE": dir,
+        "XDG_CONFIG_HOME": ".",
+        "APPDATA": ".",
+      },
+      {},
+    ] {
+    let r = config(["config", "path", "--json"], env)
+    assert_eq(r.exit_code, 2)
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+  }
+  let (path, env) = (
+    dir + "/root",
+    { "XDG_CONFIG_HOME": dir + "/root", "APPDATA": dir + "/root" },
+  )
+  assert_true(config(["config", "path"], env).stdout_text().has_prefix(path))
+  let home = config(["config", "path"], {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "XDG_CONFIG_HOME": "",
+    "APPDATA": "",
+  })
+  let out = home.stdout_text().replace_all(old="\\", new="/")
+  assert_true(
+    out.has_suffix("/.config/zotctl/config.toml\n") ||
+    out.has_suffix("/AppData/Roaming/zotctl/config.toml\n"),
+  )
+}
+
+///|
+async test "list effective defaults without creating a file" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = { "HOME": dir, "USERPROFILE": dir }
+  let r = config(["config", "list", "--json"], env)
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        { "field": "library", "value": "personal", "source": "default", .. },
+        { "value": "http://localhost:23119/api/", .. },
+        { "value": 10000, .. },
+        { "value": 20, .. },
+        { "value": "bibtex", .. },
+        { "value": "chicago-shortened-notes-bibliography", .. },
+        { "value": "en-US", .. },
+      ],
+      "meta": { "schema_version": 1, .. },
+      ..
+    },
+  )
+  assert_true(@fs.readdir(dir, include_hidden=true).is_empty())
+}
+
+///|
+async test "file, env, cli and default sources resolve independently" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selected.toml"
+  let content =
+    #|# custom
+    #|library = 'group:12'
+    #|limit = 30
+    #|timeout_ms = 123
+    #|export.format = 'ris'
+    #|[citation]
+    #|style = "科技"
+  @fs.write_text(path, content)
+  let env = {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "ZOTCTL_TIMEOUT_MS": "456",
+    "ZOTCTL_LIMIT": "45",
+  }
+  let r = config(
+    ["--config", path, "config", "list", "--limit", "90", "--json"],
+    env,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        { "value": "group:12", "source": "file", .. },
+        { "source": "default", .. },
+        { "value": 456, "source": "env", .. },
+        { "value": 90, "source": "cli", .. },
+        { "value": "ris", "source": "file", .. },
+        { "value": "科技", "source": "file", .. },
+        { "source": "default", .. },
+      ],
+      ..
+    },
+  )
+  assert_eq(@fs.read_text(path), content)
+}
+
+///|
+async test "get and human list display effective field, value and origin" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  @fs.mkdir(dir + "/zotctl")
+  @fs.write_text(dir + "/zotctl/config.toml", "[export]\nformat = 'csljson'")
+  let env = {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "XDG_CONFIG_HOME": dir,
+    "APPDATA": dir,
+  }
+  let r = config(["config", "get", "export.format", "--json"], env)
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": {
+        "field": "export.format",
+        "source": "file",
+        "value": "csljson",
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(
+    config(["config", "get", "export.format"], env).stdout_text(),
+    "csljson\tfile\n",
+  )
+  let h = config(["config", "list"], env)
+  assert_eq(h.stderr_text(), "")
+  for field in ["export.format", "csljson", "file"] {
+    assert_true(h.stdout_text().contains(field))
+  }
+  assert_false(h.stdout_text().contains("{"))
+}
+
+///|
+async test "missing explicit file and unreadable or malformed configuration fail closed" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  for
+    data in [
+      None,
+      Some(b"\xff"),
+      Some(b"broken = [SECRET"),
+      Some(b"limit = 1\nlimit = 2"),
+    ] {
+    if data is Some(bytes) {
+      @fs.write_binary(path, bytes)
+    }
+    let r = config(["config", "list", "--config", path, "--json"], {})
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+    assert_false(r.stderr_text().contains("SECRET"))
+  }
+}
+
+///|
+async test "file validation never ignores an unknown or mistyped setting" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  for
+    data in [
+      "api_key = 'SECRET'", "[SECRET]", "[citation]\nunknown='SECRET'", "limit='20'",
+      "timeout_ms=true", "library=1", "limit=0", "limit=2147483648", "timeout_ms=-1",
+      "base_url='http://remote.example/api/'", "library='group:0'", "export.format='other'",
+      "citation.style='  '", "citation.locale=\"en\\nUS\"",
+    ] {
+    @fs.write_text(path, data)
+    let r = config(
+      ["config", "get", "limit", "--config", path, "--limit", "1"],
+      {},
+    )
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      r.stderr_text().contains("INVALID_CONFIG") &&
+      !r.stderr_text().contains("SECRET"),
+    )
+  }
+}
+
+///|
+async test "validate every provided source, including masked environment values" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  for
+    (name, value) in [
+      ("LIMIT", ""),
+      ("TIMEOUT_MS", "-1"),
+      ("BASE_URL", "https://SECRET.example/"),
+      ("EXPORT_FORMAT", "unsupported"),
+      ("CITATION_STYLE", " "),
+      ("CITATION_LOCALE", "a\nb"),
+      ("LIBRARY", "group:0"),
+    ] {
+    let env : Map[String, String] = { "HOME": dir, "USERPROFILE": dir }
+    env["ZOTCTL_" + name] = value
+    let r = config(["config", "get", "library", "--limit", "4", "--json"], env)
+    assert_eq(r.exit_code, 2)
+    assert_false(r.stderr_text().contains("SECRET"))
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+  }
+  let r = config(["config", "list", "--base-url", "http://SECRET.example/"], {
+    "HOME": dir,
+    "USERPROFILE": dir,
+  })
+  assert_eq(r.exit_code, 2)
+  assert_false(r.stderr_text().contains("SECRET"))
+}
+
+///|
+async test "unknown field takes precedence over bad file and offline commands remain usable" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/broken"
+  @fs.write_text(path, "SECRET = [")
+  let r = config(["--config", path, "config", "get", "SECRET", "--json"], {})
+  assert_false(r.stderr_text().contains("SECRET"))
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "INVALID_INPUT", .. }, .. },
+  )
+  for args in [["config", "path"], ["demo"], ["--version"], ["--help"]] {
+    assert_eq(config(["--config", path, ..args], {}).exit_code, 0)
+  }
+}
+
+///|
+async test "inspection never contacts the API and broken explicit config cannot be ignored" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let url = "http://\{server.local_addr()}/api/"
+  let mut requests = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((_, conn) => {
+        requests += 1
+        conn.send_response(403, "Forbidden")
+        conn.end_response()
+      })
+    }
+    @fs.write_text(path, "base_url = '\{url}'")
+    for args in [["list"], ["path"], ["get", "base_url"]] {
+      assert_eq(config(["config", ..args, "--config", path], {}).exit_code, 0)
+    }
+    @fs.write_text(path, "broken = [")
+    let r = config(["--config", path, "status", "--base-url", url, "--json"], {})
+    assert_eq(r.exit_code, 2)
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+    )
+    assert_eq(requests, 0)
+  }
+}
+
+///|
+async test "ignore project files and never merge the default with an explicit file" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "XDG_CONFIG_HOME": dir + "/user",
+    "APPDATA": dir + "/user",
+  }
+  @fs.mkdir(dir + "/user/zotctl", recursive=true)
+  @fs.write_text(dir + "/user/zotctl/config.toml", "limit=99")
+  @fs.write_text(dir + "/config.toml", "limit=1")
+  @fs.write_text(dir + "/custom.toml", "library='personal'")
+  for
+    (args, expected) in [
+      (["config", "get", "limit"], "99"),
+      (["--config", "custom.toml", "config", "get", "limit"], "20"),
+    ] {
+    let r = config(args, env, cwd=dir)
+    assert_true(r.stdout_text().contains(expected))
+  }
+}
+
+///|
+async test "style and locale cannot be purely Unicode whitespace" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  for value in ["　", " ", "  "] {
+    let r = config(["config", "list", "--style", value], {
+      "HOME": dir,
+      "USERPROFILE": dir,
+    })
+    assert_eq(r.exit_code, 2)
+  }
+}
+
+///|
+async test "unknown escaped NUL keys and invalid basic string escapes cannot disappear" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  for
+    content in [
+      "\"\\u0000__defined__\" = 1", "\"\\U00000000__header__\" = 1", "citation.style=\"a\\'b\"",
+    ] {
+    @fs.write_text(path, content)
+    assert_eq(config(["config", "list", "--config", path], {}).exit_code, 2)
+  }
+  @fs.write_text(path, "# \\'\ncitation.style='\\u0000'")
+  assert_eq(config(["config", "list", "--config", path], {}).exit_code, 0)
+}
+
+///|
+async test "repeated configuration options cannot hide empty paths" {
+  let r = config(["--config=", "config", "path", "--config", "other"], {})
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+}
+
+///|
+async test "configuration directory roots must be absolute before joining" {
+  for
+    env in [
+      { "USERPROFILE": "C:", "HOME": "C:" },
+      { "APPDATA": "1:\\cfg", "XDG_CONFIG_HOME": "1:\\cfg" },
+    ] {
+    assert_eq(config(["config", "path"], env).exit_code, 2)
+  }
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let r = config(["config", "list", "--config", dir], {})
+  assert_eq(r.exit_code, 2)
+  assert_true(r.stderr_text().contains("INVALID_CONFIG"))
+}
+
+///|
+async test "literal backslash at end of style remains literal" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  @fs.write_text(path, "citation.style='abc\\'")
+  assert_eq(
+    config(["config", "get", "citation.style", "--config", path], {}).stdout_text(),
+    "abc\\\tfile\n",
+  )
+}
+
+///|
+async test "reject a bare CR in a TOML continuation" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/config.toml"
+  @fs.write_text(path, "citation.style=\"\"\"a\\\rb\"\"\"")
+  assert_eq(config(["config", "list", "--config", path], {}).exit_code, 2)
+}
