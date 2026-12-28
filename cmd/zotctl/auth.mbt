@@ -1,9 +1,16 @@
 ///|
+const CREATE_ONLY : Int32 = 0
+
+///|
+const REPLACE_EXISTING : Int32 = 1
+
+///|
 #borrow(service, account, key)
 extern "c" fn credential_save(
   service : Bytes,
   account : Bytes,
   key : Bytes,
+  replace : Int32,
 ) -> Int32 = "zotctl_credential_save"
 
 ///|
@@ -29,7 +36,7 @@ async fn request_authorization(options : @clap.ArgMatches) -> Unit {
   } else if grant.store_remembered(
       @credential.writer((id, key) => {
         guard account_for(id) is Some(account) else { return false }
-        credential_save(service, account, key) == 1
+        credential_save(service, account, key, REPLACE_EXISTING) == 1
       }),
     ) {
     ("saved", "Reusable credential saved.")

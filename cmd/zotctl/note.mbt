@@ -22,12 +22,12 @@ fn is_note_command(args : Array[String]) -> Bool {
 ///|
 fn note_command() -> @clap.Command {
   @clap.Command::new("note")
-  .about("Prepare notes")
+  .about("Create or preview notes")
   .subcommand_required(true)
   .subcommand(
     local_options(
       @clap.Command::new("create").about(
-        "Preview only. No write or authorization. Use --stdin for sensitive notes; arguments may appear in process lists. Recheck before writing.",
+        "Writes immediately unless --dry-run. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
       ),
     )
     .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
@@ -67,19 +67,17 @@ fn valid_note_args() -> Bool {
 extern "c" fn read_note_file(path : Bytes) -> Bytes = "zotctl_read_note"
 
 ///|
-async fn run_note_preview(options : @clap.ArgMatches) -> Unit {
+async fn run_note(options : @clap.ArgMatches) -> Unit {
   let json = options.get_flag("json")
   let text = options.get_one("text")
   let file = options.get_one("file")
   let stdin = options.get_flag("stdin")
   let format = options.get_one("format")
   guard valid_note_args() &&
-    options.get_flag("dry-run") &&
     [text is Some(_), file is Some(_), stdin].filter(x => x).length() == 1 &&
     format is (None | Some("text" | "html")) else {
     return report(
-      json, "INVALID_INPUT", "Use --dry-run with one note source and format text or html",
-      2,
+      json, "INVALID_INPUT", "Use one note source and format text or html", 2,
     )
   }
   let parent = options.get_one("parent").map(s => @sdk.ItemKey::parse(s)) catch {
@@ -110,7 +108,8 @@ async fn run_note_preview(options : @clap.ArgMatches) -> Unit {
   let draft = @sdk.NewItem::note(body, parent?) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid note body", 2)
   }
-  let items = personal_client(options).personal_library().items()
+  let client = personal_client(options)
+  let items = client.personal_library().items()
   let plan = items.preview_create(draft) catch {
     @sdk.ClientError(f) if f.reason is InputError =>
       return report(
@@ -122,6 +121,9 @@ async fn run_note_preview(options : @clap.ArgMatches) -> Unit {
       )
     @sdk.ClientError(f) => return report_failure(json, f)
     e => raise e
+  }
+  if !options.get_flag("dry-run") {
+    return submit_note(client, plan, draft, options)
   }
   print_preview(plan, json)
 }

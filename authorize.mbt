@@ -192,13 +192,36 @@ pub async fn Client::authorize(
     service: self.service,
     used: Ref(false),
   }
-  guard !grant.key.is_empty() &&
-    grant.key
-    .iter()
-    .all(c => {
-      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-    }) else {
-    raise invalid
-  }
+  guard valid_grant_key(grant.key) else { raise invalid }
   grant
+}
+
+///|
+fn valid_grant_key(key : String) -> Bool {
+  !key.is_empty() &&
+  key
+  .iter()
+  .all(c => {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  })
+}
+
+///|
+#internal(internal, "for the bundled CLI credential adapter only")
+#doc(hidden)
+pub fn Client::restore_saved(
+  self : Client,
+  reader : @credential.Reader,
+) -> Authorization? {
+  guard self.instance is Some(server_id) else { return None }
+  let bytes = reader.load(server_id.0)
+  let key = @utf8.decode(bytes) catch { _ => return None }
+  guard valid_grant_key(key) else { return None }
+  Some({
+    server_id,
+    key,
+    service: self.service,
+    remember: true,
+    used: Ref(false),
+  })
 }

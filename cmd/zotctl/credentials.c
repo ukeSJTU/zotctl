@@ -2,17 +2,25 @@
 #include <stdint.h>
 #include <string.h>
 
-typedef enum { INSPECT_LOCAL, CLEAR_LOCAL, SAVE_LOCAL } CredentialOp;
+typedef enum { INSPECT_LOCAL, CLEAR_LOCAL, SAVE_LOCAL, CREATE_LOCAL, LOAD_LOCAL } CredentialOp;
 
-// Save, inspect or forget a single local credential. Never return a payload or a diagnostic
-// from the provider. 1 = exists, 0 = explicitly absent, -1 = unavailable.
+// Empty = absent, one byte = unavailable, otherwise a length-prefixed blob.
+static int copy_blob(moonbit_bytes_t *out, const void *bytes, size_t n) {
+    if (!bytes || !n || n > INT32_MAX - 4) return -1;
+    *out = moonbit_make_bytes((int32_t)n + 4, 0);
+    for (int i = 0; i < 4; i++) (*out)[i] = (uint8_t)(n >> (8 * i));
+    memcpy(*out + 4, bytes, n);
+    return 1;
+}
+
+// Only LOAD_LOCAL copies a payload; never export provider diagnostics. 1 = exists, 0 = explicitly absent, -1 = unavailable.
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <Security/Security.h>
 
 // The caller has disabled Keychain UI. Only update an unambiguous match.
-static int save_keychain(void *lib, const char *service, const char *account,
-                         const char *key, void (*release)(const void *)) {
+static int access_keychain(int replace, void *lib, const char *service, const char *account,
+                         const char *key, void (*release)(const void *), moonbit_bytes_t *out) {
     OSStatus (*search)(CFTypeRef, SecItemClass, const SecKeychainAttributeList *,
                        SecKeychainSearchRef *) = dlsym(lib, "SecKeychainSearchCreateFromAttributes");
     OSStatus (*next)(SecKeychainSearchRef, SecKeychainItemRef *) =
@@ -34,10 +42,27 @@ static int save_keychain(void *lib, const char *service, const char *account,
     if (search(NULL, kSecGenericPasswordItemClass, &query, &cursor) == 0) {
         OSStatus status = next(cursor, &item);
         if (status == errSecItemNotFound) {
-            if (!add(NULL, fields[0].length, service, fields[1].length, account,
+            if (out) result = 0;
+            else if (!add(NULL, fields[0].length, service, fields[1].length, account,
                      (UInt32)strlen(key), key, NULL)) result = 1;
         } else if (!status && item && next(cursor, &duplicate) == errSecItemNotFound) {
-            if (!modify(item, NULL, (UInt32)strlen(key), key)) result = 1;
+            if (out) {
+                OSStatus (*copy)(SecKeychainItemRef, const SecKeychainAttributeInfo *,
+                                 SecItemClass *, SecKeychainAttributeList **, UInt32 *, void **) =
+                    dlsym(lib, "SecKeychainItemCopyAttributesAndData");
+                OSStatus (*drop)(SecKeychainAttributeList *, void *) =
+                    dlsym(lib, "SecKeychainItemFreeAttributesAndData");
+                UInt32 size = 0;
+                void *data = NULL;
+                if (copy && drop && !copy(item, NULL, NULL, NULL, &size, &data)) {
+                    result = copy_blob(out, data, size);
+                    if (data) {
+                        volatile unsigned char *p = data;
+                        for (UInt32 i = 0; i < size; i++) p[i] = 0;
+                        if (drop(NULL, data)) result = -1;
+                    }
+                }
+            } else if (replace && !modify(item, NULL, (UInt32)strlen(key), key)) result = 1;
         }
     }
     if (duplicate) release(duplicate);
@@ -46,7 +71,7 @@ static int save_keychain(void *lib, const char *service, const char *account,
     return result;
 }
 
-static int credential(const char *service, const char *account, CredentialOp action, const char *key) {
+static int credential(const char *service, const char *account, CredentialOp action, const char *key, moonbit_bytes_t *out) {
     void *security = dlopen("/System/Library/Frameworks/Security.framework/Security",
                             RTLD_NOW | RTLD_LOCAL);
     if (!security) return -1;
@@ -64,8 +89,8 @@ static int credential(const char *service, const char *account, CredentialOp act
     uint8_t previous;
     int result = -1;
     if (get_ui && set_ui && find && !get_ui(&previous) && !set_ui(0)) {
-        if (action == SAVE_LOCAL) {
-            result = save_keychain(security, service, account, key, release);
+        if (action == SAVE_LOCAL || action == CREATE_LOCAL || action == LOAD_LOCAL) {
+            result = access_keychain(action == SAVE_LOCAL, security, service, account, key, release, out);
             if (set_ui(previous)) result = -1;
             dlclose(security);
             return result;
@@ -97,7 +122,7 @@ static int credential(const char *service, const char *account, CredentialOp act
 #include <windows.h>
 #include <wincred.h>
 
-static int credential(const char *service, const char *account, CredentialOp action, const char *key) {
+static int credential(const char *service, const char *account, CredentialOp action, const char *key, moonbit_bytes_t *out) {
     // Both components are ASCII and the encoded account contains no slash.
     WCHAR target[600];
     size_t a = strlen(service), b = strlen(account);
@@ -108,7 +133,11 @@ static int credential(const char *service, const char *account, CredentialOp act
 
     HMODULE dll = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!dll) return -1;
-    if (action == SAVE_LOCAL) {
+    if (action == SAVE_LOCAL || action == CREATE_LOCAL) {
+        if (action == CREATE_LOCAL && credential(service, account, INSPECT_LOCAL, NULL, NULL) != 0) {
+            FreeLibrary(dll);
+            return -1;
+        }
         BOOL (WINAPI *save)(PCREDENTIALW, DWORD) =
             (void *)GetProcAddress(dll, "CredWriteW");
         CREDENTIALW entry = {0};
@@ -137,11 +166,15 @@ static int credential(const char *service, const char *account, CredentialOp act
     if (read_entry && release) {
         PCREDENTIALW entry = NULL;
         if (read_entry(target, CRED_TYPE_GENERIC, 0, &entry)) {
-            // CredReadW always includes the blob. Never copy it out.
+            result = 1;
+            if (out) {
+                result = entry->Type == CRED_TYPE_GENERIC && entry->TargetName &&
+                         !wcscmp(entry->TargetName, target)
+                    ? copy_blob(out, entry->CredentialBlob, entry->CredentialBlobSize) : -1;
+            }
             if (entry->CredentialBlob)
                 SecureZeroMemory(entry->CredentialBlob, entry->CredentialBlobSize);
             release(entry);
-            result = 1;
         } else if (GetLastError() == ERROR_NOT_FOUND) {
             result = 0;
         }
@@ -155,10 +188,10 @@ static int credential(const char *service, const char *account, CredentialOp act
 
 // Use the item API rather than a convenience store that may unlock a
 // collection or pick a different item. No prompt or unlock flags.
-static int save_secret(void *lib, void *schema, const char *service,
+static int access_secret(int replace, void *lib, void *schema, const char *service,
                        const char *account, const char *key,
                        void (*free_list)(void *, void (*)(void *)),
-                       void (*release)(void *), void (*free_error)(void *)) {
+                       void (*release)(void *), void (*free_error)(void *), moonbit_bytes_t *out) {
     typedef struct Node { void *data; struct Node *next, *prev; } Node;
     void *(*attributes)(void *, ...) = dlsym(lib, "secret_attributes_build");
     void (*free_attrs)(void *) = dlsym(lib, "g_hash_table_unref");
@@ -189,10 +222,25 @@ static int save_secret(void *lib, void *schema, const char *service,
     // SECRET_SEARCH_ALL, without SECRET_SEARCH_UNLOCK or LOAD_SECRETS.
     matches = search(bus, schema, attrs, 1 << 1, NULL, &err);
     if (err || (matches && matches->next)) goto done;
+    if (out) {
+        if (!matches) { result = 0; goto done; }
+        int (*load)(void *, void *, void **) = dlsym(lib, "secret_item_load_secret_sync");
+        void *(*get)(void *) = dlsym(lib, "secret_item_get_secret");
+        const char *(*bytes)(void *, size_t *) = dlsym(lib, "secret_value_get");
+        if (!load || !get || !bytes || item_locked(matches->data) ||
+            !load(matches->data, NULL, &err) || err) goto done;
+        value = get(matches->data);
+        if (value) {
+            size_t len = 0;
+            const char *data = bytes(value, &len);
+            result = copy_blob(out, data, len);
+        }
+        goto done;
+    }
     value = value_new(key, -1, "text/plain");
     if (!value) goto done;
     if (matches) {
-        if (!item_locked(matches->data) && set(matches->data, value, NULL, &err) && !err)
+        if (replace && !item_locked(matches->data) && set(matches->data, value, NULL, &err) && !err)
             result = 1;
     } else {
         collection = get_default(bus, "default", 0, NULL, &err);
@@ -224,7 +272,7 @@ done:
     return result;
 }
 
-static int credential(const char *service, const char *account, CredentialOp action, const char *key) {
+static int credential(const char *service, const char *account, CredentialOp action, const char *key, moonbit_bytes_t *out) {
     // libsecret is optional. Keep the module loaded for GLib's registered
     // types. Search metadata only: no UNLOCK or LOAD_SECRETS flags.
     static void *lib;
@@ -241,9 +289,9 @@ static int credential(const char *service, const char *account, CredentialOp act
         return -1;
     void *schema = schema_new("org.zotctl.Local", 0, "service", 0, "account", 0, NULL);
     if (!schema) return -1;
-    if (action == SAVE_LOCAL) {
-        int result = save_secret(lib, schema, service, account, key,
-                                 free_list, free_object, free_error);
+    if (action == SAVE_LOCAL || action == CREATE_LOCAL || action == LOAD_LOCAL) {
+        int result = access_secret(action == SAVE_LOCAL, lib, schema, service, account, key,
+                                 free_list, free_object, free_error, out);
         unref(schema);
         return result;
     }
@@ -273,7 +321,7 @@ static int credential(const char *service, const char *account, CredentialOp act
     return result;
 }
 #else
-static int credential(const char *service, const char *account, CredentialOp action, const char *key) { return -1; }
+static int credential(const char *service, const char *account, CredentialOp action, const char *key, moonbit_bytes_t *out) { return -1; }
 #endif
 
 #ifndef _WIN32
@@ -290,18 +338,27 @@ MOONBIT_FFI_EXPORT int32_t zotctl_terminal_pair(void) {
 #endif
 }
 
+MOONBIT_FFI_EXPORT moonbit_bytes_t zotctl_credential_load(moonbit_bytes_t service,
+                                                          moonbit_bytes_t account) {
+    moonbit_bytes_t out = NULL;
+    int result = credential((const char *)service, (const char *)account, LOAD_LOCAL, NULL, &out);
+    if (result == 1 && out) return out;
+    if (out) moonbit_decref(out);
+    return moonbit_make_bytes(result == 0 ? 0 : 1, 0);
+}
+
 MOONBIT_FFI_EXPORT int32_t zotctl_credential_status(moonbit_bytes_t service,
                                                   moonbit_bytes_t account) {
-    return credential((const char *)service, (const char *)account, INSPECT_LOCAL, NULL);
+    return credential((const char *)service, (const char *)account, INSPECT_LOCAL, NULL, NULL);
 }
 
 MOONBIT_FFI_EXPORT int32_t zotctl_credential_clear(moonbit_bytes_t service,
                                                  moonbit_bytes_t account) {
-    return credential((const char *)service, (const char *)account, CLEAR_LOCAL, NULL);
+    return credential((const char *)service, (const char *)account, CLEAR_LOCAL, NULL, NULL);
 }
 
 MOONBIT_FFI_EXPORT int32_t zotctl_credential_save(moonbit_bytes_t service,
                                                 moonbit_bytes_t account,
-                                                moonbit_bytes_t key) {
-    return credential((const char *)service, (const char *)account, SAVE_LOCAL, (const char *)key);
+                                                moonbit_bytes_t key, int32_t replace) {
+    return credential((const char *)service, (const char *)account, replace ? SAVE_LOCAL : CREATE_LOCAL, (const char *)key, NULL);
 }

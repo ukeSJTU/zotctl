@@ -6,7 +6,7 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` to read one personal library item. Only the `auth` commands access the system credential store.
+not require Zotero. Use `item get` to read one personal library item. Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
 
@@ -166,10 +166,28 @@ notes. Use `--format text` or `--format html` to override the default:
 files ending in `.html` or `.htm` are treated as trusted HTML, everything
 else as text. HTML is **not sanitized**.
 
-The command requires `--dry-run` and works only in the personal library.
-It never requests authorization or writes. Check the target again before
-submitting. JSON reports `meta.dry_run`, the intended `data.after`, and
-the observed `data.parent_version` (null for standalone notes).
+With `--dry-run`, the command never requests permission or writes. JSON
+reports `meta.dry_run`, the intended `data.after`, and the observed
+`data.parent_version` (null for standalone notes).
+
+**Omitting --dry-run writes immediately** to the personal library, without
+a confirmation question. Check the target first. Use only a trusted
+local endpoint: an instance ID selects a saved grant, not an authenticated
+server. The command rechecks the target before sending one note.
+
+- A usable saved grant takes priority (`restored`). Otherwise Zotctl can
+  request permission only with terminal stdin and stderr and without
+  `--non-interactive`. A pipe needs a saved grant.
+- New permission can be `single_use`, `saved`, or `unavailable` for reuse.
+  Automatic saving requires an explicitly absent entry on both checks;
+  a concurrent change between the last check and save is not excluded.
+  Use `auth request` explicitly to replace a stale grant.
+- Success returns the new key, object version, parent (or null) and
+  `meta.storage`. This is a submission report, not an independent read-back.
+  For example, inspect the new key with `zotctl item get ABCD2345`.
+- No write is retried. On `WRITE_UNKNOWN` (exit 5), inspect the response
+  keys, candidates and scan completeness in `error.details`. Check Zotero
+  before trying again, even after an individual item failure.
 
 ## Submit one note with the SDK
 

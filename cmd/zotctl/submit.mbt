@@ -1,0 +1,156 @@
+///|
+#borrow(service, account)
+extern "c" fn credential_load(service : Bytes, account : Bytes) -> Bytes = "zotctl_credential_load"
+
+///|
+// Absence is encoded by an empty result. Any malformed nonempty
+// response must not authorize replacing a credential.
+fn stored_payload(raw : Bytes) -> Bytes {
+  guard raw.length() > 4 &&
+    raw[0].to_int() +
+    raw[1].to_int() * 256 +
+    raw[2].to_int() * 65536 +
+    raw[3].to_int() * 16777216 ==
+    raw.length() - 4 else {
+    return b""
+  }
+  raw[4:].to_owned()
+}
+
+///|
+async fn submit_note(
+  client : @sdk.Client,
+  plan : @sdk.CreatePreview,
+  draft : @sdk.NewItem,
+  options : @clap.ArgMatches,
+) -> Unit {
+  let json = options.get_flag("json")
+  let mut missing = false
+  let saved = client.restore_saved(
+    @credential.reader(id => {
+      guard account_for(id) is Some(account) else { return b"" }
+      let raw = credential_load(service, account)
+      missing = raw.is_empty()
+      stored_payload(raw)
+    }),
+  )
+  let (grant, storage) = match saved {
+    Some(g) => (g, "restored")
+    None => {
+      if options.get_flag("non-interactive") || terminal_pair() != 1 {
+        return report(json, "AUTH_REQUIRED", "Write authorization required", 3)
+      }
+      let g = client.authorize("Zotctl") catch {
+        @sdk.ClientError(f) => return report_failure(json, f)
+        e => raise e
+      }
+      let state = if !g.remember {
+        "single_use"
+      } else if missing &&
+        g.store_remembered(
+          @credential.writer((id, key) => {
+            guard account_for(id) is Some(account) else { return false }
+            credential_status(service, account) == 0 &&
+            credential_save(service, account, key, CREATE_ONLY) == 1
+          }),
+        ) {
+        "saved"
+      } else {
+        "unavailable"
+      }
+      (g, state)
+    }
+  }
+  let op = client.personal_library().items().create(draft)
+  let result = op.submit(grant) catch {
+    @sdk.ClientError(f) => return report_failure(json, f, storage~)
+    e => raise e
+  }
+  let (key, version) = match result {
+    Created(k, v) => (k, v)
+    Failed(n) => {
+      let (code, exit) = match n {
+        401 => ("AUTH_REQUIRED", 3)
+        403 => ("READ_ONLY", 3)
+        404 => ("ITEM_NOT_FOUND", 1)
+        412 => ("VERSION_CONFLICT", 4)
+        _ => ("HTTP_ERROR", 1)
+      }
+      return report(
+        json,
+        code,
+        "Note creation reported failure (\{n}); check before retrying",
+        exit,
+        status=200,
+        details={ "index": 0, "item_code": Json::number(n.to_double()) },
+        storage~,
+      )
+    }
+    Rejected(f) => return report_failure(json, f, storage~)
+    Unknown(u) => {
+      let (reason, _, _) = failure_label(u.failure)
+      let details : Map[String, Json] = {
+        "operation": Json::string(u.failure.operation),
+        "index": 0,
+        "library": "personal",
+        "server_id": Json::string(u.server_id.0),
+        "parent": match u.parent {
+          None => null
+          Some(k) => Json::string(k.0)
+        },
+        "parent_version": match u.parent_version {
+          None => null
+          Some(v) => Json::number(v.0.to_double(), repr=v.0.to_string())
+        },
+        "response_keys": Json::array(
+          u.response_keys.map(k => Json::string(k.0)),
+        ),
+        "candidates": Json::array(u.candidates.map(k => Json::string(k.0))),
+        "checked_complete": Json::boolean(u.checked_complete),
+        "reason": Json::string(reason),
+      }
+      let msg = "Write unknown; do not retry blindly"
+      return report(
+        json,
+        "WRITE_UNKNOWN",
+        if json {
+          msg
+        } else {
+          msg + ": " + terminal_json(Json::object(details))
+        },
+        5,
+        details~,
+        storage~,
+        status?=u.failure.http_status,
+        delay?=u.failure.retry_after_seconds,
+      )
+    }
+  }
+  if !json {
+    let target = match plan.parent {
+      None => "standalone"
+      Some(k) => "parent " + k.0
+    }
+    return @stdio.stdout.text.write(
+      "Created note \{key.0} version \{version.0} (\{target}); credential: \{storage}\n",
+    )
+  }
+  let parent : Json = match plan.parent {
+    None => null
+    Some(k) => Json::string(k.0)
+  }
+  let doc : Json = {
+    "data": {
+      "key": key.0,
+      "parent": parent,
+      "version": Json::number(version.0.to_double(), repr=version.0.to_string()),
+    },
+    "meta": {
+      "schema_version": 1,
+      "library": "personal",
+      "server_id": plan.server_id.0,
+      "storage": storage,
+    },
+  }
+  @stdio.stdout.text.write(doc.stringify() + "\n")
+}

@@ -163,22 +163,36 @@ async fn[T] report(
   status? : Int32,
   delay? : BigInt,
   key? : String,
+  details~ : Map[String, Json] = {},
+  storage? : String,
 ) -> T {
   let fields : Map[String, Json] = { "code": code, "message": message }
   if status is Some(n) {
     fields["http_status"] = Json::number(n.to_double())
   }
   if key is Some(k) {
-    fields["details"] = { "library": "personal", "key": k }
+    details["library"] = "personal"
+    details["key"] = Json::string(k)
   }
   if delay is Some(n) {
-    fields["details"] = {
-      "retry_after_seconds": Json::number(n.to_double(), repr=n.to_string()),
-    }
+    details["retry_after_seconds"] = Json::number(
+      n.to_double(),
+      repr=n.to_string(),
+    )
+  }
+  if storage is Some(state) {
+    details["storage"] = Json::string(state)
+  }
+  if !details.is_empty() {
+    fields["details"] = Json::object(details)
   }
   let doc : Json = {
     "error": Json::object(fields),
     "meta": { "schema_version": 1 },
+  }
+  let message = match storage {
+    Some(state) => message + "; credential: " + state
+    None => message
   }
   @stdio.stderr.text.write(
     (if json {
@@ -234,23 +248,9 @@ async fn report_failure(
   json : Bool,
   f : @sdk.Failure,
   include_code_and_status~ : Bool = false,
+  storage? : String,
 ) -> Unit {
-  let (code, message, exit) = match f.reason {
-    InputError => ("INVALID_INPUT", "Invalid input", 2)
-    InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
-    NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
-    Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
-    Timeout => ("TIMEOUT", "Zotero request timed out", 1)
-    ApiDisabled =>
-      ("API_DISABLED", "Enable the local API in Zotero settings", 1)
-    ReadOnly => ("READ_ONLY", "Library is read-only", 3)
-    AuthDenied => ("AUTH_DENIED", "Authorization denied", 3)
-    AuthRequired => ("AUTH_REQUIRED", "Authorization required", 3)
-    UnsupportedVersion =>
-      ("UNSUPPORTED_VERSION", "Expected Zotero 10 and Local API v3", 1)
-    InvalidResponse => ("INVALID_RESPONSE", "Invalid Zotero response", 1)
-    _ => ("HTTP_ERROR", "Local API request failed", 1)
-  }
+  let (code, message, exit) = failure_label(f)
   let message = if include_code_and_status {
     let suffix = match f.http_status {
       Some(status) => " (HTTP \{status})"
@@ -268,7 +268,28 @@ async fn report_failure(
     key?=if f.reason is NotFound { f.item_key.map(k => k.0) } else { None },
     status?=f.http_status,
     delay?=f.retry_after_seconds,
+    storage?,
   )
+}
+
+///|
+fn failure_label(f : @sdk.Failure) -> (String, String, Int32) {
+  match f.reason {
+    InputError => ("INVALID_INPUT", "Invalid input", 2)
+    InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
+    NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
+    Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
+    Timeout => ("TIMEOUT", "Zotero request timed out", 1)
+    ApiDisabled =>
+      ("API_DISABLED", "Enable the local API in Zotero settings", 1)
+    ReadOnly => ("READ_ONLY", "Library is read-only", 3)
+    AuthDenied => ("AUTH_DENIED", "Authorization denied", 3)
+    AuthRequired => ("AUTH_REQUIRED", "Authorization required", 3)
+    UnsupportedVersion =>
+      ("UNSUPPORTED_VERSION", "Expected Zotero 10 and Local API v3", 1)
+    InvalidResponse => ("INVALID_RESPONSE", "Invalid Zotero response", 1)
+    _ => ("HTTP_ERROR", "Local API request failed", 1)
+  }
 }
 
 ///|
@@ -363,7 +384,7 @@ async fn main {
       if e.use_stderr() {
         if is_note_command(args) {
           @stdio.stderr.text.write(
-            "Usage: zotctl note create --dry-run (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
+            "Usage: zotctl note create [--dry-run] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
           )
         } else {
           @stdio.stderr.text.write(e.message())
@@ -461,7 +482,7 @@ async fn run_status(options : @clap.ArgMatches, action : StatusAction) -> Unit {
 ///|
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
-    Some(("note", note)) => run_note_preview(note.subcommand().unwrap().1)
+    Some(("note", note)) => run_note(note.subcommand().unwrap().1)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()
