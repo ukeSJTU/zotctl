@@ -82,13 +82,7 @@ pub async fn Client::list_groups(
   })
   reply.require_collection_success(LIST_GROUPS)
   let invalid = diagnostic(InvalidResponse, operation=LIST_GROUPS, status=200)
-  let body = @json.parse(
-    @utf8.decode(reply.body),
-    preserve_number_repr=true,
-    reject_duplicate_keys=true,
-  ) catch {
-    _ => raise invalid
-  }
+  let body = parse_group_json(reply.body) catch { _ => raise invalid }
   guard reply.headers.get("Total-Results") is Some(value) &&
     decimal(value) is Some(total) &&
     body is Array(rows) else {
@@ -110,6 +104,15 @@ pub async fn Client::list_groups(
     None
   }
   { entries, total, start, limit, next_start, }
+}
+
+///|
+fn parse_group_json(body : Bytes) -> Json raise {
+  @json.parse(
+    @utf8.decode(body),
+    preserve_number_repr=true,
+    reject_duplicate_keys=true,
+  )
 }
 
 ///|
@@ -137,4 +140,45 @@ fn decode_group(raw : Json, server_id : ServerId) -> Group raise {
     fail("inconsistent group")
   }
   { server_id, id, version: GroupMetadataVersion(version), name, raw, }
+}
+
+///|
+const GET_GROUP = "groups.get"
+
+///|
+/// Read one local group's metadata by ID on Zotero 10 / API v3.
+/// A `GroupId` has no source; use it with the client for the intended instance.
+/// The sync version is not a library version or write condition. This read
+/// does not establish permissions. HTTP 404 is `HttpError`, not `NotFound`;
+/// without a response instance header, 404 proves neither source nor absence.
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let id = @zotctl.GroupId::parse("9007199254740993")
+///   let read : async () -> @zotctl.Group = () => client.get_group(id)
+///   ignore(read)
+/// }
+/// ```
+pub async fn Client::get_group(self : Client, id : GroupId) -> Group {
+  let (server_id, headers) = self.bound_headers()
+  let reply = self.read({
+    url: self.url + "users/0/groups/\{id.0}",
+    operation: GET_GROUP,
+    headers,
+    require_instance_on_success: false,
+  })
+  reply.require_collection_success(GET_GROUP)
+  try {
+    let group = decode_group(parse_group_json(reply.body), server_id)
+    guard group.id.0 == id.0 else { fail("group ID mismatch") }
+    guard reply.headers.get("Last-Modified-Version") is Some(version) &&
+      digits(version) &&
+      @string.parse_int64(version, radix=10) == group.version.0 else {
+      fail("group version mismatch")
+    }
+    group
+  } catch {
+    _ => raise diagnostic(InvalidResponse, operation=GET_GROUP, status=200)
+  }
 }

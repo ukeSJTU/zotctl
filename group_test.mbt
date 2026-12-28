@@ -28,8 +28,12 @@ async fn with_groups(
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (@zotctl.Client, Array[@http.RequestHeader]) -> Unit,
   root~ : Int32 = 200,
+  server? : @http.Server,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = match server {
+    Some(server) => server
+    None => @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  }
   let requests = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {

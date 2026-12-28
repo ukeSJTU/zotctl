@@ -535,8 +535,28 @@ synced group metadata only: it is not a library version, does not indicate
 access permissions, and cannot be used as a write condition. Group listing has
 no `since` filter or conditional-read variant.
 
+When you already know a group ID, use `Client::get_group` with an ID parsed
+from text or taken from a list entry. It reads one group directly without
+scanning pages. A `GroupId` does not carry its source, so use a client bound
+to the intended Zotero instance.
+
+```moonbit
+async fn read_group(client : @sdk.Client) -> @sdk.Group {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  client.get_group(id)
+}
+```
+
+The detail response must match the requested ID and report the same sync
+metadata version in its JSON and `Last-Modified-Version` header. As with
+listing, this is not a library version, a write condition, or proof of
+permissions. A detectable instance mismatch is `InstanceChanged`; otherwise
+HTTP 404 is `HttpError` with status 404, not `NotFound`. A 404 without a
+response instance header proves neither which instance answered nor that the
+group is absent from the intended instance.
+
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-against its synthetic loopback service from this checkout:
+for both list and detail against its synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

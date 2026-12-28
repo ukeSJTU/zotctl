@@ -93,6 +93,10 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       if e is ClientError(_) {
         raise e
       }
+      // The HTTP parser did not return a response header, so no status is known.
+      if req.operation == GET_GROUP && status is None && e is @utf8.Malformed::_ {
+        raise diagnostic(InvalidResponse, operation=req.operation)
+      }
       raise diagnostic(transport_reason(e), status?, operation=req.operation)
     }
   }
@@ -264,7 +268,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
         }
         if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
           (
-            req.require_instance_on_success &&
+            (req.require_instance_on_success || req.operation == GET_GROUP) &&
             e is ClientError({ reason: InvalidResponse, .. })
           ) {
           raise e
