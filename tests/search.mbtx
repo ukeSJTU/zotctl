@@ -34,9 +34,10 @@ fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
 }
 
 ///|
-async fn search(
+async fn run_items_cli(
   args : Array[String],
   failure~ : Int32 = 0,
+  list~ : Bool = false,
   ancestor_status~ : Int32 = 404,
   missing~ : Bool = false,
   changed~ : Bool = false,
@@ -59,7 +60,7 @@ async fn search(
         }
         if req.path == "/api/" {
           conn.send_response(200, "Root", extra_headers=service_headers())
-        } else if req.path.contains("items/") {
+        } else if !list && req.path.contains("items/") {
           conn.send_response(ancestor_status, "Test")
         } else {
           let first = req.path.contains("start=0")
@@ -119,7 +120,17 @@ async fn search(
                 "DOI": "10.1/second",
               },
             }
-            let body : Json = if first { [note, file] } else { [b, a] }
+            let body : Json = if req.path.contains("start=9&") {
+              []
+            } else if first {
+              if req.path.contains("/top?") {
+                [a, file]
+              } else {
+                [note, file]
+              }
+            } else {
+              [b, a]
+            }
             conn.text.write(body.stringify())
           }
         }
@@ -128,7 +139,16 @@ async fn search(
     }
     result = Some(
       cli(
-        ["search", "--base-url", "http://\{server.local_addr()}/api/", ..args],
+        [
+          ..if list {
+            ["item", "list"]
+          } else {
+            ["search"]
+          },
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+          ..args,
+        ],
       ),
     )
   }
@@ -137,7 +157,7 @@ async fn search(
 
 ///|
 async test "search JSON contains final page and sources" {
-  let (r, paths) = search([
+  let (r, paths) = run_items_cli([
     "C++", "--author", "Smith", "--year", "2024", "--limit", "1", "--json",
   ])
   assert_eq(r.stderr_text(), "")
@@ -171,7 +191,7 @@ async test "search JSON contains final page and sources" {
 
 ///|
 async test "all matches and explicit offsets, with changes" {
-  let (all, paths) = search(
+  let (all, paths) = run_items_cli(
     [
       "topic", "--all", "--fulltext", "--include-children", "--sort", "title", "--direction",
       "desc", "--json",
@@ -200,7 +220,7 @@ async test "all matches and explicit offsets, with changes" {
       ..
     },
   )
-  let (second, _) = search(["--start", "1", "--limit", "1", "--json"])
+  let (second, _) = run_items_cli(["--start", "1", "--limit", "1", "--json"])
   assert_true(
     @json.parse(second.stdout_text())
     is {
@@ -209,7 +229,7 @@ async test "all matches and explicit offsets, with changes" {
       ..
     },
   )
-  let (empty, _) = search(["--year", "1999", "--json"])
+  let (empty, _) = run_items_cli(["--year", "1999", "--json"])
   assert_true(
     @json.parse(empty.stdout_text())
     is { "data": [], "meta": { "total": 0, "server_id": "fixture-01", .. }, .. },
@@ -256,7 +276,7 @@ async test "bad search arguments do not contact Zotero" {
       ["--all", "--limit", "1"],
       ["--all", "--start", "0"],
     ] {
-    let (r, paths) = search(["SENSITIVE", "--verbose", "--json", ..args])
+    let (r, paths) = run_items_cli(["SENSITIVE", "--verbose", "--json", ..args])
     assert_eq(paths, [])
     check_error(r, "INVALID_INPUT", 2, None)
   }
@@ -271,11 +291,11 @@ async test "no partial output for failed scans or ancestor lookups" {
       (304, "INVALID_RESPONSE"),
       (412, "INSTANCE_CHANGED"),
     ] {
-    let (r, paths) = search(args, failure=status)
+    let (r, paths) = run_items_cli(args, failure=status)
     assert_eq(paths.length(), 3)
     check_error(r, code, if status == 412 { 4 } else { 1 }, Some(status))
   }
-  let (missing, _) = search(args, missing=true)
+  let (missing, _) = run_items_cli(args, missing=true)
   check_error(missing, "ITEM_NOT_FOUND", 1, Some(404))
   assert_true(
     @json.parse(missing.stderr_text())
@@ -291,7 +311,7 @@ async test "no partial output for failed scans or ancestor lookups" {
 
 ///|
 async test "table shows bibliography fields without terminal control injection" {
-  let (r, _) = search(["--all"], changed=true)
+  let (r, _) = run_items_cli(["--all"], changed=true)
   assert_eq(r.exit_code, 0)
   assert_true(r.stderr_text().contains("LIBRARY_CHANGED"))
   let output = r.stdout_text()
@@ -307,7 +327,7 @@ async test "table shows bibliography fields without terminal control injection" 
 
 ///|
 async test "child rows show titles or explicit missing fields" {
-  let (r, _) = search(["--include-children"])
+  let (r, _) = run_items_cli(["--include-children"])
   assert_eq(r.exit_code, 0)
   let out = r.stdout_text()
   assert_true(out.contains("Document.pdf"))
@@ -321,7 +341,7 @@ async test "ancestor failures retain HTTP stage and never leak partial results" 
       (304, "INVALID_RESPONSE", 1),
       (412, "INSTANCE_CHANGED", 4),
     ] {
-    let (r, paths) = search(
+    let (r, paths) = run_items_cli(
       ["--json", "--verbose"],
       missing=true,
       ancestor_status=status,
@@ -333,9 +353,124 @@ async test "ancestor failures retain HTTP stage and never leak partial results" 
 
 ///|
 async test "end of options preserves positional usage errors" {
-  let (r, paths) = search(["--json", "--", "--limit", "-2"])
+  let (r, paths) = run_items_cli(["--json", "--", "--limit", "-2"])
   assert_eq(r.exit_code, 2)
   assert_eq(r.stdout_text(), "")
   assert_true(r.stderr_text().contains("Usage:"))
   assert_true(paths.is_empty())
+}
+
+///|
+async test "Z023 top list returns raw protocol metadata and mixed types" {
+  let (r, paths) = run_items_cli(
+    [
+      "--top", "--keyword", "C++", "--since", "4294967296", "--json", "--sort", "title",
+      "--direction", "desc", "--limit", "3",
+    ],
+    list=true,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_eq(paths.length(), 2)
+  for
+    field in [
+      "items/top?", "start=0", "limit=3", "q=C%2B%2B", "sort=title", "direction=desc",
+      "since=4294967296",
+    ] {
+    assert_true(paths[1].contains(field))
+  }
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [{ "key": "ABCD2345", .. }, { "key": "FILE2222", .. }],
+      "meta": {
+        "total": 4,
+        "start": 0,
+        "limit": 3,
+        "next_start": 2,
+        "library": "personal",
+        "library_version": 9,
+        "server_id": "fixture-01",
+        "sources": Object(s),
+        "warnings": [],
+        ..
+      },
+      ..
+    } &&
+    s.is_empty(),
+  )
+}
+
+///|
+async test "Z017 list table shows item type and version, warns only on stderr" {
+  let (r, _) = run_items_cli(["--all"], list=true, changed=true)
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "LIBRARY_CHANGED\n")
+  let out = r.stdout_text()
+  for
+    field in [
+      "personal", "NATE2222", "Type", "Version", "attachment", "(missing)", "Document.pdf",
+      "A B",
+    ] {
+    assert_true(out.contains(field))
+  }
+  assert_false(out.contains("\u001b") || out.contains("LIBRARY_CHANGED"))
+}
+
+///|
+async test "Z017 list rejects invalid flags before discovery" {
+  for
+    args in [
+      ["--since", "-1"],
+      ["--since", "9223372036854775808"],
+      ["--all", "--limit", "20"],
+      ["--sort", "bad"],
+      ["--start", "-1"],
+      ["--limit", "0"],
+    ] {
+    let (r, paths) = run_items_cli(["--json", ..args], list=true)
+    check_error(r, "INVALID_INPUT", 2, None)
+    assert_true(paths.is_empty())
+  }
+}
+
+///|
+async test "Z017 list all exposes change metadata but never partial output on failure" {
+  let (ok, _) = run_items_cli(["--all", "--json"], list=true, changed=true)
+  assert_eq(ok.stderr_text(), "")
+  assert_true(
+    @json.parse(ok.stdout_text())
+    is {
+      "meta": { "total": 4, "limit": Null, "warnings": ["LIBRARY_CHANGED"], .. },
+      ..
+    },
+  )
+  for
+    (failure, code, exit) in [
+      (304, "INVALID_RESPONSE", 1),
+      (404, "HTTP_ERROR", 1),
+      (412, "INSTANCE_CHANGED", 4),
+    ] {
+    let (r, _) = run_items_cli(
+      ["--json", "--all", "--keyword", "SECRET_QUERY", "--verbose"],
+      list=true,
+      failure~,
+    )
+    check_error(r, code, exit, Some(failure))
+    assert_false(r.stderr_text().contains("SECRET_QUERY"))
+  }
+}
+
+///|
+async test "Z017 item list beyond last page returns JSON empty array" {
+  let (r, _) = run_items_cli(["--start", "9", "--json"], list=true)
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [],
+      "meta": { "total": 4, "start": 9, "next_start": Null, .. },
+      ..
+    },
+  )
 }

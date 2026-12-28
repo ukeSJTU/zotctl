@@ -1,0 +1,304 @@
+///|
+fn decode_page(
+  path : String,
+  reply : Reply,
+  id : ServerId,
+  offset : Int32,
+  size : Int32,
+  operation : String,
+) -> Page[Item] raise ClientError {
+  guard reply.status == 200 else {
+    let reason = match reply.status {
+      304 => InvalidResponse
+      412 => InstanceChanged
+      401 => AuthRequired
+      501 => UnsupportedVersion
+      _ => HttpError
+    }
+    raise diagnostic(reason, operation~, status=reply.status)
+  }
+  let (total, library_version, values) = try {
+    guard reply.headers.get("Total-Results") is Some(n) &&
+      decimal(n) is Some(total) &&
+      reply.headers.get("Last-Modified-Version") is Some(v) &&
+      digits(v) &&
+      @json.parse(
+        @utf8.decode(reply.body),
+        preserve_number_repr=true,
+        reject_duplicate_keys=true,
+      )
+      is Array(values) else {
+      fail("invalid page")
+    }
+    guard values.length() <= size &&
+      (if values.is_empty() {
+        offset >= total
+      } else {
+        values.length() <= total - offset
+      }) else {
+      fail("invalid page bounds")
+    }
+    (
+      total,
+      @string.parse_int64(v, radix=10),
+      values.map(raw => decode_item(raw, id)),
+    )
+  } catch {
+    _ => raise diagnostic(InvalidResponse, operation~, status=200)
+  }
+
+  for item in values {
+    ignore(item.parent_key(operation~))
+  }
+  let next = offset + values.length()
+  {
+    identity: Some(path),
+    entries: values,
+    total,
+    next_start: if next < total {
+      Some(next)
+    } else {
+      None
+    },
+    start: offset,
+    limit: Some(size),
+    server_id: id,
+    version: LibraryVersion(library_version),
+    sources: Map([]),
+    warnings: [],
+  }
+}
+
+///|
+fn ItemQuery::path(
+  self : ItemQuery,
+  top : Bool,
+  start : Int32,
+  limit : Int32,
+  since : Int64?,
+) -> String {
+  let scope = if top { "items/top" } else { "items" }
+  let direction = self.direction.unwrap_or(
+    if self.sort.has_prefix("date") {
+      "desc"
+    } else {
+      "asc"
+    },
+  )
+  let base = "users/0/\{scope}?start=\{start}&limit=\{limit}&sort=\{self.sort}&direction=\{direction}"
+  let base = if since is Some(n) { base + "&since=\{n}" } else { base }
+  if self.keyword.is_empty() {
+    base
+  } else {
+    let mode = if self.fulltext { "everything" } else { "titleCreatorYear" }
+    base + "&q=\{percent_encode(self.keyword)}&qmode=\{mode}"
+  }
+}
+
+///|
+/// Read a server page, or traverse all pages without merging child items.
+/// `since` filters objects, not deletions. Check warnings after traversal.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let read : async () -> @zotctl.Page[@zotctl.Item] = () => {
+///     items.list(top=true, since=0L, limit=10)
+///   }
+///   ignore(read)
+/// }
+/// ```
+pub async fn Items::list(
+  self : Items,
+  start? : Int32,
+  limit? : Int32,
+  all~ : Bool = false,
+  top~ : Bool = false,
+  keyword~ : String = "",
+  sort~ : String = "dateModified",
+  direction? : String,
+  since? : Int64,
+) -> Page[Item] {
+  let query = ItemQuery::new(keyword~, sort~, direction?)
+  if all && (start is Some(_) || limit is Some(_)) {
+    raise diagnostic(InputError, operation="items.list")
+  }
+  let (start, limit) = (start.unwrap_or(0), limit.unwrap_or(20))
+  query.check_bounds(start, limit, since, "items.list")
+  if all {
+    let page = self.scan_pages(query, top, since, "items.list")
+    let entries = page.records.values().to_array()
+    return {
+      identity: None,
+      entries,
+      total: entries.length(),
+      start: 0,
+      limit: None,
+      next_start: None,
+      server_id: page.server_id,
+      version: page.version,
+      warnings: page.warnings,
+      sources: Map([]),
+    }
+  }
+  self.fetch_page(
+    query.path(top, start, limit, since),
+    start,
+    limit,
+    "items.list",
+  )
+}
+
+///|
+fn ItemQuery::check_bounds(
+  query : ItemQuery,
+  start : Int32,
+  limit : Int32,
+  since : Int64?,
+  operation : String,
+) -> Unit raise ClientError {
+  guard query.valid_sort() &&
+    start >= 0 &&
+    limit > 0 &&
+    since.unwrap_or(0L) >= 0L else {
+    raise diagnostic(InputError, operation~)
+  }
+}
+
+///|
+priv struct Scan {
+  records : Map[String, Item]
+  server_id : ServerId
+  version : LibraryVersion
+  warnings : Array[String]
+}
+
+///|
+async fn Items::scan_pages(
+  self : Items,
+  query : ItemQuery,
+  top : Bool,
+  since : Int64?,
+  operation : String,
+) -> Scan {
+  let records : Map[String, Item] = Map([])
+  let mut version = 0L
+  let mut changed = false
+  // Follow offsets, never URLs supplied in Link. Shrink the initial bound
+  // after deletions and do not chase concurrent additions indefinitely.
+  for offset = 0, size = 100, bound = 2147483647 {
+    let page = self.fetch_page(
+      query.path(top, offset, size, since),
+      offset,
+      size,
+      operation,
+    )
+    let (values, total, library_version) = (
+      page.entries,
+      page.total,
+      page.version.0,
+    )
+    if offset > 0 && version != library_version {
+      changed = true
+    }
+    version = library_version
+    for item in values {
+      if !records.contains(item.key.0) {
+        records[item.key.0] = item
+      }
+    }
+    let next = offset + values.length()
+    let end = if total < bound { total } else { bound }
+    if next >= end {
+      break
+    }
+    continue next, if end - next < 100 { end - next } else { 100 }, end
+  }
+
+  {
+    records,
+    server_id: self.0.instance.unwrap(),
+    version: LibraryVersion(version),
+    warnings: if changed {
+      ["LIBRARY_CHANGED"]
+    } else {
+      []
+    },
+  }
+}
+
+///|
+async fn Items::fetch_page(
+  self : Items,
+  path : String,
+  start : Int32,
+  limit : Int32,
+  operation : String,
+) -> Page[Item] {
+  match self.read_page(path, start, limit, None, operation) {
+    Modified(p) => p
+    NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
+  }
+}
+
+///|
+/// Revalidate a single page with its original options and a positive library version.
+/// A changed response can be empty; only a 304 returns NotModified.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let check : async (@zotctl.Page[@zotctl.Item]) -> @zotctl.ConditionalRead[
+///     @zotctl.Page[@zotctl.Item],
+///   ] = cached => items.list_if_modified(cached, top=true, since=0L, limit=10)
+///   ignore(check)
+/// }
+/// ```
+pub async fn Items::list_if_modified(
+  self : Items,
+  cached : Page[Item],
+  start~ : Int32 = 0,
+  limit~ : Int32 = 20,
+  top~ : Bool = false,
+  keyword~ : String = "",
+  sort~ : String = "dateModified",
+  direction? : String,
+  since? : Int64,
+) -> ConditionalRead[Page[Item]] {
+  let query = ItemQuery::new(keyword~, sort~, direction?)
+  query.check_bounds(start, limit, since, "items.list_if_modified")
+  self.read_page(
+    query.path(top, start, limit, since),
+    start,
+    limit,
+    Some(cached),
+    "items.list_if_modified",
+  )
+}
+
+///|
+async fn Items::read_page(
+  self : Items,
+  path : String,
+  start : Int32,
+  limit : Int32,
+  cached : Page[Item]?,
+  operation : String,
+) -> ConditionalRead[Page[Item]] {
+  if cached is Some(p) && (p.identity != Some(path) || p.version.0 <= 0L) {
+    raise diagnostic(InputError, operation~)
+  }
+  let client = self.0
+  let (id, headers) = client.bound_headers()
+  if cached is Some(p) {
+    guard id.0 == p.server_id.0 else {
+      raise diagnostic(InstanceChanged, operation~)
+    }
+    headers["If-Modified-Since-Version"] = p.version.0.to_string()
+  }
+  let reply = client.read({ url: client.url + path, operation, headers, })
+  if reply.status == 304 && cached is Some(_) {
+    return NotModified
+  }
+  Modified(decode_page(path, reply, id, start, limit, operation))
+}

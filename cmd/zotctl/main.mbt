@@ -27,6 +27,7 @@ fn command() -> @clap.Command {
     @clap.Command::new("item")
     .about("Inspect personal library items")
     .subcommand_required(true)
+    .subcommand(list_command())
     .subcommand(
       local_options(
         @clap.Command::new("get")
@@ -210,7 +211,7 @@ async fn main {
     if args[i - 1] == "--" {
       break
     }
-    if args[i - 1] is ("--timeout" | "--start" | "--limit") &&
+    if args[i - 1] is ("--timeout" | "--start" | "--limit" | "--since") &&
       args[i].strip_prefix("-") is Some(digits) &&
       decimal_digits(digits) {
       args[i - 1] = args[i - 1] + "=" + args[i]
@@ -231,7 +232,10 @@ async fn main {
   match matches.subcommand() {
     Some(("search", options)) => run_search(options)
     Some(("item", item)) => {
-      let (_, options) = item.subcommand().unwrap()
+      let (action, options) = item.subcommand().unwrap()
+      if action == "list" {
+        return run_list(options)
+      }
       let json = options.get_flag("json")
       let key = @sdk.ItemKey::parse(options.get_one("key").unwrap()) catch {
         _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)

@@ -6,6 +6,7 @@ pub struct LibraryVersion(Int64)
 
 ///|
 pub struct Page[T] {
+  priv identity : String?
   start : Int32
   limit : Int32?
   entries : Array[T]
@@ -186,106 +187,14 @@ fn ItemQuery::valid_sort(self : ItemQuery) -> Bool {
 }
 
 ///|
-async fn Items::scan(
-  self : Items,
-  query : ItemQuery,
-) -> (Map[String, Item], ServerId, Int64, Bool) {
-  let client = self.0
-  let id = match client.instance {
-    Some(v) => v
-    None => client.server_info().server_id
-  }
-  let records : Map[String, Item] = Map([])
-  let direction = query.direction.unwrap_or(
-    if query.sort.has_prefix("date") {
-      "desc"
-    } else {
-      "asc"
-    },
-  )
-  let keyword = if query.keyword.is_empty() {
-    ""
-  } else {
-    let mode = if query.fulltext { "everything" } else { "titleCreatorYear" }
-    "&q=\{percent_encode(query.keyword)}&qmode=\{mode}"
-  }
-  let mut version = 0L
-  let mut changed = false
-  // Follow offsets, never URLs supplied in Link. Shrink the initial bound
-  // after deletions and do not chase concurrent additions indefinitely.
-  for offset = 0, size = 100, bound = 2147483647 {
-    let reply = client.read({
-      url: client.url +
-      "users/0/items?start=\{offset}&limit=\{size}&sort=\{query.sort}&direction=\{direction}\{keyword}",
-      operation: SEARCH_ITEMS,
-      headers: { "Zotero-Server-ID": id.0, "Zotero-API-Version": "3" },
-    })
-    guard reply.status == 200 else {
-      let reason = match reply.status {
-        304 => InvalidResponse
-        412 => InstanceChanged
-        401 => AuthRequired
-        501 => UnsupportedVersion
-        _ => HttpError
-      }
-      raise diagnostic(reason, operation=SEARCH_ITEMS, status=reply.status)
-    }
-    let (total, library_version, values) = try {
-      guard reply.headers.get("Total-Results") is Some(n) &&
-        decimal(n) is Some(total) &&
-        reply.headers.get("Last-Modified-Version") is Some(v) &&
-        digits(v) &&
-        @json.parse(
-          @utf8.decode(reply.body),
-          preserve_number_repr=true,
-          reject_duplicate_keys=true,
-        )
-        is Array(values) else {
-        fail("invalid page")
-      }
-      guard values.length() <= size &&
-        (if values.is_empty() {
-          offset >= total
-        } else {
-          values.length() <= total - offset
-        }) else {
-        fail("invalid page bounds")
-      }
-      (
-        total,
-        @string.parse_int64(v, radix=10),
-        values.map(raw => decode_item(raw, id)),
-      )
-    } catch {
-      _ => raise diagnostic(InvalidResponse, operation=SEARCH_ITEMS, status=200)
-    }
-    if offset > 0 && version != library_version {
-      changed = true
-    }
-    version = library_version
-    for item in values {
-      ignore(item.parent_key())
-      if !records.contains(item.key.0) {
-        records[item.key.0] = item
-      }
-    }
-    let next = offset + values.length()
-    let end = if total < bound { total } else { bound }
-    if next >= end {
-      break
-    }
-    continue next, if end - next < 100 { end - next } else { 100 }, end
-  }
-
-  (records, id, version, changed)
-}
-
-///|
-fn Item::parent_key(self : Item) -> ItemKey? raise ClientError {
+fn Item::parent_key(
+  self : Item,
+  operation~ : String = SEARCH_ITEMS,
+) -> ItemKey? raise ClientError {
   guard self.raw is { "data": { "parentItem": link, .. }, .. } else {
     return None
   }
-  let invalid = diagnostic(InvalidResponse, operation=SEARCH_ITEMS, status=200)
+  let invalid = diagnostic(InvalidResponse, operation~, status=200)
   guard link is String(parent) && parent != self.key.0 else { raise invalid }
   Some(ItemKey::parse(parent)) catch {
     _ => raise invalid
@@ -343,7 +252,8 @@ pub async fn Items::search(
     (!all || (start is None && limit is None)) else {
     raise diagnostic(InputError, operation=SEARCH_ITEMS)
   }
-  let (records, id, version, changed) = self.scan(query)
+  let page = self.scan_pages(query, false, None, SEARCH_ITEMS)
+  let records = page.records
   let hits : Array[Item] = []
   let sources : Map[String, Array[String]] = Map([])
   let candidates = records.keys().to_array()
@@ -379,6 +289,7 @@ pub async fn Items::search(
   {
     start,
     limit,
+    identity: None,
     entries,
     total,
     next_start: if next < total {
@@ -386,13 +297,9 @@ pub async fn Items::search(
     } else {
       None
     },
-    version: LibraryVersion(version),
-    server_id: id,
+    version: page.version,
+    server_id: page.server_id,
     sources: selected,
-    warnings: if changed {
-      ["LIBRARY_CHANGED"]
-    } else {
-      []
-    },
+    warnings: page.warnings,
   }
 }

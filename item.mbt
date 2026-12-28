@@ -119,6 +119,21 @@ pub async fn Items::get_if_modified(
 }
 
 ///|
+async fn Client::bound_headers(
+  client : Client,
+) -> (ServerId, Map[@http.CaseInsensitiveString, String]) {
+  let id = match client.instance {
+    Some(id) => id
+    None => client.server_info().server_id
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = {
+    "Zotero-Server-ID": id.0,
+    "Zotero-API-Version": "3",
+  }
+  (id, headers)
+}
+
+///|
 const GET_ITEM = "items.get"
 
 ///|
@@ -132,14 +147,7 @@ async fn Items::read_detail(
   operation : String,
 ) -> ConditionalRead[Item] {
   let client = self.0
-  let id = match client.instance {
-    Some(id) => id
-    None => client.server_info().server_id
-  }
-  let headers : Map[@http.CaseInsensitiveString, String] = {
-    "Zotero-Server-ID": id.0,
-    "Zotero-API-Version": "3",
-  }
+  let (id, headers) = client.bound_headers()
   if cached is Some(item) {
     guard item.server_id.0 == id.0 else {
       raise diagnostic(InstanceChanged, operation~)

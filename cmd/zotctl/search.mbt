@@ -1,20 +1,15 @@
 ///|
 fn search_command() -> @clap.Command {
-  local_options(
+  page_options(
     @clap.Command::new("search").about("Search personal library bibliographies"),
   )
   .arg(@clap.Arg::new("keyword").index(1))
   .arg(@clap.Arg::new("author").long("author"))
   .arg(@clap.Arg::new("year").long("year"))
-  .arg(@clap.Arg::new("all").long("all").action(SetTrue))
   .arg(
     @clap.Arg::new("include-children").long("include-children").action(SetTrue),
   )
   .arg(@clap.Arg::new("fulltext").long("fulltext").action(SetTrue))
-  .arg(@clap.Arg::new("sort").long("sort"))
-  .arg(@clap.Arg::new("direction").long("direction"))
-  .arg(@clap.Arg::new("start").long("start"))
-  .arg(@clap.Arg::new("limit").long("limit"))
 }
 
 ///|
@@ -51,10 +46,7 @@ fn search_table(entries : Array[@sdk.Item]) -> String {
           b.doi.unwrap_or(""),
         ]
       _ => {
-        let title = match item.raw {
-          { "data": { "title": String(value), .. }, .. } => value
-          _ => ""
-        }
+        let title = raw_title(item)
         ["personal", item.key.0, title, "", "", ""]
       }
     }
@@ -86,11 +78,20 @@ async fn run_search(options : @clap.ArgMatches) -> Unit {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }
+  print_page(result, json, search_table)
+}
+
+///|
+async fn print_page(
+  result : @sdk.Page[@sdk.Item],
+  json : Bool,
+  table : (Array[@sdk.Item]) -> String,
+) -> Unit {
   if !json {
     for warning in result.warnings {
       @stdio.stderr.text.write(warning + "\n")
     }
-    return @stdio.stdout.text.write(search_table(result.entries))
+    return @stdio.stdout.text.write(table(result.entries))
   }
   let sources : Map[String, Json] = Map([])
   for key, keys in result.sources {

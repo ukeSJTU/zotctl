@@ -101,6 +101,27 @@ Only revalidate a positive object version from the same key, library and
 database instance. A 304 response does not carry a new object. Inspect
 `item.data` for typed bibliography fields or `item.raw` for the entire object.
 
+## Browse personal library items
+
+```sh
+zotctl item list --start 0 --limit 20 --json
+zotctl item list --top --keyword "forest" --sort title --direction asc
+zotctl item list --since 42 --all --json
+```
+
+Unlike search, this lists objects in server order without resolving parents.
+`--top` selects top-level objects, including standalone attachments. A single
+page defaults to 20 objects; follow `meta.next_start` even after a short page.
+`--all` cannot be combined with explicit bounds. It keeps the first copy of
+each key and warns if the library version changes during traversal.
+
+`--since N` filters for objects newer than N. An empty result is a normal
+page with a library version, not a deletion log. For cache validation instead,
+pass a single page from `items.list(top=true)` to
+`items.list_if_modified(page, top=true)` with the same options and instance.
+The cached library version must be positive. Only a 304 means `NotModified`;
+a 200 returns `Modified(page)`, even for an empty page.
+
 ## Search across pages
 
 ```sh

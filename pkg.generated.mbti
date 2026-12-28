@@ -91,6 +91,8 @@ pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fullt
 type Items
 pub async fn Items::get(Self, ItemKey) -> Item
 pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item]
+pub async fn Items::list(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> Page[Item]
+pub async fn Items::list_if_modified(Self, Page[Item], start? : Int32, limit? : Int32, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> ConditionalRead[Page[Item]]
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library
@@ -114,6 +116,7 @@ pub struct Page[T] {
   server_id : ServerId
   warnings : Array[String]
   sources : Map[String, Array[String]]
+  // private fields
 }
 
 #derive(Eq, @debug.Debug)
