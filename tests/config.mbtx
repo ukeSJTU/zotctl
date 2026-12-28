@@ -765,17 +765,7 @@ async test "resource commands reject unavailable libraries before discovery" {
       ] {
       let is_export = args[0] == "export"
       let json = if is_export { [] } else { ["--json", "--verbose"] }
-      let flags_to_reject = if !is_export {
-        [["--library", "group:0"], ["--library", ""]]
-      } else {
-        [
-          ["--library", "group:9"],
-          ["--library", "group:0"],
-          ["--library", ""],
-          ["--config", path],
-        ]
-      }
-      for flags in flags_to_reject {
+      for flags in [["--library", "group:0"], ["--library", ""]] {
         let r = config([..args, ..flags, ..json, "--base-url", url], {
           "HOME": dir,
           "USERPROFILE": dir,

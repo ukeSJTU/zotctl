@@ -35,6 +35,7 @@ fn cli_command(
   args : Array[String],
   home : String,
   env_format? : String,
+  env_library? : String,
 ) -> @process.Cmd {
   let env = {
     "HOME": home,
@@ -46,6 +47,9 @@ fn cli_command(
   }
   if env_format is Some(v) {
     env["ZOTCTL_EXPORT_FORMAT"] = v
+  }
+  if env_library is Some(v) {
+    env["ZOTCTL_LIBRARY"] = v
   }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
@@ -577,7 +581,7 @@ async test "selection syntax precedes target availability and library comparison
   )
   for
     (file, flags, bytes, code) in [
-      ("library='group:9'", [], input, "INVALID_CONFIG"),
+      ("library='group:9223372036854775808'", [], input, "INVALID_CONFIG"),
       (
         "library='group:9'",
         ["--library", "personal"],
@@ -727,4 +731,644 @@ async test "display modes preserve native bytes and never wait on conflicting st
     }
   })
   assert_eq(@fs.read_text(out), NATIVE_BIB)
+}
+
+///|
+async fn with_export_fixture(
+  respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  run : async (String, Array[String]) -> Unit,
+) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        if req.path != "/api/" {
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+        }
+        assert_eq(
+          req.headers.get("Zotero-Server-ID"),
+          if req.path == "/api/" {
+            None
+          } else {
+            Some("fixture-01")
+          },
+        )
+        for
+          name in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-Match", "If-None-Match", "If-Modified-Since",
+            "If-Unmodified-Since", "If-Range", "Transfer-Encoding",
+          ] {
+          assert_eq(req.headers.get(name), None)
+        }
+        assert_eq(conn.read_all(), b"")
+        respond(req, conn)
+        conn.end_response()
+      })
+    }
+    run("http://\{server.local_addr()}/api/", paths)
+  }
+}
+
+///|
+fn preflight_path(
+  items : String,
+  keys : String,
+  start~ : Int32 = 0,
+  limit~ : Int32 = 100,
+) -> String {
+  "\{items}?start=\{start}&limit=\{limit}&sort=dateModified&direction=desc&itemKey=\{keys}"
+}
+
+///|
+fn conversion_path(items : String, keys : String) -> String {
+  "\{items}/top?itemKey=\{keys}&format=bibtex"
+}
+
+///|
+fn fixture_item(
+  id : Int64,
+  key : String,
+  kind~ : String = "book",
+  parent? : String,
+  title? : String,
+) -> Json raise {
+  let data : Map[String, Json] = { "itemType": Json::string(kind) }
+  if title is Some(title) {
+    data["title"] = Json::string(title)
+  }
+  if parent is Some(key) {
+    data["parentItem"] = Json::string(key)
+  }
+  {
+    "key": key,
+    "version": 1,
+    "library": {
+      "type": if id == 0L {
+        "user"
+      } else {
+        "group"
+      },
+      "id": @json.parse(id.to_string()),
+    },
+    "data": Json::object(data),
+  }
+}
+
+///|
+async fn fixture_page(
+  conn : @http.ServerConnection,
+  records : Array[Json],
+  total~ : Int32 = records.length(),
+) -> Unit {
+  conn.send_response(200, "Page", extra_headers={
+    "Total-Results": total.to_string(),
+    "Last-Modified-Version": "9",
+  })
+  conn.text.write(Json::array(records).stringify())
+}
+
+///|
+async fn fixture_bib(conn : @http.ServerConnection, text : String) -> Unit {
+  conn.send_response(200, "BibTeX", extra_headers={
+    "Content-Type": "text/plain",
+  })
+  conn.text.write(text)
+}
+
+///|
+async fn single_page_export_reply(
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  page : String,
+  convert : String,
+  id : Int64,
+  key : String,
+  text : String,
+) -> Unit {
+  match req.path {
+    "/api/" => conn.send_response(200, "Root", extra_headers=service_headers())
+    p if p == page => fixture_page(conn, [fixture_item(id, key)])
+    p if p == convert => fixture_bib(conn, text)
+    _ => fail("unexpected export path: \{req.path}")
+  }
+}
+
+///|
+async test "Z001 Z018 Z024 explicit export resolves the configured library once" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let file = dir + "/settings"
+  let key = "ABCD2345"
+  for
+    (settings, env_library, flags, id) in [
+      ("", None, [], 0L),
+      ("library='group:0007'", None, [], 7L),
+      ("library='group:0007'", Some("group:8"), [], 8L),
+      (
+        "library='group:0007'",
+        Some("group:8"),
+        ["--library", "group:9007199254740993"],
+        9007199254740993L,
+      ),
+      ("library='group:0007'", Some("group:8"), ["--library", "personal"], 0L),
+    ] {
+    @fs.write_text(file, settings)
+    let items = if id == 0L {
+      "/api/users/0/items"
+    } else {
+      "/api/groups/\{id}/items"
+    }
+    let page = preflight_path(items, key)
+    let convert = conversion_path(items, key)
+    let text = "@book{fixture,title={Bibliothèque \{id}}}\n\n"
+    with_export_fixture(
+      (req, conn) => {
+        single_page_export_reply(req, conn, page, convert, id, key, text)
+      },
+      (url, paths) => {
+        let r = cli_command(
+          ["export", key, key, "--base-url", url, "--config", file, ..flags],
+          dir,
+          env_library?,
+        ).run(stdout=Collect, stderr=Collect)
+        assert_eq(r.stderr_text(), "")
+        assert_eq(r.exit_code, 0)
+        assert_eq(r.stdout_binary(), @utf8.encode(text))
+        assert_eq(paths, ["/api/", page, convert])
+      },
+    )
+  }
+}
+
+///|
+async test "group refs match the configured library exactly after stripping leading zeroes" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let input = dir + "/selection"
+  let target = "group:9007199254740993"
+  let items = "/api/groups/9007199254740993/items"
+  let key = "ABCD2345"
+  let preflight = preflight_path(items, key)
+  let convert = conversion_path(items, key)
+  let text = "@book{one,title={Zürich}}"
+  let refs : Json = {
+    "data": ["ABCD2345", "ABCD2345"],
+    "meta": {
+      "schema_version": 1,
+      "library": "group:0009007199254740993",
+      "server_id": "fixture-01",
+      "target": { "library": "personal", "server_id": "SECRET-extension" },
+    },
+    "library": "group:8",
+  }
+  @fs.write_text(input, refs.stringify())
+  with_export_fixture(
+    (req, conn) => {
+      single_page_export_reply(
+        req, conn, preflight, convert, 9007199254740993L, key, text,
+      )
+    },
+    (url, paths) => {
+      let r = cli_command(
+        ["export", "--stdin", "--library", target, "--base-url", url],
+        dir,
+      ).run(stdin=FromFile(input[:]), stdout=Collect, stderr=Collect)
+      assert_eq(r.stderr_text(), "")
+      assert_eq(r.exit_code, 0)
+      assert_eq(r.stdout_binary(), @utf8.encode(text))
+      assert_eq(paths, ["/api/", preflight, convert])
+    },
+  )
+}
+
+///|
+async fn export_stdin(
+  url : String,
+  args : Array[String],
+  input : Bytes,
+) -> @process.ProcessResult {
+  let dir = @fs.tmpdir(prefix="zotctl-selection-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selection"
+  @fs.write_binary(path, input)
+  cli(["export", "--stdin", "--base-url", url, ..args], input=FromFile(path[:]))
+}
+
+///|
+fn check_export_failure(
+  r : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+) -> Unit raise {
+  assert_eq(r.exit_code, exit)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(r.stderr_text().has_prefix(code + ":"))
+  for secret in ["SECRET", "fixture-01", "schema_version", "export: ok"] {
+    assert_false(r.stderr_text().contains(secret))
+  }
+}
+
+///|
+async test "export validates every configured library source even when overridden" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let file = dir + "/settings"
+  let overflow = "group:9223372036854775808"
+  let zero = "group:0000"
+  with_export_fixture((_, _) => fail("invalid targets must not discover"), (
+    url,
+    paths,
+  ) => {
+    for bad in [overflow, zero] {
+      for
+        (stored, env_library, flag) in [
+          ("personal", None, bad),
+          ("personal", Some(bad), "personal"),
+          (bad, Some("group:7"), "personal"),
+        ] {
+        @fs.write_text(file, "library='\{stored}'")
+        let r = cli_command(
+          [
+            "export", "ABCD2345", "--library", flag, "--config", file, "--base-url",
+            url,
+          ],
+          dir,
+          env_library?,
+        ).run(stdout=Collect, stderr=Collect)
+        check_export_failure(r, "INVALID_CONFIG", 2)
+        assert_false(r.stderr_text().contains(bad))
+        assert_eq(paths, [])
+      }
+    }
+  })
+}
+
+///|
+async test "group export compares refs library before format path and discovery" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let out = dir + "/old.json"
+  @fs.write_text(out, "old")
+  with_export_fixture((_, _) => fail("unusable selections must not discover"), (
+    url,
+    paths,
+  ) => {
+    for
+      (source, target, server, data, code) in [
+        (
+          "personal", "group:7", "fixture-01", "[\"ABCD2345\"]", "LIBRARY_MISMATCH",
+        ),
+        (
+          "group:7", "personal", "fixture-01", "[\"ABCD2345\"]", "LIBRARY_MISMATCH",
+        ),
+        (
+          "group:9007199254740992", "group:9007199254740993", "fixture-01", "[\"ABCD2345\"]",
+          "LIBRARY_MISMATCH",
+        ),
+        (
+          "group:9007199254740993", "group:9007199254740992", "SECRET-instance",
+          "[\"ABCD2345\"]", "LIBRARY_MISMATCH",
+        ),
+        (
+          "group:9223372036854775808", "group:9223372036854775807", "SECRET-instance",
+          "[\"ABCD2345\"]", "LIBRARY_MISMATCH",
+        ),
+        (
+          "group:0000", "group:7", "SECRET-instance", "[\"ABCD2345\"]", "INVALID_INPUT",
+        ),
+        (
+          "group:７", "group:7", "SECRET-instance", "[\"ABCD2345\"]", "INVALID_INPUT",
+        ),
+        ("group:7", "group:7", "SECRET-instance", "[]", "INVALID_INPUT"),
+        (
+          "group:8", "group:7", "SECRET-instance", "[\"ABCD2345\",\"SECRET-tail\"]",
+          "INVALID_INPUT",
+        ),
+        (
+          "group:7", "group:0", "SECRET-instance", "[\"SECRET-key\"]", "INVALID_INPUT",
+        ),
+      ] {
+      let input = selection(id=server, library=source, data~)
+      let r = export_stdin(
+        url,
+        ["--library", target, "-o", out, "--verbose"],
+        input,
+      )
+      check_export_failure(r, code, 2)
+      assert_eq(paths, [])
+      assert_eq(@fs.read_text(out), "old")
+      assert_eq(@fs.readdir(dir, include_hidden=true), ["old.json"])
+    }
+  })
+}
+
+///|
+async test "group refs stop at discovery preflight or conversion without replacing the output" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let out = dir + "/refs.bib"
+  @fs.write_text(out, "old")
+  let items = "/api/groups/7/items"
+  let key = "ABCD2345"
+  let page = preflight_path(items, key)
+  let convert = conversion_path(items, key)
+  for
+    (stage, status, code, exit, expected) in [
+      ("root", 200, "INSTANCE_CHANGED", 4, ["/api/"]),
+      ("retry", 200, "INSTANCE_CHANGED", 4, ["/api/", "/api/"]),
+      ("page", 412, "INSTANCE_CHANGED", 4, ["/api/", page]),
+      ("convert", 412, "INSTANCE_CHANGED", 4, ["/api/", page, convert]),
+      ("page", 404, "HTTP_ERROR", 1, ["/api/", page]),
+      ("foreign-page", 200, "INVALID_RESPONSE", 1, ["/api/", page]),
+      ("convert", 404, "HTTP_ERROR", 1, ["/api/", page, convert]),
+      ("convert", 200, "EXPORT_VALIDATION_FAILED", 1, ["/api/", page, convert]),
+    ] {
+    let mut roots = 0
+    with_export_fixture(
+      (req, conn) => {
+        match req.path {
+          "/api/" => {
+            roots += 1
+            if stage == "retry" && roots == 1 {
+              conn.send_response(503, "Busy", extra_headers={
+                "Retry-After": "0",
+              })
+            } else {
+              conn.send_response(200, "Root", extra_headers=service_headers())
+            }
+          }
+          p if p == page =>
+            if stage == "page" {
+              conn.send_response(status, "Preflight failed")
+              conn.text.write("SECRET-preflight-body")
+            } else {
+              fixture_page(conn, [
+                fixture_item(
+                  if stage == "foreign-page" {
+                    8L
+                  } else {
+                    7L
+                  },
+                  key,
+                  title="SECRET-preflight-title",
+                ),
+              ])
+            }
+          p if p == convert =>
+            if status == 200 {
+              fixture_bib(conn, "@book{SECRET-invalid-bib")
+            } else {
+              conn.send_response(status, "Conversion failed")
+              conn.text.write("SECRET-convert-body")
+            }
+          _ => fail("unexpected export path: \{req.path}")
+        }
+      },
+      (url, paths) => {
+        let id = if stage == "root" || stage == "retry" {
+          "SECRET-other-instance"
+        } else {
+          "fixture-01"
+        }
+        let r = export_stdin(
+          url,
+          [
+            "--library",
+            "group:7",
+            "-o",
+            out,
+            if status == 404 {
+              "--quiet"
+            } else {
+              "--verbose"
+            },
+          ],
+          selection(id~, library="group:7", data="[\"ABCD2345\"]"),
+        )
+        check_export_failure(r, code, exit)
+        if stage != "root" && stage != "retry" {
+          assert_true(r.stderr_text().contains("HTTP \{status}"))
+        }
+        assert_eq(paths, expected)
+        assert_eq(@fs.read_text(out), "old")
+        assert_eq(@fs.readdir(dir, include_hidden=true), ["refs.bib"])
+      },
+    )
+  }
+}
+
+///|
+async test "group export reports first input indexes for explicit refs and bare keys" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let out = dir + "/refs.bib"
+  @fs.write_text(out, "old")
+  let items = "/api/groups/7/items"
+  let page = preflight_path(items, "ABCD2345,ZZZZ2222,FILE2222")
+  for mode in ["explicit", "refs", "bare"] {
+    with_export_fixture(
+      (req, conn) => {
+        match req.path {
+          "/api/" =>
+            conn.send_response(200, "Root", extra_headers=service_headers())
+          p if p == page =>
+            fixture_page(conn, [
+              fixture_item(7L, "FILE2222", kind="attachment"),
+              fixture_item(7L, "ABCD2345"),
+            ])
+          _ => fail("unexpected export path: \{req.path}")
+        }
+      },
+      (url, paths) => {
+        let args = ["--library", "group:7", "--verbose", "-o", out]
+        let r = match mode {
+          "explicit" =>
+            cli(
+              [
+                "export", "--base-url", url, ..args, "ABCD2345", "bad", "ZZZZ2222",
+                "ZZZZ2222", "FILE2222",
+              ],
+            )
+          "refs" =>
+            export_stdin(
+              url,
+              args,
+              selection(
+                library="group:7",
+                data="[\"ABCD2345\",\"ABCD2345\",\"ZZZZ2222\",\"ZZZZ2222\",\"FILE2222\"]",
+              ),
+            )
+          _ =>
+            export_stdin(
+              url, args, b"ABCD2345\r\nABCD2345\r\nZZZZ2222\r\nZZZZ2222\r\nFILE2222",
+            )
+        }
+        check_export_failure(r, "INVALID_INPUT", 2)
+        assert_eq(
+          r.stderr_text(),
+          "INVALID_INPUT: invalid export selection\n" +
+          (if mode == "explicit" { "1 bad InvalidKey\n" } else { "" }) +
+          "2 ZZZZ2222 Missing\n4 FILE2222 NotBibliography\n",
+        )
+        assert_eq(paths, ["/api/", page])
+        assert_eq(@fs.read_text(out), "old")
+        assert_eq(@fs.readdir(dir, include_hidden=true), ["refs.bib"])
+      },
+    )
+  }
+}
+
+///|
+async test "group search refs feed one cross-page conversion in the receiving group" {
+  let items = "/api/groups/7/items"
+  let keys = "ABCD2345,EFGH5678"
+  let scan = items + "?start=0&limit=100&sort=dateModified&direction=desc"
+  let first = preflight_path(items, keys)
+  let second = preflight_path(items, keys, start=2, limit=1)
+  let convert = conversion_path(items, keys)
+  let text = "@book{smith2024-1,title={Zürich}}\n\n@book{smith2024,title={Alpha}}\n"
+  with_export_fixture(
+    (req, conn) => {
+      let a = fixture_item(7L, "ABCD2345", title="Alpha")
+      let b = fixture_item(7L, "EFGH5678", title="Zürich")
+      match req.path {
+        "/api/" =>
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        p if p == scan => fixture_page(conn, [a, b])
+        p if p == first =>
+          fixture_page(
+            conn,
+            [a, fixture_item(7L, "NATE2222", kind="note", parent="ABCD2345")],
+            total=3,
+          )
+        p if p == second => fixture_page(conn, [b], total=3)
+        p if p == convert => fixture_bib(conn, text)
+        _ => fail("unexpected export path: \{req.path}")
+      }
+    },
+    (url, paths) => {
+      let search = cli([
+        "search", "--all", "--refs", "--library", "group:7", "--base-url", url,
+      ])
+      assert_eq(search.exit_code, 0)
+      assert_eq(search.stderr_binary(), b"")
+      assert_eq(
+        @json.parse(search.stdout_text()),
+        @json.parse(@utf8.decode(selection(library="group:7"))),
+      )
+      assert_eq(paths, ["/api/", scan])
+      let refs = export_stdin(
+        url,
+        ["--library", "group:7"],
+        search.stdout_binary(),
+      )
+      assert_eq(refs.stderr_binary(), b"")
+      assert_eq(refs.exit_code, 0)
+      assert_eq(refs.stdout_binary(), @utf8.encode(text))
+      assert_eq(paths, ["/api/", scan, "/api/", first, second, convert])
+      paths.clear()
+      let bare = export_stdin(
+        url,
+        ["--library", "group:0007"],
+        b"ABCD2345\r\nEFGH5678\r\nABCD2345",
+      )
+      assert_eq(bare.stderr_binary(), b"")
+      assert_eq(bare.exit_code, 0)
+      assert_eq(bare.stdout_binary(), @utf8.encode(text))
+      assert_eq(paths, ["/api/", first, second, convert])
+    },
+  )
+}
+
+///|
+async test "group export creates and replaces native output with the configured format precedence" {
+  let dir = @fs.tmpdir(prefix="zotctl-export-")
+  defer @fs.remove(dir, recursive=true)
+  let file = dir + "/settings.bib"
+  let settings = "library='group:0007'\nexport.format='ris'\n"
+  @fs.write_text(file, settings)
+  let bib = dir + "/refs.bib"
+  let json = dir + "/refs.json"
+  let key = "ABCD2345"
+  let page = preflight_path("/api/groups/7/items", key)
+  let convert = conversion_path("/api/groups/7/items", key)
+  let text = "@book{one,title={Zürich}}\n\n"
+  with_export_fixture(
+    (req, conn) => {
+      single_page_export_reply(req, conn, page, convert, 7L, key, text)
+    },
+    (url, paths) => {
+      let args = ["--config", file]
+      for display in [[], ["--verbose"]] {
+        let r = export_stdin(url, [..args, ..display, "-o", bib], b"ABCD2345")
+        assert_eq(r.exit_code, 0)
+        assert_eq(r.stdout_binary(), b"")
+        assert_eq(
+          r.stderr_text(),
+          if display.is_empty() {
+            ""
+          } else {
+            "export: ok\n"
+          },
+        )
+        assert_eq(@fs.read_binary(bib), @utf8.encode(text))
+        assert_eq(paths, ["/api/", page, convert])
+        paths.clear()
+        @fs.write_text(bib, "old")
+      }
+      @fs.write_text(json, "old")
+      let inferred = export_stdin(url, [..args, "-o", json], b"ABCD2345")
+      check_export_failure(inferred, "INVALID_INPUT", 2)
+      assert_true(inferred.stderr_text().contains("zotero"))
+      assert_eq(@fs.read_text(json), "old")
+      assert_eq(paths, [])
+      let wrong_library = export_stdin(
+        url,
+        [..args, "-o", file],
+        selection(data="[\"ABCD2345\"]"),
+      )
+      check_export_failure(wrong_library, "LIBRARY_MISMATCH", 2)
+      let conflict = export_stdin(url, [..args, "-o", file], b"ABCD2345")
+      check_export_failure(conflict, "INVALID_INPUT", 2)
+      assert_true(
+        conflict.stderr_text().contains("output conflicts with configuration"),
+      )
+      assert_eq(@fs.read_text(file), settings)
+      assert_eq(@fs.read_text(bib), "old")
+      assert_eq(paths, [])
+      let overridden = export_stdin(
+        url,
+        [..args, "-o", json, "--format", "bibtex"],
+        b"ABCD2345",
+      )
+      assert_eq(overridden.exit_code, 0)
+      assert_eq(overridden.stdout_binary(), b"")
+      assert_eq(overridden.stderr_binary(), b"")
+      assert_eq(@fs.read_binary(json), @utf8.encode(text))
+      assert_eq(paths, ["/api/", page, convert])
+      let files = @fs.readdir(dir, include_hidden=true)
+      files.sort()
+      assert_eq(files, ["refs.bib", "refs.json", "settings.bib"])
+    },
+  )
+}
+
+///|
+async test "export help describes group selection and bare key identity limits" {
+  with_export_fixture((_, _) => fail("help must not discover"), (url, paths) => {
+    let r = cli(["export", "--base-url", url, "--help"])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_binary(), b"")
+    assert_eq(paths, [])
+    for
+      hint in [
+        "group:<id>", "ZOTCTL_LIBRARY", "config library", "receiving library", "server and library identity",
+      ] {
+      assert_true(r.stdout_text().contains(hint))
+    }
+  })
 }

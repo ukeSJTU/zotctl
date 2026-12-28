@@ -2,7 +2,7 @@
 fn export_command() -> @clap.Command {
   connection_options(
     @clap.Command::new("export").about(
-      "Export selected personal library records as native BibTeX",
+      "Export selected records as native BibTeX. Select personal (default) or group:<id> with --library, ZOTCTL_LIBRARY, or config library.",
     ),
   )
   .arg(
@@ -10,7 +10,9 @@ fn export_command() -> @clap.Command {
     .long("stdin")
     .conflicts_with("key")
     .action(SetTrue)
-    .help("Read a selection or one key per line"),
+    .help(
+      "Read refs with server and library identity, or one key per line in the receiving library without a source check",
+    ),
   )
   .arg(@clap.Arg::new("library").long("library"))
   .arg(@clap.Arg::new("output").short('o').long("output"))
@@ -58,10 +60,10 @@ async fn matches_config(output : String, config : String) -> Bool {
 
 ///|
 async fn run_export(options : @clap.ArgMatches) -> Unit {
-  let (keys, source_server_id, foreign) = if options.get_flag("stdin") {
+  let (keys, source) = if options.get_flag("stdin") {
     read_selection()
   } else {
-    (options.get_many("key").unwrap_or([]), None, false)
+    (options.get_many("key").unwrap_or([]), None)
   }
   if keys.is_empty() ||
     options.get_one("format").unwrap_or("bibtex") != "bibtex" ||
@@ -70,8 +72,10 @@ async fn run_export(options : @clap.ArgMatches) -> Unit {
       "INVALID_INPUT", "expected keys, BibTeX and a non-empty output path", 2,
     )
   }
-  let values = resource_settings(options)
-  if foreign {
+  let values = request_item_settings(options)
+  let client = request_client(values)
+  let (items, library) = item_target(values, client~)
+  if source is Some(origin) && origin.library != library {
     return export_error(
       "LIBRARY_MISMATCH", "selection belongs to another library", 2,
     )
@@ -104,45 +108,44 @@ async fn run_export(options : @clap.ArgMatches) -> Unit {
       )
     }
   }
-  let client = request_client(values)
-  if source_server_id is Some(id) {
+  if source is Some(origin) {
     let info = client.server_info() catch {
       @sdk.ClientError(f) =>
         return report_failure(false, f, include_code_and_status=true)
       e => raise e
     }
-    if info.server_id.0 != id {
+    if info.server_id.0 != origin.server_id {
       return export_error(
         "INSTANCE_CHANGED", "selection belongs to another instance", 4,
       )
     }
   }
-  let text = client.personal_library().items().export_keys(keys, BibTeX) catch {
-      @sdk.ExportInputError(_, issues) => {
-        let lines = issues.map(issue => {
-          let reason = match issue.reason {
-            InvalidKey => "InvalidKey"
-            Missing => "Missing"
-            NotBibliography => "NotBibliography"
-          }
-          "\{issue.index} \{cell(issue.key)} \{reason}"
-        })
-        return export_error(
-          "INVALID_INPUT",
-          "invalid export selection\n" + lines.join("\n"),
-          2,
-        )
-      }
-      @sdk.ClientError(f) =>
-        return report_failure(false, f, include_code_and_status=true)
-      @sdk.ExportValidationError(_, status, _) =>
-        return export_error(
-          "EXPORT_VALIDATION_FAILED",
-          "invalid BibTeX (HTTP \{status})",
-          1,
-        )
-      e => raise e
+  let text = items.export_keys(keys, BibTeX) catch {
+    @sdk.ExportInputError(_, issues) => {
+      let lines = issues.map(issue => {
+        let reason = match issue.reason {
+          InvalidKey => "InvalidKey"
+          Missing => "Missing"
+          NotBibliography => "NotBibliography"
+        }
+        "\{issue.index} \{cell(issue.key)} \{reason}"
+      })
+      return export_error(
+        "INVALID_INPUT",
+        "invalid export selection\n" + lines.join("\n"),
+        2,
+      )
     }
+    @sdk.ClientError(f) =>
+      return report_failure(false, f, include_code_and_status=true)
+    @sdk.ExportValidationError(_, status, _) =>
+      return export_error(
+        "EXPORT_VALIDATION_FAILED",
+        "invalid BibTeX (HTTP \{status})",
+        1,
+      )
+    e => raise e
+  }
   try {
     if options.get_one("output") is Some(path) {
       replace_output(path, text)

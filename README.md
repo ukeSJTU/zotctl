@@ -6,9 +6,9 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get`, `item list` and `search` to read items
-from a personal or group library. Only `auth` and actual writes access the
-system credential store.
+not require Zotero. In a personal or group library, use `item get`,
+`item list` and `search` to read items, or `export` to produce BibTeX.
+Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
 
@@ -79,8 +79,8 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. Only `item get`, `item list` and `search` accept a group target;
-`export` and `note create` reject it rather than falling back to personal
+a library. `item get`, `item list`, `search` and `export` accept a group
+target. `note create` still rejects it rather than falling back to personal
 data. CLI export supports BibTeX only. Use `--all` to ignore the configured
 page size, not an explicit `--limit`.
 
@@ -604,9 +604,10 @@ nonpositive version returns `InputError`. A different library then returns
 last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
 the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
-is `LIBRARY_MISMATCH` (exit 2). In the CLI, only [`item get`](#read-an-item-by-key),
-[`item list`](#browse-library-items) and [`search`](#search-across-pages) accept a
-group target.
+is `LIBRARY_MISMATCH` (exit 2). The CLI accepts a group target for
+[`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
+[`search`](#search-across-pages) and
+[`export`](#export-selected-books-and-articles).
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -686,9 +687,9 @@ Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
 keys, or use `export_keys` for raw strings. Preflight and native conversion use
 only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
-for selection and validation rules. Group export remains SDK-only; group
-previews and write submissions still fail locally (`InputError`), and a
-rejected submission does not spend a grant.
+for CLI examples and selection rules. Group previews and write submissions
+still fail locally (`InputError`), and a rejected submission does not spend
+a grant.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
 for group metadata, single-item and multi-key reads, top-level pages with
@@ -710,8 +711,8 @@ zotctl item get ABCD2345
 zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
 ```
 
-For `item get` (single or multiple keys), `item list` and `search`, the
-command option `--library` overrides `ZOTCTL_LIBRARY`, then the config
+For `item get` (single or multiple keys), `item list`, `search` and `export`,
+the command option `--library` overrides `ZOTCTL_LIBRARY`, then the config
 file's `library`, then the default `personal`.
 Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
 fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
@@ -842,16 +843,18 @@ fn main {
 ```sh
 zotctl search "forest" --library personal --all --refs | zotctl export --library personal --stdin -o references.bib
 zotctl item list --library personal --top --keys | zotctl export --library personal --stdin
+zotctl search "forest" --library "group:$GROUP_ID" --all --refs |
+  zotctl export --library "group:$GROUP_ID" --stdin -o group-references.bib
 ```
 
 Use `--refs` to carry the server ID and library with the ordered keys.
-`export --stdin` reads through EOF, checks the whole document and rejects
-a different library or instance. Personal export rejects group refs from
-`item get`, `item list` or `search` (`LIBRARY_MISMATCH`); export never adopts the
-source library. Bare keys, one per line, refer to the receiving library and
-cannot verify the source: piping group keys to personal export may select
-unrelated personal items with the same keys. Prefer `--refs` when possible.
-Empty selections cannot be exported.
+`export --stdin` reads through EOF and validates the entire selection before
+contacting Zotero. It rejects a different library (`LIBRARY_MISMATCH`) before
+checking the instance (`INSTANCE_CHANGED`). Select the same library on both
+ends; export never adopts the source library. Bare keys, one per line, are
+looked up only in the receiving library without verifying their source.
+Using the wrong receiving library can select unrelated items with the same
+keys. Prefer `--refs` when possible. Empty selections cannot be exported.
 
 `search`, `item list` and `item get` emit selections only on complete
 success. Choose one of `--keys`, `--refs` and `--json`. Check both process
@@ -864,7 +867,13 @@ non-bibliographic items, which the exporter rejects.
 ```sh
 zotctl export ABCD2345 EFGH5678 --format bibtex
 zotctl export ABCD2345 EFGH5678 -o references.bib
+zotctl export ABCD2345 EFGH5678 --library "group:$GROUP_ID" -o group-references.bib
 ```
+
+CLI export accepts explicit keys or `--stdin`. The receiving library is
+selected by `--library`, then `ZOTCTL_LIBRARY`, then the config field
+`library`, with `personal` as the default. Group reads and conversion stay
+in the selected group; there is no personal fallback.
 
 In the selected personal or group library, the SDK's `Items::export_items`
 takes parsed keys and `BibTeX`. `Items::export_keys` accepts strings and

@@ -134,14 +134,7 @@ fn check_setting(field : String, value : String) -> Unit raise {
       }
     }
     "base_url" => ignore(@sdk.Client::new(base_url=value))
-    "library" =>
-      if value != "personal" {
-        guard value.strip_prefix("group:") is Some(n) &&
-          decimal_digits(n) &&
-          n.iter().any(c => c != '0') else {
-          fail("invalid library")
-        }
-      }
+    "library" => ignore(library_group_digits(value))
     "export.format" => {
       guard value
         is ("bibtex"
@@ -315,22 +308,37 @@ fn request_client(values : Map[String, ResolvedSetting]) -> @sdk.Client raise {
 }
 
 ///|
-fn parse_group_target(value : String) -> @sdk.GroupId? raise {
+// Validate library syntax without imposing Int64 bounds on stored settings or refs.
+fn library_group_digits(value : String) -> StringView? raise {
   if value == "personal" {
     return None
   }
-  guard value.strip_prefix("group:") is Some(id) else {
+  guard value.strip_prefix("group:") is Some(raw) && decimal_digits(raw) else {
     fail("invalid library")
   }
-  Some(@sdk.GroupId::parse(id.trim_start(chars="0").to_owned()))
+  let digits = raw.trim_start(chars="0")
+  guard !digits.is_empty() else { fail("invalid library") }
+  Some(digits)
+}
+
+///|
+fn parse_group_target(value : String) -> @sdk.GroupId? raise {
+  match library_group_digits(value) {
+    None => None
+    Some(digits) => Some(@sdk.GroupId::parse(digits.to_owned()))
+  }
 }
 
 ///|
 fn item_target(
   values : Map[String, ResolvedSetting],
+  client? : @sdk.Client,
 ) -> (@sdk.Items, String) raise {
   let target = parse_group_target(values["library"].value)
-  let client = request_client(values)
+  let client = match client {
+    Some(client) => client
+    None => request_client(values)
+  }
   match target {
     None => (client.personal_library().items(), "personal")
     Some(id) => (client.group_library(id).items(), "group:\{id.0}")

@@ -1,15 +1,18 @@
 ///|
-async fn read_selection() -> (Array[String], String?, Bool) {
-  let mut source_server_id = None
-  let mut foreign = false
+priv struct SelectionSource {
+  server_id : String
+  library : String
+}
 
+///|
+async fn read_selection() -> (Array[String], SelectionSource?) {
   let bytes = @stdio.stdin.read_all() catch {
     _ => return export_error("IO_ERROR", "could not read selection", 1)
   }
   let text = @utf8.decode(bytes) catch {
     _ => return export_error("INVALID_INPUT", "invalid UTF-8", 2)
   }
-  let lines = if text.trim().has_prefix("{") {
+  let (lines, source) = if text.trim().has_prefix("{") {
     let doc = @json.parse(text, reject_duplicate_keys=true) catch {
       _ => return export_error("INVALID_INPUT", "invalid selection", 2)
     }
@@ -29,15 +32,13 @@ async fn read_selection() -> (Array[String], String?, Bool) {
     guard !id.trim().is_empty() else {
       return export_error("INVALID_INPUT", "missing server identity", 2)
     }
-    if library != "personal" {
-      guard library.strip_prefix("group:") is Some(n) &&
-        decimal_digits(n) &&
-        n.iter().any(c => c != '0') else {
-        return export_error("INVALID_INPUT", "invalid library", 2)
-      }
-      foreign = true
+    let group_digits = library_group_digits(library) catch {
+      _ => return export_error("INVALID_INPUT", "invalid library", 2)
     }
-    source_server_id = Some(id)
+    let library = match group_digits {
+      None => "personal"
+      Some(digits) => "group:\{digits}"
+    }
     let keys = []
     for v in values {
       guard v is String(key) else {
@@ -45,7 +46,7 @@ async fn read_selection() -> (Array[String], String?, Bool) {
       }
       keys.push(key)
     }
-    keys
+    (keys, Some({ server_id: id, library, }))
   } else {
     let lines = text
       .replace_all(old="\r\n", new="\n")
@@ -55,7 +56,7 @@ async fn read_selection() -> (Array[String], String?, Bool) {
     if text.has_suffix("\n") {
       ignore(lines.pop())
     }
-    lines
+    (lines, None)
   }
   let seen : Map[String, Bool] = Map([])
   let errors = []
@@ -75,7 +76,7 @@ async fn read_selection() -> (Array[String], String?, Bool) {
   if lines.is_empty() {
     return export_error("INVALID_INPUT", "empty selection", 2)
   }
-  (lines, source_server_id, foreign)
+  (lines, source)
 }
 
 ///|
