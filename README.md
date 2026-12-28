@@ -6,7 +6,7 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` to read one personal library item. No command accesses credentials.
+not require Zotero. Use `item get` to read one personal library item. Only `auth status` checks the system credential store.
 
 ## Try the demo
 
@@ -130,6 +130,28 @@ unchanged file is left untouched. The default file can be created by
 `set`; an explicit `--config` file must already exist. Use regular files,
 not symlinks. Changes use the same exclusive staging and replacement as
 exports. Avoid editing the same file concurrently.
+
+## Check for a saved credential
+
+`zotctl auth status --json` identifies the local instance, then checks only
+its entry in the macOS Keychain, Windows Credential Manager or Linux
+Secret Service (requires libsecret). It does not request permission, write
+anything, or test whether the credential still works. Ordinary `status`
+does not consult a credential store. On Windows, the native lookup also
+returns the credential blob. Zotctl clears it before releasing the entry
+and never copies it into the CLI result.
+
+`data.credential_status` is `saved`, `missing` or `unavailable`. All three
+are successful checks (exit 0); `unavailable` means that presence could not
+be determined, including when the server ID exceeds 256 UTF-8 bytes.
+`meta.server_id` identifies the database. Service and configuration errors
+use the same diagnostics as `status`. Credential creation and removal are
+not yet CLI commands.
+
+The offline `moon test tests/auth.mbtx --deny-warn` suite builds a separate
+executable with a synthetic provider instead of the OS adapter. It checks
+the fixture identity before using the command. It requires the checkout's
+dependencies to be installed, as for a normal build.
 
 ## Request local write permission from the SDK
 

@@ -44,6 +44,18 @@ fn command() -> @clap.Command {
     .help("Keep CLI output uncolored (the default)"),
   )
   .subcommand(config_command())
+  .subcommand(
+    @clap.Command::new("auth")
+    .about("Manage local write permission")
+    .subcommand_required(true)
+    .subcommand(
+      local_options(
+        @clap.Command::new("status").about(
+          "Check for a saved credential without testing its validity",
+        ),
+      ),
+    ),
+  )
   .subcommand(search_command())
   .subcommand(export_command())
   .subcommand(
@@ -368,8 +380,39 @@ async fn main {
 }
 
 ///|
+async fn run_status(options : @clap.ArgMatches, credential~ : Bool) -> Unit {
+  let json = options.get_flag("json")
+  let client = request_client(request_settings(options))
+  let info = client.server_info() catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+    e => raise e
+  }
+  if credential {
+    return print_auth_status(info, json)
+  }
+  if !json {
+    @stdio.stdout.text.write(
+      "Zotero: \{info.desktop_version}\nAPI: \{info.api_version}\nSchema: \{info.zotero_schema_version}\nServer: \{info.server_id.0}\n",
+    )
+    return
+  }
+  let data : Json = {
+    "desktop_version": info.desktop_version,
+    "api_version": info.api_version,
+    "zotero_schema_version": info.zotero_schema_version,
+    "server_id": info.server_id.0,
+  }
+  let result : Json = { "data": data, "meta": { "schema_version": 1 } }
+  @stdio.stdout.text.write(result.stringify() + "\n")
+}
+
+///|
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
+    Some(("auth", auth)) => {
+      let (_, options) = auth.subcommand().unwrap()
+      run_status(options, credential=true)
+    }
     Some(("config", options)) => run_config(options)
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
@@ -407,28 +450,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       }
       @stdio.stdout.text.write(result.stringify() + "\n")
     }
-    Some(("status", options)) => {
-      let json = options.get_flag("json")
-      let client = request_client(request_settings(options))
-      let info = client.server_info() catch {
-        @sdk.ClientError(f) => return report_failure(json, f)
-        e => raise e
-      }
-      if !json {
-        @stdio.stdout.text.write(
-          "Zotero: \{info.desktop_version}\nAPI: \{info.api_version}\nSchema: \{info.zotero_schema_version}\nServer: \{info.server_id.0}\n",
-        )
-        return
-      }
-      let data : Json = {
-        "desktop_version": info.desktop_version,
-        "api_version": info.api_version,
-        "zotero_schema_version": info.zotero_schema_version,
-        "server_id": info.server_id.0,
-      }
-      let result : Json = { "data": data, "meta": { "schema_version": 1 } }
-      @stdio.stdout.text.write(result.stringify() + "\n")
-    }
+    Some(("status", options)) => run_status(options, credential=false)
     _ => @stdio.stdout.text.write(render_offline(cli, matches))
   }
 }
