@@ -8,8 +8,8 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 The SDK and CLI can identify a local Zotero service. Use `library list` to
 discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
-library, use `item get`, `item list` and `search` to read items, or `export` to
-produce BibTeX. The SDK also reads [direct item children](#read-direct-item-children-with-the-sdk).
+library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
+and `search` to read items, or `export` to produce BibTeX.
 Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
@@ -81,10 +81,10 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. `library get`, `item get`, `item list`, `search` and `export` accept a
-group target. `note create` still rejects it rather than falling back to personal
-data. CLI export supports BibTeX only. Use `--all` to ignore the configured
-page size, not an explicit `--limit`.
+a library. `library get`, `item get`, `item list`, `item children`, `search`
+and `export` accept a group target. `note create` still rejects it rather than
+falling back to personal data. CLI export supports BibTeX only. Use `--all`
+to ignore the configured page size, not an explicit `--limit`.
 
 ### Apply settings to local requests
 
@@ -683,8 +683,8 @@ the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
 is `LIBRARY_MISMATCH` (exit 2). The CLI accepts a group target for
 [`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
-[`search`](#search-across-pages) and
-[`export`](#export-selected-books-and-articles).
+[`item children`](#read-direct-item-children), [`search`](#search-across-pages)
+and [`export`](#export-selected-books-and-articles).
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -735,7 +735,8 @@ Pass a bibliography key to read its direct notes and attachments, then pass an
 attachment's own key to read any direct annotations returned by the service.
 This does not read the parent, recurse, or make separate content requests.
 Fields already present in the response, such as inline note HTML, are
-preserved in `Item.raw`. There is no CLI command for this SDK method yet.
+preserved in `Item.raw`. The CLI exposes this read as
+[`item children`](#read-direct-item-children).
 
 ```moonbit
 async fn read_attachment_children(
@@ -824,9 +825,9 @@ zotctl item get ABCD2345
 zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
 ```
 
-For `item get` (single or multiple keys), `item list`, `search` and `export`,
-the command option `--library` overrides `ZOTCTL_LIBRARY`, then the config
-file's `library`, then the default `personal`.
+For `item get` (single or multiple keys), `item list`, `item children`,
+`search` and `export`, `--library` overrides `ZOTCTL_LIBRARY`, then the
+config file's `library`, then the default `personal`.
 Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
 fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
 reported as `group:7`). These commands check all supplied settings, including
@@ -909,6 +910,43 @@ pass a single page from `items.list(top=true)` to
 The cached library version must be positive. Only a 304 means `NotModified`;
 a 200 returns `Modified(page)`, even for an empty page.
 
+## Read direct item children
+
+`zotctl item children KEY` takes one parent key and uses the
+[same library settings as `item get`](#read-an-item-by-key). A bibliography
+can return its direct notes and attachments. Take an attachment key from the
+first result and use the same library in the second command:
+
+```sh
+LIBRARY="group:$GROUP_ID"
+zotctl item children ABCD2345 --library "$LIBRARY" --json
+# Replace FILE2345 with an attachment key from the first result.
+zotctl item children FILE2345 --library "$LIBRARY" --json
+```
+
+Compare `meta.server_id` before combining results from separate commands.
+This read does not fetch the parent, recurse, or make separate content
+requests. The table does not show inline note HTML, but `--json` preserves
+raw objects, which may include note bodies. Use `--keys` or `--refs` to
+select keys without printing bodies.
+
+Use `--start`, `--limit`, `--sort`, `--direction` and `--since` as with
+`item list` (defaults: start 0, configured limit or 20, `dateModified desc`).
+A single page preserves order and duplicate keys; follow `meta.next_start`
+even after a short page. `--all` ignores the configured limit and cannot be
+combined with explicit `--start` or `--limit`. It keeps the first occurrence
+of each key and reports `LIBRARY_CHANGED` if the version changes between
+pages. `--since` filters changed objects, not deletions. A failed request
+produces no partial output. HTTP 404 is `HTTP_ERROR`, not proof of a missing
+parent.
+
+Only annotations returned by the service are visible. An empty page does not
+prove the parent exists or that it has no annotations, and the synthetic tests
+do not establish what Zotero Desktop returns. On empty pages JSON and `--refs`
+still identify the **selected** library, not independently observed item
+provenance. If the response omits the instance header, `meta.server_id` records
+the request binding only, not independent proof of which instance answered.
+
 ## Search across pages
 
 ```sh
@@ -969,11 +1007,13 @@ looked up only in the receiving library without verifying their source.
 Using the wrong receiving library can select unrelated items with the same
 keys. Prefer `--refs` when possible. Empty selections cannot be exported.
 
-`search`, `item list` and `item get` emit selections only on complete
-success. Choose one of `--keys`, `--refs` and `--json`. Check both process
-exit codes: stdin cannot reveal the producer's exit status or detect a
-bare list truncated exactly between complete lines. A list can include
-non-bibliographic items, which the exporter rejects.
+`search`, `item list`, `item get` and `item children` emit selections only on
+complete success. Use `--keys` or `--refs` for selections. `--json` returns
+item objects, not a selection accepted by `export --stdin`. Check both
+process exit codes: stdin cannot reveal the producer's exit status or detect
+a bare list truncated exactly between complete lines. A list can include
+non-bibliographic items, which the exporter rejects. Producing a selection
+with `item children` does not make child items eligible for BibTeX export.
 
 ## Export selected books and articles
 
@@ -1022,6 +1062,7 @@ moon check --deny-warn
 moon test
 moon build --release
 moon test tests/item.mbtx --deny-warn
+moon test tests/children.mbtx --deny-warn  # direct children and synthetic attachment annotations
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn

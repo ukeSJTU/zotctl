@@ -30,18 +30,28 @@ fn page_limit(options : @clap.ArgMatches, value : String) -> Int32? raise {
 }
 
 ///|
-async fn run_list(options : @clap.ArgMatches) -> Unit {
-  let json = options.get_flag("json")
-  let values = request_item_settings(options)
-  let (start, limit, since) = (
-    number(options, "start"),
-    page_limit(options, values["limit"].value),
-    options
+fn list_page_arguments(
+  options : @clap.ArgMatches,
+  configured_limit : String,
+) -> (Int32?, Int32?, Int64?) raise {
+  let start = number(options, "start")
+  let limit = page_limit(options, configured_limit)
+  let since = options
     .get_one("since")
     .map(s => {
       guard decimal_digits(s) else { fail("invalid since") }
       @string.parse_int64(s, radix=10)
-    }),
+    })
+  (start, limit, since)
+}
+
+///|
+async fn run_list(options : @clap.ArgMatches) -> Unit {
+  let json = options.get_flag("json")
+  let values = request_item_settings(options)
+  let (start, limit, since) = list_page_arguments(
+    options,
+    values["limit"].value,
   ) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid list argument", 2)
   }

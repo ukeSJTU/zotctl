@@ -103,6 +103,7 @@ fn command() -> @clap.Command {
     .about("Inspect items in a Zotero library")
     .subcommand_required(true)
     .subcommand(list_command())
+    .subcommand(children_command())
     .subcommand(
       selection_options(
         @clap.Command::new("get")
@@ -513,6 +514,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       let (action, options) = item.subcommand().unwrap()
       if action == "list" {
         return run_list(options)
+      }
+      if action == "children" {
+        return run_children(options)
       }
       let json = options.get_flag("json")
       let keys = options.get_many("key").unwrap()
