@@ -20,16 +20,26 @@ async fn cli(
   args : Array[String],
   input~ : @process.ProcessInput = Empty,
 ) -> @process.ProcessResult {
-  cli_command(args).run(stdin=input, stdout=Collect, stderr=Collect)
+  let home = @fs.tmpdir(prefix="zotctl-home-")
+  defer @fs.remove(home, recursive=true)
+  cli_command(args, home).run(stdin=input, stdout=Collect, stderr=Collect)
 }
 
 ///|
-fn cli_command(args : Array[String]) -> @process.Cmd {
+fn cli_command(args : Array[String], home : String) -> @process.Cmd {
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
     args,
     accepted_exit_code=_ => true,
-    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+    inherit_env=false,
+    extra_env={
+      "HOME": home,
+      "USERPROFILE": home,
+      "XDG_CONFIG_HOME": home,
+      "APPDATA": home,
+      "HTTP_PROXY": "http://127.0.0.1:1",
+      "NO_PROXY": "",
+    },
   )
 }
 
@@ -463,12 +473,17 @@ async test "no discovery before EOF even after consuming a full pipe of valid ke
           conn.end_response()
         })
       }
-      let child = cli_command([
-        "export",
-        "--stdin",
-        "--base-url",
-        "http://\{server.local_addr()}/api/",
-      ]).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      let home = @fs.tmpdir(prefix="zotctl-home-")
+      defer @fs.remove(home, recursive=true)
+      let child = cli_command(
+        [
+          "export",
+          "--stdin",
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+        ],
+        home,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
       let chunk = @utf8.encode(Array::make(8192, "ABCD2345\n").join(""))
       for _ in 0..<32 {
         child.stdin.write(chunk)
@@ -509,5 +524,56 @@ async test "malformed foreign selections fail validation before library mismatch
     if data.contains("bad") {
       assert_true(r.stderr_text().contains("0 InvalidKey"))
     }
+  }
+}
+
+///|
+async test "configured formats never silently fall back to BibTeX" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  let out = dir + "/old"
+  @fs.write_text(out, "old")
+  let args = ["ABCD2345", "EFGH5678", "--config", path]
+  for (fmt, code) in [("bad", "INVALID_CONFIG"), ("csv", "INVALID_INPUT")] {
+    @fs.write_text(path, "export.format='" + fmt + "'")
+    let (r, paths) = export_cli([..args, "-o", out])
+    assert_eq(paths, [])
+    assert_true(r.exit_code == 2 && r.stderr_text().contains(code))
+    assert_eq(@fs.read_text(out), "old")
+  }
+  let (r, _) = export_cli([..args, "--format", "bibtex"])
+  assert_eq(r.stdout_text(), NATIVE_BIB)
+}
+
+///|
+async test "selection syntax precedes target availability and library comparison" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  let out = dir + "/old"
+  @fs.write_text(out, "old")
+  let input = @utf8.encode(
+    "{\"data\":[\"ABCD2345\"],\"meta\":{\"schema_version\":1,\"library\":\"group:9\",\"server_id\":\"fixture-01\"}}",
+  )
+  for
+    (file, flags, bytes, code) in [
+      ("library='group:9'", [], input, "INVALID_CONFIG"),
+      (
+        "library='group:9'",
+        ["--library", "personal"],
+        input,
+        "LIBRARY_MISMATCH",
+      ),
+      ("bad=[", [], b"bad", "INVALID_INPUT"),
+    ] {
+    @fs.write_text(path, file)
+    let (r, paths) = export_cli(
+      ["--stdin", "--config", path, "-o", out, ..flags],
+      stdin=bytes,
+    )
+    assert_eq(paths, [])
+    assert_true(r.exit_code == 2 && r.stderr_text().contains(code))
+    assert_eq(@fs.read_text(out), "old")
   }
 }

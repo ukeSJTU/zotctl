@@ -68,10 +68,14 @@ async fn run_search(options : @clap.ArgMatches) -> Unit {
   )
   let json = options.get_flag("json")
   let all = options.get_flag("all")
-  let (start, limit) = (number(options, "start"), number(options, "limit")) catch {
+  let values = resource_settings(options)
+  let (start, limit) = (
+    number(options, "start"),
+    page_limit(options, values["limit"].value),
+  ) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid page bounds", 2)
   }
-  let result = configured_client(options)
+  let result = request_client(values)
     .personal_library()
     .items()
     .search(query, start?, limit?, all~) catch {

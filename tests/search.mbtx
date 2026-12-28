@@ -1,6 +1,7 @@
 ----
 import {
   "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",
@@ -15,11 +16,21 @@ fn main {
 
 ///|
 async fn cli(args : Array[String]) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-home-")
+  defer @fs.remove(home, recursive=true)
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
     args,
     accepted_exit_code=_ => true,
-    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+    inherit_env=false,
+    extra_env={
+      "HOME": home,
+      "USERPROFILE": home,
+      "XDG_CONFIG_HOME": home,
+      "APPDATA": home,
+      "HTTP_PROXY": "http://127.0.0.1:1",
+      "NO_PROXY": "",
+    },
   ).run(stdout=Collect, stderr=Collect)
 }
 
@@ -122,6 +133,8 @@ async fn run_items_cli(
             }
             let body : Json = if req.path.contains("start=9&") {
               []
+            } else if list && req.path.contains("limit=1&") {
+              [a]
             } else if first {
               if req.path.contains("/top?") {
                 [a, file]
@@ -522,4 +535,37 @@ async test "empty keys and failed scans emit zero bytes" {
   let (failed, _) = run_items_cli(["--refs"], failure=412)
   assert_eq(failed.stdout_text(), "")
   assert_eq(failed.exit_code, 4)
+}
+
+///|
+async test "configured limits apply to search and list but not all" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "library='group:3'\nlimit=1")
+  for list in [false, true] {
+    let args = ["--config", path, "--library", "personal"]
+    let (r, paths) = run_items_cli([..args, "--json"], list~)
+    assert_eq(r.stderr_text(), "")
+    assert_true(
+      @json.parse(r.stdout_text()) is { "meta": { "limit": 1, .. }, .. },
+    )
+    if list {
+      assert_true(paths.get(1) is Some(p) && p.contains("limit=1&"))
+    }
+    let (all, _) = run_items_cli([..args, "--all", "--json"], list~)
+    assert_eq(all.stderr_text(), "")
+    assert_true(
+      @json.parse(all.stdout_text()) is { "meta": { "limit": Null, .. }, .. },
+    )
+    let (over, _) = run_items_cli([..args, "--limit", "2", "--json"], list~)
+    assert_eq(over.stderr_text(), "")
+    assert_true(
+      @json.parse(over.stdout_text()) is { "meta": { "limit": 2, .. }, .. },
+    )
+  }
+  let (r, _) = run_items_cli([
+    "--config", path, "--library", "personal", "--keys",
+  ])
+  assert_eq(r.stdout_text().trim().split("\n").count(), 1)
 }

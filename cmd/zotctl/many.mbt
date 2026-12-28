@@ -29,7 +29,7 @@ fn lookup_json(entry : @sdk.Lookup) -> Json {
 ///|
 async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
   let json = options.get_flag("json")
-  let r = configured_client(options).personal_library().items().get_many(keys) catch {
+  let r = personal_client(options).personal_library().items().get_many(keys) catch {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }

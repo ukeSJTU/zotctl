@@ -21,11 +21,21 @@ fn page_options(command : @clap.Command) -> @clap.Command {
 }
 
 ///|
+fn page_limit(options : @clap.ArgMatches, value : String) -> Int32? raise {
+  if options.get_flag("all") {
+    return number(options, "limit")
+  }
+  guard decimal_digits(value) else { fail("invalid limit") }
+  Some(@string.parse_int(value, radix=10))
+}
+
+///|
 async fn run_list(options : @clap.ArgMatches) -> Unit {
   let json = options.get_flag("json")
+  let values = resource_settings(options)
   let (start, limit, since) = (
     number(options, "start"),
-    number(options, "limit"),
+    page_limit(options, values["limit"].value),
     options
     .get_one("since")
     .map(s => {
@@ -35,7 +45,7 @@ async fn run_list(options : @clap.ArgMatches) -> Unit {
   ) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid list argument", 2)
   }
-  let result = configured_client(options)
+  let result = request_client(values)
     .personal_library()
     .items()
     .list(

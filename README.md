@@ -28,7 +28,7 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
-## Manage user settings offline
+## Manage user settings
 
 ```sh
 zotctl config path
@@ -39,7 +39,22 @@ zotctl --config settings.toml config get limit --limit 30
 The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
-run the demo. This release only reads settings in the config commands.
+run the demo. Status uses the connection settings without selecting a
+library. Search, item and export commands also select a library. A group
+selection fails rather than falling back to personal data; only the
+personal library and BibTeX exports are supported so far. Use `--all`
+to ignore the configured page size, not an explicit `--limit`.
+
+### Apply settings to local requests
+
+These examples require the local Zotero service:
+
+```sh
+zotctl --config settings.toml item list --library personal --json
+ZOTCTL_LIMIT=5 zotctl search "transformer" --keys
+```
+
+Export rejects an output path matching the selected configuration file.
 
 The default location is `$XDG_CONFIG_HOME/zotctl/config.toml` or
 `~/.config/zotctl/config.toml` on Unix and

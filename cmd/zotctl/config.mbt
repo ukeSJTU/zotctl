@@ -230,6 +230,69 @@ fn parse_settings(text : String) -> Map[String, String] raise {
 }
 
 ///|
+priv struct ResolvedSetting {
+  value : String
+  source : String
+}
+
+///|
+fn effective_settings(
+  options : @clap.ArgMatches,
+  file : Map[String, String],
+  inspect~ : Bool,
+) -> Map[String, ResolvedSetting] raise {
+  let result = Map([])
+  for setting in settings {
+    let field = setting.field
+    let env = "ZOTCTL_" + field.replace_all(old=".", new="_").to_upper()
+    let variable = @env.get_env_var(env)
+    if variable is Some(v) {
+      check_setting(field, v)
+    }
+    let flag = options.get_one(setting.flag)
+    if flag is Some(v) &&
+      (inspect || field is ("base_url" | "timeout_ms" | "library")) {
+      check_setting(field, v)
+    }
+    let (value, source) = match (flag, variable, file.get(field)) {
+      (Some(v), _, _) => (v, "cli")
+      (_, Some(v), _) => (v, "env")
+      (_, _, Some(v)) => (v, "file")
+      _ => (setting.default_value, "default")
+    }
+    result[field] = { value, source, }
+  }
+  result
+}
+
+///|
+async fn request_settings(
+  options : @clap.ArgMatches,
+) -> Map[String, ResolvedSetting] {
+  try {
+    let path = config_path(options)
+    let file = file_values(path, options.get_one("config") is Some(_))
+    effective_settings(options, file, inspect=false)
+  } catch {
+    _ =>
+      report(
+        options.get_flag("json"),
+        "INVALID_CONFIG",
+        "INVALID_CONFIG: invalid settings",
+        2,
+      )
+  }
+}
+
+///|
+fn request_client(values : Map[String, ResolvedSetting]) -> @sdk.Client raise {
+  @sdk.Client::new(
+    base_url=values["base_url"].value,
+    timeout_ms=@string.parse_int(values["timeout_ms"].value, radix=10),
+  )
+}
+
+///|
 async fn run_config(command : @clap.ArgMatches) -> Unit {
   let (action, options) = command.subcommand().unwrap()
   if action is ("get" | "set" | "unset") &&
@@ -335,33 +398,18 @@ async fn run_config(command : @clap.ArgMatches) -> Unit {
     let table = [["Field", "Value", "Source"]]
 
     let rows : Array[Json] = []
+    let values = effective_settings(options, file, inspect=true) catch {
+      _ =>
+        return report(
+          json, "INVALID_CONFIG", "INVALID_CONFIG: invalid setting", 2,
+        )
+    }
     for setting in settings {
       let field = setting.field
-      let env = "ZOTCTL_" + field.replace_all(old=".", new="_").to_upper()
-      let flag = options.get_one(setting.flag)
-      let variable = @env.get_env_var(env)
-      for candidate in [flag, variable] {
-        if candidate is Some(v) {
-          check_setting(field, v) catch {
-            _ =>
-              return report(
-                options.get_flag("json"),
-                "INVALID_CONFIG",
-                "INVALID_CONFIG: invalid setting",
-                2,
-              )
-          }
-        }
-      }
       if action == "get" && options.get_one("field") != Some(field) {
         continue
       }
-      let (raw, source) = match (flag, variable, file.get(field)) {
-        (Some(v), _, _) => (v, "cli")
-        (_, Some(v), _) => (v, "env")
-        (_, _, Some(v)) => (v, "file")
-        _ => (setting.default_value, "default")
-      }
+      let { value: raw, source, } = values[field]
       let value = if numeric_setting(setting.field) {
         Json::number(@string.parse_int(raw).to_double())
       } else {

@@ -12,6 +12,7 @@ fn export_command() -> @clap.Command {
     .action(SetTrue)
     .help("Read a selection or one key per line"),
   )
+  .arg(@clap.Arg::new("library").long("library"))
   .arg(@clap.Arg::new("output").short('o').long("output"))
   .arg(@clap.Arg::new("format").long("format"))
   .arg(@clap.Arg::new("key").index(1).num_args(@clap.ValueRange::at_least(1)))
@@ -23,11 +24,38 @@ async fn[T] export_error(code : String, message : String, exit : Int32) -> T {
 }
 
 ///|
+async fn matches_config(output : String, config : String) -> Bool {
+  let out = @path.Path(output)
+  let selected = @path.Path(config)
+  if out.resolve() == selected.resolve() {
+    return true
+  }
+  if @fs.exists(config) {
+    return @fs.exists(output) && @fs.realpath(output) == @fs.realpath(config)
+  }
+  // A default file can be absent even when its directory has aliases.
+  let parent = selected.dirname().to_string()
+  if !@fs.exists(parent) {
+    return false
+  }
+  let actual = out.dirname().to_string()
+  if !@fs.exists(actual) || @fs.realpath(actual) != @fs.realpath(parent) {
+    return false
+  }
+  match @directories.platform() {
+    Windows | Darwin =>
+      out.basename().to_owned().to_lower() ==
+      selected.basename().to_owned().to_lower()
+    _ => out.basename() == selected.basename()
+  }
+}
+
+///|
 async fn run_export(options : @clap.ArgMatches) -> Unit {
-  let (keys, source_server_id) = if options.get_flag("stdin") {
+  let (keys, source_server_id, foreign) = if options.get_flag("stdin") {
     read_selection()
   } else {
-    (options.get_many("key").unwrap_or([]), None)
+    (options.get_many("key").unwrap_or([]), None, false)
   }
   if keys.is_empty() ||
     options.get_one("format").unwrap_or("bibtex") != "bibtex" ||
@@ -36,9 +64,26 @@ async fn run_export(options : @clap.ArgMatches) -> Unit {
       "INVALID_INPUT", "expected keys, BibTeX and a non-empty output path", 2,
     )
   }
-  let client = client_from_options(options) catch {
-    _ => return export_error("INVALID_CONFIG", "invalid URL or timeout", 2)
+  let values = resource_settings(options)
+  if foreign {
+    return export_error(
+      "LIBRARY_MISMATCH", "selection belongs to another library", 2,
+    )
   }
+  if values["export.format"].value != "bibtex" {
+    return export_error("INVALID_INPUT", "unsupported export format", 2)
+  }
+  if options.get_one("output") is Some(output) {
+    let conflict = matches_config(output, config_path(options)) catch {
+      _ => return export_error("IO_ERROR", "cannot check output path", 1)
+    }
+    if conflict {
+      return export_error(
+        "INVALID_INPUT", "output conflicts with configuration", 2,
+      )
+    }
+  }
+  let client = request_client(values)
   if source_server_id is Some(id) {
     let info = client.server_info() catch {
       @sdk.ClientError(f) =>

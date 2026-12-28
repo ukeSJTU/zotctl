@@ -1,6 +1,7 @@
 ----
 import {
   "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",
@@ -15,11 +16,21 @@ fn main {
 
 ///|
 async fn cli(args : Array[String]) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-home-")
+  defer @fs.remove(home, recursive=true)
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
     args,
     accepted_exit_code=_ => true,
-    extra_env={ "HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": "" },
+    inherit_env=false,
+    extra_env={
+      "HOME": home,
+      "USERPROFILE": home,
+      "XDG_CONFIG_HOME": home,
+      "APPDATA": home,
+      "HTTP_PROXY": "http://127.0.0.1:1",
+      "NO_PROXY": "",
+    },
   ).run(stdout=Collect, stderr=Collect)
 }
 

@@ -1,5 +1,5 @@
 ///|
-async fn read_selection() -> (Array[String], String?) {
+async fn read_selection() -> (Array[String], String?, Bool) {
   let mut source_server_id = None
   let mut foreign = false
 
@@ -75,17 +75,13 @@ async fn read_selection() -> (Array[String], String?) {
   if lines.is_empty() {
     return export_error("INVALID_INPUT", "empty selection", 2)
   }
-  if foreign {
-    return export_error(
-      "LIBRARY_MISMATCH", "selection belongs to another library", 2,
-    )
-  }
-  (lines, source_server_id)
+  (lines, source_server_id, foreign)
 }
 
 ///|
 fn selection_options(command : @clap.Command) -> @clap.Command {
   local_options(command)
+  .arg(@clap.Arg::new("library").long("library"))
   .arg(
     @clap.Arg::new("keys")
     .long("keys")

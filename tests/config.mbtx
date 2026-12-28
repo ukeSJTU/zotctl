@@ -718,3 +718,207 @@ async test "list reports file then default after set and unset" {
     )
   }
 }
+
+///|
+async fn with_probe(run : async (String, Array[String]) -> Unit) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        conn.send_response(403, "Forbidden")
+        conn.end_response()
+      })
+    }
+    run("http://\{server.local_addr()}/api/", paths)
+  }
+}
+
+///|
+async test "status uses the selected settings without selecting a library" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "library='group:9'\nbase_url='http://127.0.0.1:1/api/'")
+  with_probe() <| ((url, paths) => {
+    let r = config(["--config", path, "status", "--base-url", url, "--json"], {})
+    assert_eq(paths, ["/api/"])
+    assert_eq(r.exit_code, 1)
+  })
+}
+
+///|
+async test "resource commands reject unavailable libraries before discovery" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "library='group:9'")
+  with_probe() <| ((url, paths) => {
+    for
+      args in [
+        ["item", "get", "ABCD2345"],
+        ["item", "get", "ABCD2345", "BCDE2345"],
+        ["item", "list"],
+        ["search", "test"],
+        ["export", "ABCD2345"],
+      ] {
+      let json = if args[0] == "export" { [] } else { ["--json", "--verbose"] }
+      for
+        flags in [
+          ["--library", "group:9"],
+          ["--library", "group:0"],
+          ["--library", ""],
+          ["--config", path],
+        ] {
+        let r = config([..args, ..flags, ..json, "--base-url", url], {
+          "HOME": dir,
+          "USERPROFILE": dir,
+        })
+        assert_eq(r.exit_code, 2)
+        assert_eq(r.stdout_text(), "")
+        assert_true(r.stderr_text().contains("INVALID_CONFIG"))
+      }
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "export cannot replace default or explicit configuration" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let env = {
+    "HOME": dir,
+    "USERPROFILE": dir,
+    "XDG_CONFIG_HOME": dir,
+    "APPDATA": dir,
+  }
+  let path = dir + "/zotctl/config.toml"
+  @fs.mkdir(dir + "/zotctl")
+  @fs.write_text(path, "limit=3")
+  with_probe() <| ((url, paths) => {
+    for flags in [[], ["--config", path]] {
+      for out in [path, "./zotctl/../zotctl/config.toml"] {
+        let r = config(
+          ["export", "ABCD2345", ..flags, "-o", out, "--base-url", url],
+          env,
+          cwd=dir,
+        )
+        assert_eq(r.exit_code, 2)
+        assert_true(r.stderr_text().contains("INVALID_INPUT"))
+        assert_eq(@fs.read_text(path), "limit=3")
+      }
+    }
+    if @env.get_env_var("OS") != Some("Windows_NT") {
+      @fs.remove(path)
+      @fs.symlink(target=dir + "/zotctl", dir + "/alias")
+      let r = config(
+        ["export", "ABCD2345", "-o", "alias/config.toml", "--base-url", url],
+        env,
+        cwd=dir,
+      )
+      assert_true(r.exit_code == 2 && r.stderr_text().contains("INVALID_INPUT"))
+      assert_false(@fs.exists(path))
+    }
+    assert_eq(paths, [])
+  })
+}
+
+///|
+async test "invalid settings fail before any request even under overrides" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "limit=3")
+  with_probe() <| ((url, paths) => {
+    for
+      (args, env) in [
+        (["--config", path, "item", "list", "--config", path], {}),
+        (
+          ["item", "--config", path, "get", "ABCD2345"],
+          { "ZOTCTL_CITATION_STYLE": "SECRET\n" },
+        ),
+        (["search", "--all", "--config", path], { "ZOTCTL_LIMIT": "SECRET" }),
+        (["status", "--config", path], { "ZOTCTL_BASE_URL": "SECRET" }),
+        (["status", "--config", dir + "/missing"], {}),
+      ] {
+      let r = config([..args, "--verbose", "--json", "--base-url", url], env)
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_text(), "")
+      assert_false(r.stderr_text().contains("SECRET"))
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "INVALID_CONFIG", .. }, .. },
+      )
+    }
+    assert_eq(paths, [])
+  })
+}
+
+///|
+async test "default file, environment and flags control request timeout and paging" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/zotctl/config.toml"
+  @fs.mkdir(dir + "/zotctl")
+  @fs.write_text(
+    path, "timeout_ms=40\nlimit=3\nbase_url='http://127.0.0.1:1/api/'",
+  )
+  let env = {
+    "XDG_CONFIG_HOME": dir,
+    "APPDATA": dir,
+    "HOME": dir,
+    "USERPROFILE": dir,
+  }
+  assert_eq(
+    config(["config", "get", "base_url"], env).stdout_text(),
+    "http://127.0.0.1:1/api/\tfile\n",
+  )
+  env["ZOTCTL_BASE_URL"] = "http://127.0.0.1:2/api/"
+  assert_eq(
+    config(["config", "get", "base_url"], env).stdout_text(),
+    "http://127.0.0.1:2/api/\tenv\n",
+  )
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        if req.path == "/api/" {
+          @async.sleep(150)
+          conn.send_response(200, "OK", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "fixture-01",
+          }) catch {
+            _ => return
+          }
+        } else {
+          conn.send_response(403, "Forbidden")
+        }
+        conn.end_response() catch {
+          _ => ()
+        }
+      })
+    }
+    let flags = ["--base-url", "http://\{server.local_addr()}/api/", "--json"]
+    let r = config(["status", ..flags], env)
+    assert_true(r.stderr_text().contains("TIMEOUT"))
+    env["ZOTCTL_TIMEOUT_MS"] = "3000"
+    env["ZOTCTL_LIMIT"] = "7"
+    assert_eq(config(["item", "list", ..flags], env).exit_code, 1)
+    assert_true(paths.last().unwrap().contains("limit=7&"))
+    env["ZOTCTL_TIMEOUT_MS"] = "40"
+    for keys in [["ABCD2345"], ["ABCD2345", "EFGH5678"]] {
+      let r = config(
+        ["item", "--config", path, "get", ..keys, "--timeout", "3000", ..flags],
+        env,
+      )
+      assert_eq(r.exit_code, 1)
+      assert_true(paths.last().unwrap().contains("/items"))
+    }
+  }
+}

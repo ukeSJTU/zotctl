@@ -144,22 +144,24 @@ fn number(options : @clap.ArgMatches, name : String) -> Int32? raise {
 }
 
 ///|
-fn client_from_options(options : @clap.ArgMatches) -> @sdk.Client raise {
-  let timeout_ms = number(options, "timeout")
-  @sdk.Client::new(base_url?=options.get_one("base-url"), timeout_ms?)
+async fn resource_settings(
+  options : @clap.ArgMatches,
+) -> Map[String, ResolvedSetting] {
+  let values = request_settings(options)
+  if values["library"].value != "personal" {
+    return report(
+      options.get_flag("json"),
+      "INVALID_CONFIG",
+      "INVALID_CONFIG: group libraries are not available",
+      2,
+    )
+  }
+  values
 }
 
 ///|
-async fn configured_client(options : @clap.ArgMatches) -> @sdk.Client {
-  client_from_options(options) catch {
-    _ =>
-      report(
-        options.get_flag("json"),
-        "INVALID_CONFIG",
-        "Invalid local API URL or timeout",
-        2,
-      )
-  }
+async fn personal_client(options : @clap.ArgMatches) -> @sdk.Client {
+  request_client(resource_settings(options))
 }
 
 ///|
@@ -293,40 +295,28 @@ async fn main {
       return
     }
   }
-  if matches.get_one("config") is Some(_) &&
-    matches.subcommand() is Some((name, sub)) &&
-    name != "config" &&
-    name != "demo" {
-    let options = if sub.subcommand() is Some((_, leaf)) { leaf } else { sub }
-    return report(
-      name != "export" && options.get_flag("json"),
-      "INVALID_CONFIG",
-      "INVALID_CONFIG: --config is only available for config commands",
-      2,
-    )
+  if matches.subcommand() is Some((name, sub)) && name != "demo" {
+    let mut seen = false
+    for arg in args {
+      if arg == "--" {
+        break
+      }
+      if arg == "--config" || arg.has_prefix("--config=") {
+        if seen {
+          let leaf = if sub.subcommand() is Some((_, cmd)) { cmd } else { sub }
+          return report(
+            leaf.get_flag("json"),
+            "INVALID_CONFIG",
+            "INVALID_CONFIG: repeated --config",
+            2,
+          )
+        }
+        seen = true
+      }
+    }
   }
   match matches.subcommand() {
-    Some(("config", options)) => {
-      let mut seen = false
-      for arg in args {
-        if arg == "--" {
-          break
-        }
-        if arg == "--config" || arg.has_prefix("--config=") {
-          if seen {
-            let (_, leaf) = options.subcommand().unwrap()
-            return report(
-              leaf.get_flag("json"),
-              "INVALID_CONFIG",
-              "INVALID_CONFIG: repeated --config",
-              2,
-            )
-          }
-          seen = true
-        }
-      }
-      run_config(options)
-    }
+    Some(("config", options)) => run_config(options)
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
     Some(("item", item)) => {
@@ -342,7 +332,7 @@ async fn main {
       let key = @sdk.ItemKey::parse(keys[0]) catch {
         _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
       }
-      let client = configured_client(options)
+      let client = personal_client(options)
       let value = client.personal_library().items().get(key) catch {
           @sdk.ClientError(f) => return report_failure(json, f)
           e => raise e
@@ -365,7 +355,7 @@ async fn main {
     }
     Some(("status", options)) => {
       let json = options.get_flag("json")
-      let client = configured_client(options)
+      let client = request_client(request_settings(options))
       let info = client.server_info() catch {
         @sdk.ClientError(f) => return report_failure(json, f)
         e => raise e
