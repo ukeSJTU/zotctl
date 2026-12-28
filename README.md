@@ -156,10 +156,10 @@ instance, selected library, optional parent key and version, and a fresh
 the service; it does not establish that a group exists. A parent read accepts
 a missing response instance header, as `Items::get` does; this is not proof
 of origin. Preview does not request permission, write, reserve the target, or
-guarantee that a subsequent write will succeed. The SDK supports single-note
-creation in a group, but not group batch or multi-batch creation or note
-updates (including their previews). CLI `note create` still rejects group
-targets even with `--dry-run`.
+guarantee that a subsequent write will succeed. The SDK supports creating one
+note or submitting one batch in a group, but not group multi-batch creation
+or note updates (including their previews). CLI `note create` still rejects
+group targets even with `--dry-run`.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -332,11 +332,15 @@ for a group child note.
 ## Submit a batch of notes with the SDK
 
 Use `items.create_batch(drafts)` to prepare 1–50 standalone or child notes
-as one operation. It copies the ordered draft array without contacting
-Zotero. Identical drafts remain separate entries. Pass an explicit grant
-from `client.authorize(app_name)` to `batch.submit(grant)` to **write** to a
-trusted, controlled loopback service. Each attempt rediscovers the target
-and checks each distinct parent before sending one POST. If a parent read
+as one operation in the selected personal or group library. It copies the
+ordered draft array without contacting Zotero. Identical drafts remain
+separate entries. Pass an explicit grant from `client.authorize(app_name)` to
+`batch.submit(grant)` to **write** to a trusted, controlled loopback service.
+Each attempt rediscovers the instance and checks each distinct parent in the
+selected library before sending one POST to that library. An exact match
+between a credential or write token and the instance ID, a parent key, or
+the canonical group ID returns `InputError` before any request and does not
+spend the grant. A shared substring is not a collision. If a parent read
 succeeds after waiting for a retry or cooldown, discovery and all parent
 checks restart once. If a parent read succeeds after another such wait,
 submission stops with `InputError`; fresh preflight is needed. If the read
@@ -350,14 +354,20 @@ After the previous `submit` call has ended, inspect `batch.outcomes()`.
 Retry the same operation only if it returns `None`, meaning nothing was
 dispatched. A single-use grant is spent once dispatch begins. Neither a
 repeated-token response nor a matching note proves that a write succeeded.
-The read-only check shares one scan across uncertain positions but retains
-each position's response keys and candidates separately. Never blindly
-resubmit the batch or start a replacement batch.
+The read-only check shares one scan of the requested library on the original
+instance across uncertain positions, retaining each position's response keys
+and candidates separately. A wrong-library receipt cannot change what is
+scanned. Never blindly resubmit the batch or start a replacement batch.
 
-Run the offline mixed-result example from `examples/writing`:
+Run the offline personal mixed-result example from `examples/writing`, or the
+[offline group batch example](examples/groups/group_create_batch_test.mbt)
+from `examples/groups`:
 
 ```sh
+# From examples/writing:
 moon test --target native ./preview --filter 'submit a mixed note batch*'
+# From examples/groups:
+moon test --target native . --filter '*submits a mixed batch*'
 ```
 
 ## Submit successive batches of notes with the SDK
@@ -826,10 +836,10 @@ keys, or use `export_keys` for raw strings. Preflight and native conversion use
 only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
 for CLI examples and selection rules. The SDK supports
-[previewing and submitting one group note](#submit-one-note-with-the-sdk).
-Group batch and multi-batch creation and `Notes` update previews and
-submissions still fail locally (`InputError`); CLI `note create` remains
-personal-only.
+[previewing and submitting one group note](#submit-one-note-with-the-sdk)
+and [submitting one group batch](#submit-a-batch-of-notes-with-the-sdk).
+Group multi-batch creation and `Notes` update previews and submissions still
+fail locally (`InputError`); CLI `note create` remains personal-only.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group
@@ -837,7 +847,9 @@ metadata, single-item and multi-key reads, top-level pages with conditional
 304, direct children including a synthetic annotation, search through a child
 note, BibTeX export, and child-note creation preview. The
 [group creation example](examples/groups/group_create_test.mbt) explicitly
-requests a grant and submits a child note:
+requests a grant and submits a child note. The
+[group batch example](examples/groups/group_create_batch_test.mbt) submits one
+batch and checks the mixed report and recovery evidence:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

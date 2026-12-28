@@ -14,8 +14,9 @@ struct CreateBatchOperation {
 }
 
 ///|
-/// Prepare one ordered batch of 1–50 new notes without contacting Zotero.
-/// The operation keeps its own copy of the draft array, including duplicates.
+/// Prepare one ordered batch of 1–50 standalone or child notes in the selected
+/// personal or group library without contacting Zotero. The operation keeps
+/// its own copy of the draft array, including duplicates.
 ///
 /// ```mbt check
 /// test {
@@ -78,10 +79,15 @@ pub fn CreateBatchOperation::outcomes(
 }
 
 ///|
-/// Recheck the target and every distinct parent, then submit once with
-/// explicit local permission. The result positions match the draft positions.
-/// Retry only after the previous call has ended without dispatching. A
-/// parent read that succeeds after a wait restarts preflight once; a second
+/// Recheck the instance and every distinct parent in the selected library,
+/// then submit once with a grant from `Client::authorize`. Before any request,
+/// reject exact credential or write-token collisions with the instance ID,
+/// canonical group ID, or parent keys without spending the grant.
+/// Results match input positions. `Failed` does not guarantee rollback, and
+/// `Unknown` may contain read-only evidence from the requested library, not
+/// proof of creation. Never replay a dispatched batch; retry the same
+/// operation only if the previous call ended with `outcomes()` still `None`.
+/// A parent read that succeeds after a wait restarts preflight once; a second
 /// such success raises InputError so the caller can try fresh preflight.
 ///
 /// ```mbt check
@@ -107,8 +113,8 @@ async fn CreateBatchOperation::submit_batch(
   prior_created~ : Set[String] = Set([]),
   history_secrets~ : Set[String] = Set([]),
 ) -> Unit {
-  self.items.library.require_personal(CREATE_BATCH)
-  let client = self.items.library.client
+  let library = self.items.library
+  let client = library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
@@ -132,7 +138,7 @@ async fn CreateBatchOperation::submit_batch(
     Json::array(self.drafts.map(d => d.to_json())).stringify(),
   )
   let request : Request = {
-    url: client.item_write_url(Personal),
+    url: client.item_write_url(library.target_id()),
     operation: CREATE_BATCH,
     require_instance_on_success: false,
     headers: {
@@ -229,7 +235,7 @@ fn CreateBatchOperation::unconfirmed(
     Unknown({
       index,
       server_id: id,
-      library: Personal,
+      library: self.items.library.target_id(),
       parent: draft.parent,
       parent_version: draft.parent.bind(key => parents.get(key.0)),
       failure,
@@ -257,6 +263,10 @@ fn CreateBatchOperation::valid_identifiers(
   allowed : (String) -> Bool,
 ) -> Bool {
   allowed(id.0) &&
+  (match self.items.library.target_id() {
+    Personal => true
+    Group(group) => allowed(group.0.to_string())
+  }) &&
   self.drafts
   .iter()
   .all(draft => {

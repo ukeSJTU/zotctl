@@ -36,13 +36,14 @@ async fn group_write_parent(
   conn : @http.ServerConnection,
   id : String,
   version : String,
+  key~ : String = "ABCD2345",
 ) -> Unit {
   conn.send_response(200, "Parent", extra_headers={
     "Zotero-Server-ID": "writer",
     "Last-Modified-Version": version,
   })
   let item : Json = {
-    "key": "ABCD2345",
+    "key": key,
     "version": @json.parse(version, preserve_number_repr=true),
     "library": write_library(id),
     "data": { "itemType": "book", "title": "Synthetic parent" },

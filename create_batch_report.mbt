@@ -21,6 +21,7 @@ fn CreateBatchOperation::decode_batch(
     operation=CREATE_BATCH,
     status=200,
   )
+  let library = self.items.library.target_id()
   let results = self.unconfirmed(id, parents, invalid)
   let doc = parse_creation_report(reply.body) catch { _ => return results }
   let owners : Map[String, Int32] = Map([])
@@ -76,7 +77,7 @@ fn CreateBatchOperation::decode_batch(
       ids.get(pos) is Some(String(key)) &&
       !shared.contains(key) &&
       allowed(key) {
-      let item = decode_item(obj, id) catch { _ => continue }
+      let item = decode_item(obj, id, library~) catch { _ => continue }
       if item.key.0 == key && matches_note(item, draft.parent) {
         results[index] = Created(item.key, item.version)
       }

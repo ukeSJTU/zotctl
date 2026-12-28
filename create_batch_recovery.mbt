@@ -23,7 +23,7 @@ async fn CreateBatchOperation::reconcile_batch(
   }
   let seen : Set[String] = Set([])
   let mut repeated = false
-  let library : LibraryId = Personal
+  let library = self.items.library.target_id()
 
   let query = ItemQuery::new()
   for start = 0, bounds = None {
