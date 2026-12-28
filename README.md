@@ -152,6 +152,25 @@ in `after`. It neither requests permission nor writes. It does not
 reserve the target: check again before submitting. The example tests
 use a synthetic loopback service for this step. Run `moon test --target native ./preview` from `examples/writing`.
 
+## Preview a note from the terminal
+
+```sh
+zotctl note create --dry-run --parent ABCD2345 --file summary.html
+printf '%s' 'A & B' | zotctl note create --dry-run --stdin --json
+```
+
+Choose exactly one of `--text VALUE`, `--file PATH` (a regular file,
+not a symlink), or `--stdin` (UTF-8 through EOF, not a key selection).
+Arguments can appear in process listings. Prefer stdin for sensitive
+notes. Use `--format text` or `--format html` to override the default:
+files ending in `.html` or `.htm` are treated as trusted HTML, everything
+else as text. HTML is **not sanitized**.
+
+The command requires `--dry-run` and works only in the personal library.
+It never requests authorization or writes. Check the target again before
+submitting. JSON reports `meta.dry_run`, the intended `data.after`, and
+the observed `data.parent_version` (null for standalone notes).
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears

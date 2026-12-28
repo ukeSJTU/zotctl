@@ -1,5 +1,6 @@
 ----
 import {
+  "moonbitlang/core/env",
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",
   "moonbitlang/core/json",
@@ -39,6 +40,7 @@ async fn fixture_build(root : String, fallback : String) -> String {
       if name == "moon.pkg" ||
         name == "moon.mod" ||
         name == "stage.c" ||
+        name == "note_file.c" ||
         (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
         let path = dir + "/" + name
         let raw = @fs.read_text(".." + path)
@@ -903,4 +905,458 @@ async test "auth commands isolate grants and credentials by discovered instance"
       before,
     )
   }
+}
+
+///|
+async test "note preview never authorizes or writes" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let fallback_url = "http://\{fallback.local_addr()}/api/"
+  let exe = fixture_build(root, fallback_url)
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = [
+    "note",
+    "create",
+    "--base-url",
+    "http://\{server.local_addr()}/api/",
+  ]
+  let args = base + ["--dry-run"]
+  let json = args + ["--json", "--verbose"]
+  let both = { "FIXTURE_TERMINALS": "both" }
+  let paths = []
+  let mut version = "0"
+  let mut root_status = 200
+  let mut detail_status = 200
+  let mut detail = "{\"itemType\":\"book\",\"title\":\"ParentMarker\"}"
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        assert_true(conn.read_all().is_empty())
+        for
+          name in [
+            "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token", "If-Modified-Since-Version",
+            "If-None-Match",
+          ] {
+          assert_true(req.headers.get(name) is None)
+        }
+        for _, value in req.headers {
+          assert_false(value.contains("SensitiveMarker"))
+        }
+        paths.push(req.path)
+        if req.path == "/api/" {
+          assert_true(req.headers.get("Zotero-Server-ID") is None)
+          conn.send_response(root_status, "Root", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "preview",
+          })
+        } else {
+          assert_eq(req.path, "/api/users/0/items/ABCD2345")
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("preview"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          conn.send_response(detail_status, "Book", extra_headers={
+            "Last-Modified-Version": version,
+            "Zotero-Server-ID": "preview",
+          })
+          conn.write(
+            @utf8.encode(
+              "{\"key\":\"ABCD2345\",\"library\":{\"type\":\"user\",\"id\":0},\"version\":" +
+              version +
+              ",\"data\":" +
+              detail +
+              "}",
+            ),
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let help = run_auth(exe, home, base + ["--help"], env=both)
+    assert_eq(help.exit_code, 0)
+    for word in ["--dry-run", "--stdin", "trusted", "process"] {
+      assert_true(help.stdout_text().contains(word))
+    }
+    for
+      flags in [
+        ["--stdin=SensitiveMarker"],
+        ["--text", "SensitiveMarker", "--text", "B"],
+        ["--file"],
+        ["--keys"],
+      ] {
+      let bad = run_auth(exe, home, json + flags, env=both)
+      assert_eq(bad.exit_code, 2)
+      assert_eq(bad.stdout_text(), "")
+      assert_true(bad.stderr_text().contains("Usage"))
+      assert_false(bad.stderr_text().contains("SensitiveMarker"))
+    }
+    for
+      input in [
+        base + ["--json", "--text", "SensitiveMarker"],
+        json,
+        json + ["--stdin", "--text", "SensitiveMarker"],
+        json + ["--text", "X", "--format", "unknown"],
+        json + ["--parent", "bad", "--stdin"],
+      ] {
+      check_failure(
+        run_auth(exe, home, input, env=both),
+        2,
+        "INVALID_INPUT",
+        None,
+      )
+    }
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    assert_true(paths.is_empty())
+    let flags = ["--text", " SensitiveMarker & <X>\n "]
+    let ok = run_auth(exe, home, json + flags, env=both)
+    let planned : Json = {
+      "data": {
+        "action": "create",
+        "before": null,
+        "after": {
+          "itemType": "note",
+          "note": "<p> SensitiveMarker &amp; &lt;X&gt;<br> </p>",
+        },
+        "parent_version": null,
+      },
+      "meta": {
+        "schema_version": 1,
+        "dry_run": true,
+        "server_id": "preview",
+        "library": "personal",
+      },
+    }
+    assert_eq(ok.stdout_text(), planned.stringify() + "\n")
+    assert_eq(ok.exit_code, 0)
+    assert_eq(ok.stderr_text(), "")
+    assert_eq(paths, ["/api/"])
+    paths.clear()
+    fn preview_body(s : String) -> String raise {
+      guard @json.parse(s)
+        is { "data": { "after": { "note": String(value), .. }, .. }, .. } else {
+        fail("missing note")
+      }
+      value
+    }
+    async fn feed(argv : Array[String]) -> @process.Process {
+      @process.Cmd(exe, argv, cwd=home, inherit_env=false, extra_env=both, accepted_exit_code=_ => {
+        true
+      }).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+    }
+    let controls = "X\u001b\u007f\u009b\u2028\u2029Y"
+    for flag in ["--quiet", "--verbose"] {
+      let r = run_auth(
+        exe,
+        home,
+        args + [flag, "--text", controls, "--non-interactive"],
+        env=both,
+      )
+      assert_eq(r.exit_code, 0)
+      assert_eq(
+        r.stderr_text(),
+        if flag == "--verbose" {
+          "note create: ok\n"
+        } else {
+          ""
+        },
+      )
+      let out = r.stdout_text()
+      for
+        token in [
+          "Dry run", "create", "personal", "preview", "standalone", "before", "null",
+          "X", "Y",
+        ] {
+        assert_true(out.contains(token))
+      }
+      guard out.strip_prefix("Dry run: create standalone note ")
+        is Some(payload) else {
+        fail("expected preview")
+      }
+      assert_eq(preview_body(payload.to_owned()), "<p>" + controls + "</p>")
+      for c in ["\u001b", "\u007f", "\u009b", "\u2028", "\u2029"] {
+        assert_false(out.contains(c))
+      }
+    }
+    let raw = run_auth(
+      exe,
+      home,
+      json + ["--text", controls, "--format", "html"],
+      env=both,
+    )
+    assert_eq(preview_body(raw.stdout_text()), controls)
+    assert_eq(paths, ["/api/", "/api/", "/api/"])
+    paths.clear()
+    let child = json + ["--parent", "ABCD2345", "--file", "summary.html"]
+    let content = " <b>SensitiveMarker</b>\r\n"
+    @fs.write_text(home + "/summary.html", content)
+    for number in ["0", "9007199254740993"] {
+      version = number
+      let r = run_auth(exe, home, child, env=both)
+      assert_eq(r.exit_code, 0)
+      let expected : Json = {
+        "data": {
+          "action": "create",
+          "before": null,
+          "after": {
+            "itemType": "note",
+            "note": content,
+            "parentItem": "ABCD2345",
+          },
+          "parent_version": @json.parse(number, preserve_number_repr=true),
+        },
+        "meta": {
+          "schema_version": 1,
+          "dry_run": true,
+          "server_id": "preview",
+          "library": "personal",
+        },
+      }
+      assert_eq(r.stdout_text(), expected.stringify() + "\n")
+      assert_eq(r.stderr_text(), "")
+      assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+      paths.clear()
+    }
+    let human = run_auth(
+      exe,
+      home,
+      args + ["--parent", "ABCD2345", "--file", "summary.html"],
+      env=both,
+    )
+    assert_true(human.stdout_text().contains("9007199254740993"))
+    assert_false(human.stdout_text().contains("standalone"))
+    assert_false(human.stdout_text().contains("ParentMarker"))
+    assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+    paths.clear()
+    let escaped = "<p> &lt;b&gt;SensitiveMarker&lt;/b&gt;<br></p>"
+    for
+      (name, extra, expected) in [
+        ("a.HTM", [], content),
+        ("a.txt", [], escaped),
+        ("a.html", ["--format", "text"], escaped),
+        ("a.txt", ["--format", "html"], content),
+      ] {
+      @fs.write_text(home + "/" + name, content)
+      let r = run_auth(exe, home, json + ["--file", name] + extra, env={
+        "FIXTURE_TERMINALS": "both",
+        "ZOTCTL_EXPORT_FORMAT": "bibtex",
+      })
+      assert_eq(preview_body(r.stdout_text()), expected)
+      assert_eq(@fs.read_text(home + "/" + name), content)
+      @fs.remove(home + "/" + name)
+      assert_eq(paths, ["/api/"])
+      paths.clear()
+    }
+    assert_eq(@fs.read_text(home + "/summary.html"), content)
+    @fs.remove(home + "/summary.html")
+    @async.with_timeout(15000, () => {
+      for
+        (extra, input, expected) in [
+          ([], b"{\"x\":1}", Some("<p>{&quot;x&quot;:1}</p>")),
+          (["--format", "html"], b"<i>X</i>", Some("<i>X</i> END")),
+          ([], b"", None),
+          ([], b"SensitiveMarker\x00", None),
+          ([], b"valid\xff", None),
+        ] {
+        let child = feed(json + ["--stdin"] + extra)
+        if !input.is_empty() {
+          child.stdin.write(input)
+        }
+        assert_true(paths.is_empty())
+        if expected is Some(_) && !extra.is_empty() {
+          child.stdin.write(b" END")
+        }
+        child.stdin.close()
+        let out = @utf8.decode(child.stdout.read_all())
+        let err = @utf8.decode(child.stderr.read_all())
+        if expected is Some(body) {
+          assert_eq(child.wait(), 0)
+          assert_eq(err, "")
+          assert_eq(preview_body(out), body)
+          assert_eq(paths, ["/api/"])
+          paths.clear()
+        } else {
+          assert_eq(child.wait(), 2)
+          assert_eq(out, "")
+          assert_true(
+            @json.parse(err) is { "error": { "code": "INVALID_INPUT", .. }, .. },
+          )
+          assert_false(err.contains("SensitiveMarker"))
+          assert_true(paths.is_empty())
+        }
+      }
+    })
+    @async.with_timeout(10000, () => {
+      let pipe = feed(json + ["--stdin"])
+      let chunk = @utf8.encode("a".repeat(65536))
+      for _ in 0..<32 {
+        pipe.stdin.write(chunk)
+      }
+      assert_true(pipe.try_wait() is None)
+      assert_true(paths.is_empty())
+      pipe.stdin.write(b"\xff")
+      pipe.stdin.close()
+      assert_eq(pipe.wait(), 2)
+      assert_true(paths.is_empty())
+      let early = feed(json + ["--parent", "bad", "--stdin"])
+      assert_eq(early.wait(), 2)
+      early.stdin.close()
+    })
+    if @env.get_env_var("OS") != Some("Windows_NT") {
+      let launcher = @process.Cmd(
+        "/usr/bin/xargs",
+        ["-0", exe] + json + ["--text"],
+        cwd=home,
+        inherit_env=false,
+        extra_env=both,
+        accepted_exit_code=_ => true,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      launcher.stdin.write(b"SensitiveMarker\xff\x00")
+      launcher.stdin.close()
+      assert_true(launcher.wait() != 0)
+      assert_true(launcher.stdout.read_all().is_empty())
+      assert_true(
+        @json.parse(@utf8.decode(launcher.stderr.read_all()))
+        is { "error": { "code": "INVALID_INPUT", .. }, .. },
+      )
+      assert_true(paths.is_empty())
+    }
+    for file in ["SensitiveMarker", home] {
+      check_failure(
+        run_auth(exe, home, json + ["--file", file], env=both),
+        1,
+        "IO_ERROR",
+        None,
+      )
+    }
+    @fs.write_binary(home + "/bytes", b"SensitiveMarker\xff")
+    check_failure(
+      run_auth(exe, home, json + ["--file", "bytes"], env=both),
+      2,
+      "INVALID_INPUT",
+      None,
+    )
+    if @env.get_env_var("OS") != Some("Windows_NT") {
+      @fs.symlink(target=home + "/bytes", home + "/link")
+      check_failure(
+        run_auth(exe, home, json + ["--file", "link"], env=both),
+        1,
+        "IO_ERROR",
+        None,
+      )
+      @fs.remove(home + "/link")
+      let fifo = home + "/fifo"
+      ignore(@process.Cmd("mkfifo", [fifo]).run())
+      @async.with_timeout(5000, () => {
+        check_failure(
+          run_auth(exe, home, json + ["--file", fifo], env=both),
+          1,
+          "IO_ERROR",
+          None,
+        )
+      })
+      @fs.remove(fifo)
+    }
+    @fs.remove(home + "/bytes")
+    let config = home + "/settings.toml"
+    @fs.write_text(config, "SensitiveMarker =")
+    for (value, reason) in [(" ", "INVALID_INPUT"), ("OK", "INVALID_CONFIG")] {
+      check_failure(
+        run_auth(
+          exe,
+          home,
+          json + ["--text", value, "--config", config],
+          env=both,
+        ),
+        2,
+        reason,
+        None,
+      )
+    }
+    assert_eq(@fs.read_text(config), "SensitiveMarker =")
+    @fs.remove(config)
+    check_failure(
+      run_auth(exe, home, json + flags, env={
+        "FIXTURE_TERMINALS": "both",
+        "ZOTCTL_LIBRARY": "group:9",
+      }),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    assert_true(paths.is_empty())
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    let target = ["--parent", "ABCD2345"] + flags
+    for
+      (root_code, resource, exit, reason) in [
+        (401, 200, 3, "AUTH_REQUIRED"),
+        (403, 200, 1, "API_DISABLED"),
+        (200, 401, 3, "AUTH_REQUIRED"),
+        (200, 404, 1, "ITEM_NOT_FOUND"),
+        (200, 412, 4, "INSTANCE_CHANGED"),
+      ] {
+      root_status = root_code
+      detail_status = resource
+      let r = run_auth(exe, home, json + target, env=both)
+      check_failure(
+        r,
+        exit,
+        reason,
+        Some(if root_code != 200 { root_code } else { resource }),
+      )
+      if resource == 404 {
+        assert_true(
+          @json.parse(r.stderr_text())
+          is {
+            "error": {
+              "details": { "library": "personal", "key": "ABCD2345", .. },
+              ..
+            },
+            ..
+          },
+        )
+      }
+      assert_eq(
+        paths,
+        if root_code == 200 {
+          ["/api/", "/api/users/0/items/ABCD2345"]
+        } else {
+          ["/api/"]
+        },
+      )
+      paths.clear()
+    }
+    detail_status = 200
+    for
+      (data, exit, reason) in [
+        ("null", 1, "INVALID_RESPONSE"),
+        (
+          "{\"itemType\":\"note\",\"note\":\"SensitiveMarker\"}", 2, "INVALID_INPUT",
+        ),
+        ("{\"itemType\":\"book\",\"deleted\":true}", 2, "INVALID_INPUT"),
+      ] {
+      detail = data
+      let r = run_auth(exe, home, json + target, env=both)
+      check_failure(r, exit, reason, Some(200))
+      if exit == 2 {
+        assert_true(r.stderr_text().contains("parent"))
+      }
+      assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+      paths.clear()
+    }
+    let rejected = run_auth(exe, home, args + target, env=both)
+    assert_eq(rejected.exit_code, 2)
+    assert_eq(rejected.stdout_text(), "")
+    assert_true(rejected.stderr_text().contains("parent"))
+    assert_false(rejected.stderr_text().contains("SensitiveMarker"))
+    assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+  })
 }

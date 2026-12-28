@@ -51,6 +51,7 @@ fn command() -> @clap.Command {
     .help("Never request a desktop authorization prompt"),
   )
   .subcommand(config_command())
+  .subcommand(note_command())
   .subcommand(
     @clap.Command::new("schema")
     .about("Inspect the global Zotero schema")
@@ -359,7 +360,13 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
-        @stdio.stderr.text.write(e.message())
+        if is_note_command(args) {
+          @stdio.stderr.text.write(
+            "Usage: zotctl note create --dry-run (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
+          )
+        } else {
+          @stdio.stderr.text.write(e.message())
+        }
         @env.exit(e.exit_code())
       }
       @stdio.stdout.text.write(e.message())
@@ -453,6 +460,7 @@ async fn run_status(options : @clap.ArgMatches, action : StatusAction) -> Unit {
 ///|
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
+    Some(("note", note)) => run_note_preview(note.subcommand().unwrap().1)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()
