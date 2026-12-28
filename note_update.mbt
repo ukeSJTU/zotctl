@@ -115,8 +115,9 @@ pub async fn NoteUpdateOperation::submit(
   self : NoteUpdateOperation,
   grant : Authorization,
 ) -> NoteUpdateOutcome {
+  self.notes.library.require_personal(NOTE_UPDATE)
   let preview = self.preview
-  let client = self.notes.0
+  let client = self.notes.library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=NOTE_UPDATE)
   }
@@ -220,17 +221,16 @@ async fn NoteUpdateOperation::reread(
   self : NoteUpdateOperation,
   grant : Authorization,
 ) -> NoteUpdateCurrent {
-  let client = self.notes.0
+  let client = self.notes.library.client
   let preview = self.preview
   let info = client.server_info()
   guard info.server_id.0 == preview.server_id.0 &&
     info.server_id.0 == grant.server_id.0 else {
     raise diagnostic(InstanceChanged, operation=NOTE_UPDATE)
   }
-  let item = Items(client).get_detail(
-    preview.key,
-    require_instance_on_success=true,
-  )
+  let item = self.notes.library
+    .items()
+    .get_detail(preview.key, require_instance_on_success=true)
   let (body, parent) = item.note_update_snapshot(operation=NOTE_UPDATE)
   preview.compare(item.version, body, parent)
 }
@@ -281,7 +281,7 @@ async fn NoteUpdateOperation::send_update(
   request : Request,
   payload : Bytes,
 ) -> Unit {
-  let client = self.notes.0
+  let client = self.notes.library.client
   let mut status = None
   let reply = @async.with_timeout(client.timeout, () => {
     let wire = (client.open_creation)(client.service, request) catch {
@@ -428,7 +428,7 @@ fn NoteUpdateOperation::decode_update_report(
 async fn NoteUpdateOperation::reconcile(
   self : NoteUpdateOperation,
 ) -> NoteUpdateCheck {
-  let client = self.notes.0
+  let client = self.notes.library.client
   let preview = self.preview
   let info = client.server_info() catch {
     e => {
@@ -439,21 +439,23 @@ async fn NoteUpdateOperation::reconcile(
     }
   }
   guard info.server_id.0 == preview.server_id.0 else { return NotChecked }
-  let detail = Items(client).read_detail(
-    preview.key,
-    None,
-    GET_ITEM,
-    require_instance_on_success=true,
-    require_instance_on_not_found=true,
-  ) catch {
-    ClientError({ reason: Reason::NotFound, .. }) => return Missing
-    e => {
-      if @async.is_being_cancelled() {
-        raise e
+  let detail = self.notes.library
+    .items()
+    .read_detail(
+      preview.key,
+      None,
+      GET_ITEM,
+      require_instance_on_success=true,
+      require_instance_on_not_found=true,
+    ) catch {
+      ClientError({ reason: Reason::NotFound, .. }) => return Missing
+      e => {
+        if @async.is_being_cancelled() {
+          raise e
+        }
+        return NotChecked
       }
-      return NotChecked
     }
-  }
   guard detail is Modified(item) else { return NotChecked }
   let (body, parent) = item.note_update_snapshot() catch {
     _ => return NotChecked

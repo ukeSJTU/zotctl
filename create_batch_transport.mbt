@@ -7,7 +7,7 @@ async fn CreateBatchOperation::send_batch(
   payload : Bytes,
   allowed : (String) -> Bool,
 ) -> Unit {
-  let client = self.items.0
+  let client = self.items.library.client
   let id = grant.server_id
   let mut status = None
   let response = @async.with_timeout(client.timeout, () => {

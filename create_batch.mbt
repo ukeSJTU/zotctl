@@ -107,7 +107,8 @@ async fn CreateBatchOperation::submit_batch(
   prior_created~ : Set[String] = Set([]),
   history_secrets~ : Set[String] = Set([]),
 ) -> Unit {
-  let client = self.items.0
+  self.items.library.require_personal(CREATE_BATCH)
+  let client = self.items.library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
@@ -189,23 +190,25 @@ async fn CreateBatchOperation::preflight(
   self : CreateBatchOperation,
   grant : Authorization,
 ) -> Map[String, ObjectVersion]? {
-  let client = self.items.0
+  let client = self.items.library.client
   let info = client.server_info()
   guard info.server_id.0 == grant.server_id.0 else {
     raise diagnostic(InstanceChanged, operation=CREATE_BATCH)
   }
   let mut waited = false
-  let observed = Items({
+  let observed = {
     ..client,
     wait: ms => {
       waited = true
       (client.wait)(ms)
     },
-  })
+  }
+  let target = { ..self.items.library, client: observed, }
+  let items = target.items()
   let parents : Map[String, ObjectVersion] = Map([])
   for draft in self.drafts {
     if draft.parent is Some(key) && !parents.contains(key.0) {
-      let item = observed.get(key)
+      let item = items.get(key)
       if waited {
         return None
       }

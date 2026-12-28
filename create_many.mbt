@@ -3,6 +3,7 @@ const CREATE_MANY = "items.create_many"
 
 ///|
 struct CreateManyOperation {
+  library : Library
   batches : Array[CreateBatchOperation]
   created : Set[String]
   secrets : Set[String]
@@ -33,10 +34,11 @@ pub fn Items::create_many(
     continue end
   }
   {
+    library: self.library,
     batches,
     created: Set([]),
     secrets: Set([]),
-    instance: self.0.instance,
+    instance: self.library.client.instance,
     next_batch: 0,
     running: false,
   }
@@ -133,11 +135,12 @@ pub async fn CreateManyOperation::submit_next(
   self : CreateManyOperation,
   grant : Authorization,
 ) -> Unit {
+  self.library.require_personal(CREATE_MANY)
   guard !self.running && self.next_batch < self.batches.length() else {
     raise diagnostic(InputError, operation=CREATE_MANY)
   }
   let batch = self.batches[self.next_batch]
-  let client = batch.items.0
+  let client = self.library.client
   let bound = client.instance
   guard batch.valid_identifiers(grant.server_id, value => {
     is_not_batch_write_secret(value, grant, batch.token, self.secrets)

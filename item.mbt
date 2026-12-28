@@ -30,10 +30,15 @@ pub enum LibraryId {
 }
 
 ///|
-struct Library(Client)
+struct Library {
+  client : Client
+  group_id : GroupId?
+}
 
 ///|
-struct Items(Client)
+struct Items {
+  library : Library
+}
 
 ///|
 /// Select the current user's library without connecting.
@@ -44,11 +49,12 @@ struct Items(Client)
 /// }
 /// ```
 pub fn Client::personal_library(self : Client) -> Library {
-  Library(self)
+  { client: self, group_id: None, }
 }
 
 ///|
-/// Obtain an item reader sharing the client's binding.
+/// Obtain an item handle without connecting, sharing the client's binding.
+/// Group item reads, exports, previews, and submissions are not supported.
 ///
 /// ```mbt check
 /// test {
@@ -56,7 +62,7 @@ pub fn Client::personal_library(self : Client) -> Library {
 /// }
 /// ```
 pub fn Library::items(self : Library) -> Items {
-  Items(self.0)
+  { library: self, }
 }
 
 ///|
@@ -71,6 +77,14 @@ pub struct Item {
 }
 
 ///|
+fn Library::require_personal(
+  self : Library,
+  operation : String,
+) -> Unit raise ClientError {
+  guard self.group_id is None else { raise diagnostic(InputError, operation~) }
+}
+
+///|
 /// Read one personal item. This example prepares a deferred read.
 ///
 /// ```mbt check
@@ -82,6 +96,7 @@ pub struct Item {
 /// }
 /// ```
 pub async fn Items::get(self : Items, key : ItemKey) -> Item {
+  self.library.require_personal(GET_ITEM)
   self.get_detail(key, require_instance_on_success=false)
 }
 
@@ -121,6 +136,7 @@ pub async fn Items::get_if_modified(
   key : ItemKey,
   cached : Item,
 ) -> ConditionalRead[Item] {
+  self.library.require_personal(CHECK_ITEM)
   guard key.0 == cached.key.0 && cached.version.0 > 0 else {
     raise diagnostic(InputError, operation=CHECK_ITEM)
   }
@@ -157,7 +173,7 @@ async fn Items::read_detail(
   require_instance_on_success~ : Bool = false,
   require_instance_on_not_found~ : Bool = false,
 ) -> ConditionalRead[Item] {
-  let client = self.0
+  let client = self.library.client
   let (id, headers) = client.bound_headers()
   if cached is Some(item) {
     guard item.server_id.0 == id.0 else {

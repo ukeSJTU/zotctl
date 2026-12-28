@@ -24,6 +24,7 @@ pub async fn Items::export_items(
   keys : Array[ItemKey],
   format : ExportFormat,
 ) -> String {
+  self.library.require_personal(EXPORT_ITEMS)
   self.export_keys(keys.map(k => k.0), format)
 }
 
@@ -64,6 +65,7 @@ pub async fn Items::export_keys(
   keys : Array[String],
   format : ExportFormat,
 ) -> String {
+  self.library.require_personal(EXPORT_ITEMS)
   if keys.is_empty() {
     raise ExportInputError(EXPORT_ITEMS, [])
   }
@@ -86,12 +88,13 @@ pub async fn Items::export_keys(
     raise ExportInputError(EXPORT_ITEMS, errors)
   }
   let selection = report.entries.map(e => e.key).join(",")
-  let (_, headers) = self.0.bound_headers()
+  let (_, headers) = self.library.client.bound_headers()
   let name = match format {
     BibTeX => "bibtex"
   }
-  let reply = self.0.read({
-    url: self.0.url + "users/0/items/top?itemKey=\{selection}&format=\{name}",
+  let reply = self.library.client.read({
+    url: self.library.client.url +
+    "users/0/items/top?itemKey=\{selection}&format=\{name}",
     headers,
     operation: EXPORT_ITEMS,
     require_instance_on_success: false,

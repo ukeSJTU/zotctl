@@ -547,7 +547,27 @@ async fn read_group(client : @sdk.Client) -> @sdk.Group {
 }
 ```
 
-The detail response must match the requested ID and report the same sync
+To select a group library, use `Client::group_library(id)`. This is offline,
+shares the same instance binding and cooldown as the client, and leaves any
+personal-library handle unchanged. `Library::group_info` uses the shorthand
+`GET /api/groups/{id}` and does not fall back to another route. It rejects a
+personal-library handle with `InputError` before contacting Zotero.
+
+```moonbit
+async fn read_group_library(client : @sdk.Client) -> @sdk.Group {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let library = client.group_library(id)
+  library.group_info()
+}
+```
+
+Group library handles currently support metadata only. `items()` and `notes()`
+can be obtained without contacting Zotero, but group item reads, exports, note
+previews, and write submissions fail locally with `InputError`. A rejected
+submission does not spend a grant. None of these calls fall back to the
+personal library, and there is no group CLI command.
+
+Either detail response must match the requested ID and report the same sync
 metadata version in its JSON and `Last-Modified-Version` header. As with
 listing, this is not a library version, a write condition, or proof of
 permissions. A detectable instance mismatch is `InstanceChanged`; otherwise
@@ -556,7 +576,7 @@ response instance header proves neither which instance answered nor that the
 group is absent from the intended instance.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for both list and detail against its synthetic loopback service:
+for list, detail by ID, and group library metadata against a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

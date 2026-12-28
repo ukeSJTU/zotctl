@@ -1,8 +1,11 @@
 ///|
-struct Notes(Client)
+struct Notes {
+  library : Library
+}
 
 ///|
-/// Obtain a note reader sharing the client's binding without connecting.
+/// Obtain a note handle sharing the client's binding without connecting.
+/// Group note previews and submissions are not supported.
 ///
 /// ```mbt check
 /// test {
@@ -10,7 +13,7 @@ struct Notes(Client)
 /// }
 /// ```
 pub fn Library::notes(self : Library) -> Notes {
-  Notes(self.0)
+  { library: self, }
 }
 
 ///|
@@ -55,9 +58,12 @@ pub async fn Notes::preview_update(
   key : ItemKey,
   body : NoteBody,
 ) -> NoteUpdatePreview {
+  self.library.require_personal(PREVIEW_NOTE_UPDATE)
   let after = body.to_html(PREVIEW_NOTE_UPDATE)
-  ignore(self.0.server_info())
-  let item = Items(self.0).get_detail(key, require_instance_on_success=true)
+  ignore(self.library.client.server_info())
+  let item = self.library
+    .items()
+    .get_detail(key, require_instance_on_success=true)
   let (before, parent) = item.note_update_snapshot()
   {
     server_id: item.server_id,

@@ -75,7 +75,9 @@ pub async fn CreateOperation::submit(
   self : CreateOperation,
   grant : Authorization,
 ) -> CreateOutcome {
-  let client = self.items.0
+  let library = self.items.library
+  library.require_personal("items.create")
+  let client = library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation="items.create")
   }
@@ -126,7 +128,8 @@ pub async fn CreateOperation::submit(
         (client.wait)(ms)
       },
     }
-    let plan = Items(observed).preview_target(self.draft, info)
+    let target = { ..library, client: observed, }
+    let plan = target.items().preview_target(self.draft, info)
     if waited {
       ignore(client.server_info())
     }

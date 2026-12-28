@@ -98,3 +98,34 @@ async test "independent Native SDK consumer reads group metadata by ID" {
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer reads metadata from a group library" {
+  with_group_example(
+    "group-library-example",
+    (req, conn) => {
+      assert_eq(req.path, "/api/groups/9007199254740993")
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      conn.send_response(200, "OK", extra_headers={
+        "Last-Modified-Version": "0",
+      })
+      let body =
+        #|{"id":9007199254740993,"version":0,"data":{"id":9007199254740993,"version":0,"name":"Sample group"}}
+      conn.text.write(body)
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let library : @sdk.Library = client.group_library(id)
+      ignore(library.items())
+      ignore(library.notes())
+      assert_true(paths.is_empty())
+      let group : @sdk.Group = library.group_info()
+      assert_eq(group.id.0, id.0)
+      assert_eq(group.version.0, 0L)
+      assert_eq(group.name, "Sample group")
+      assert_eq(group.server_id.0, "group-library-example")
+      assert_eq(paths, ["/api/", "/api/groups/9007199254740993"])
+    },
+  )
+}

@@ -46,6 +46,7 @@ pub fn BibliographicData::year(Self) -> String?
 type Client
 pub async fn Client::authorize(Self, String) -> Authorization
 pub async fn Client::get_group(Self, GroupId) -> Group
+pub fn Client::group_library(Self, GroupId) -> Library
 pub async fn Client::list_groups(Self, start? : Int32, limit? : Int32) -> GroupList
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
@@ -194,6 +195,7 @@ pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library
+pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes
 

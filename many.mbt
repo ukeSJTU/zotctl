@@ -38,6 +38,7 @@ pub async fn Items::get_many(
   self : Items,
   keys : Array[String],
 ) -> LookupReport {
+  self.library.require_personal("items.get_many")
   guard !keys.is_empty() else {
     raise diagnostic(InputError, operation="items.get_many")
   }

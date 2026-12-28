@@ -5,7 +5,7 @@ async fn CreateOperation::reconcile(
   info : UnconfirmedCreate,
   grant : Authorization,
 ) -> Unit {
-  let client = self.items.0
+  let client = self.items.library.client
   let id = client.server_info().server_id
   let (_, headers) = client.bound_headers()
   let query = ItemQuery::new()

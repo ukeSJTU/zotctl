@@ -208,7 +208,11 @@ fn CreateOperation::classify(
   reply : Reply,
 ) -> Unit raise ClientError {
   match
-    self.items.0.classify_creation_reply(plan.server_id, reply, "items.create") {
+    self.items.library.client.classify_creation_reply(
+      plan.server_id,
+      reply,
+      "items.create",
+    ) {
     CreationReport =>
       self.result = Some(decode_creation(plan, grant, self.token, reply))
     UnconfirmedRequest(f) => self.result = Some(uncertain(plan, f))

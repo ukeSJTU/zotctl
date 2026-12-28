@@ -60,6 +60,11 @@ fn Request::conflicts(
 }
 
 ///|
+fn Request::is_group_detail(self : Request) -> Bool {
+  self.operation == GET_GROUP || self.operation == GROUP_INFO
+}
+
+///|
 async fn get(req : Request, timeout : Int32) -> Reply {
   let mut status = None
   @async.with_timeout(timeout, () => {
@@ -94,7 +99,7 @@ async fn get(req : Request, timeout : Int32) -> Reply {
         raise e
       }
       // The HTTP parser did not return a response header, so no status is known.
-      if req.operation == GET_GROUP && status is None && e is @utf8.Malformed::_ {
+      if req.is_group_detail() && status is None && e is @utf8.Malformed::_ {
         raise diagnostic(InvalidResponse, operation=req.operation)
       }
       raise diagnostic(transport_reason(e), status?, operation=req.operation)
@@ -268,7 +273,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
         }
         if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
           (
-            (req.require_instance_on_success || req.operation == GET_GROUP) &&
+            (req.require_instance_on_success || req.is_group_detail()) &&
             e is ClientError({ reason: InvalidResponse, .. })
           ) {
           raise e

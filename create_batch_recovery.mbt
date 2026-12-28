@@ -8,7 +8,7 @@ async fn CreateBatchOperation::reconcile_batch(
   prior_created : Set[String],
   allowed : (String) -> Bool,
 ) -> Unit {
-  let client = self.items.0
+  let client = self.items.library.client
   let id = client.server_info().server_id
   guard id.0 == grant.server_id.0 else { return }
   let (_, headers) = client.bound_headers()

@@ -2,6 +2,7 @@
 async fn with_raw_group_service(
   respond : async (@socket.Tcp) -> Unit,
   run : async (@zotctl.Client, Array[String]) -> Unit,
+  inspect_detail? : (String) -> Unit raise,
 ) -> Unit {
   let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
   defer server.close()
@@ -15,13 +16,17 @@ async fn with_raw_group_service(
           guard conn.read_until(b"\r\n\r\n") is Some(raw) else {
             fail("expected complete request headers")
           }
-          let line = @utf8.decode(raw).split("\r\n").next().unwrap()
+          let request = @utf8.decode(raw)
+          let line = request.split("\r\n").next().unwrap()
           requests.push(line.to_owned())
           if line == "GET /api/ HTTP/1.1" {
             conn.write(
               b"HTTP/1.1 200 OK\r\nX-Zotero-Version: 10.0.11\r\nZotero-API-Version: 3\r\nZotero-Schema-Version: 44\r\nZotero-Server-ID: groups-fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
           } else {
+            if inspect_detail is Some(inspect) {
+              inspect(request)
+            }
             respond(conn)
           }
         }
@@ -387,6 +392,7 @@ async test "Z012 same-instance 503 retries only the requested detail and maps a 
     with_groups(
       (req, conn) => {
         assert_eq(req.headers.get("Zotero-Server-ID"), Some("groups-fixture"))
+        assert_eq(req.headers.get("If-Range"), None)
         attempts += 1
         if attempts == 1 {
           conn.send_response(503, "fixture-private-text", extra_headers={
@@ -423,8 +429,21 @@ async test "Z012 same-instance 503 retries only the requested detail and maps a 
 }
 
 ///|
+let group_detail_statuses : Array[(Int32, (@zotctl.Reason) -> Bool)] = [
+  (201, reason => reason is HttpError),
+  (204, reason => reason is HttpError),
+  (302, reason => reason is HttpError),
+  (304, reason => reason is InvalidResponse),
+  (401, reason => reason is AuthRequired),
+  (403, reason => reason is HttpError),
+  (404, reason => reason is HttpError),
+  (412, reason => reason is InstanceChanged),
+  (501, reason => reason is UnsupportedVersion),
+]
+
+///|
 async test "Z012 maps ordinary detail errors without treating 404 as item NotFound" {
-  for status in [201, 204, 302, 304, 401, 403, 404, 412, 501] {
+  for (status, expected) in group_detail_statuses {
     with_groups(
       (_, conn) => {
         conn.send_response(status, "fixture-private-text")
@@ -436,15 +455,7 @@ async test "Z012 maps ordinary detail errors without treating 404 as item NotFou
         let id = @zotctl.GroupId::parse("7")
         expect_group_detail_failure(
           () => ignore(client.get_group(id)),
-          reason => {
-            match status {
-              304 => reason is InvalidResponse
-              401 => reason is AuthRequired
-              412 => reason is InstanceChanged
-              501 => reason is UnsupportedVersion
-              _ => reason is HttpError
-            }
-          },
+          expected,
           status,
         )
         assert_eq(requests.map(req => req.path), [

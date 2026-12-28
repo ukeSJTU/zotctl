@@ -127,6 +127,7 @@ pub async fn Items::list(
   direction? : String,
   since? : Int64,
 ) -> Page[Item] {
+  self.library.require_personal("items.list")
   let query = ItemQuery::new(keyword~, sort~, direction?)
   if all && (start is Some(_) || limit is Some(_)) {
     raise diagnostic(InputError, operation="items.list")
@@ -231,7 +232,7 @@ async fn Items::scan_pages(
 
   {
     records,
-    server_id: self.0.instance.unwrap(),
+    server_id: self.library.client.instance.unwrap(),
     version: LibraryVersion(version),
     warnings: if changed {
       ["LIBRARY_CHANGED"]
@@ -279,6 +280,7 @@ pub async fn Items::list_if_modified(
   direction? : String,
   since? : Int64,
 ) -> ConditionalRead[Page[Item]] {
+  self.library.require_personal("items.list_if_modified")
   let query = ItemQuery::new(keyword~, sort~, direction?)
   query.check_bounds(start, limit, since, "items.list_if_modified")
   self.read_page(
@@ -302,7 +304,7 @@ async fn Items::read_page(
   if cached is Some(p) && (p.identity != Some(path) || p.version.0 <= 0L) {
     raise diagnostic(InputError, operation~)
   }
-  let client = self.0
+  let client = self.library.client
   let (id, headers) = client.bound_headers()
   if cached is Some(p) {
     guard id.0 == p.server_id.0 else {

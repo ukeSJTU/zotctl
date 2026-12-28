@@ -161,14 +161,70 @@ const GET_GROUP = "groups.get"
 /// }
 /// ```
 pub async fn Client::get_group(self : Client, id : GroupId) -> Group {
+  self.read_group(id, "users/0/groups/\{id.0}", GET_GROUP)
+}
+
+///|
+/// Select a group library without connecting or changing the client binding.
+/// A `GroupId` has no source; use the client for the intended instance.
+/// Deriving `items()` or `notes()` is also offline, but group content reads,
+/// exports, previews, and writes are not supported and fail with `InputError`.
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let id = @zotctl.GroupId::parse("9007199254740993")
+///   let library : @zotctl.Library = client.group_library(id)
+///   ignore(library.items())
+///   ignore(library.notes())
+/// }
+/// ```
+pub fn Client::group_library(self : Client, id : GroupId) -> Library {
+  { client: self, group_id: Some(id), }
+}
+
+///|
+const GROUP_INFO = "library.group_info"
+
+///|
+/// Read one group's metadata via `/api/groups/{id}` on Zotero 10 / API v3.
+/// A personal library fails locally with `InputError`. No content route or
+/// other detail route is tried. The sync version is not a library version,
+/// a write condition, or proof of permissions. HTTP 404 is `HttpError`, not
+/// `NotFound`; without an instance header, 404 proves neither source nor absence.
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let id = @zotctl.GroupId::parse("7")
+///   let read : async () -> @zotctl.Group = () => {
+///     client.group_library(id).group_info()
+///   }
+///   ignore(read)
+/// }
+/// ```
+pub async fn Library::group_info(self : Library) -> Group {
+  guard self.group_id is Some(id) else {
+    raise diagnostic(InputError, operation=GROUP_INFO)
+  }
+  self.client.read_group(id, "groups/\{id.0}", GROUP_INFO)
+}
+
+///|
+async fn Client::read_group(
+  self : Client,
+  id : GroupId,
+  path : String,
+  operation : String,
+) -> Group {
   let (server_id, headers) = self.bound_headers()
   let reply = self.read({
-    url: self.url + "users/0/groups/\{id.0}",
-    operation: GET_GROUP,
+    url: self.url + path,
+    operation,
     headers,
     require_instance_on_success: false,
   })
-  reply.require_collection_success(GET_GROUP)
+  reply.require_collection_success(operation)
   try {
     let group = decode_group(parse_group_json(reply.body), server_id)
     guard group.id.0 == id.0 else { fail("group ID mismatch") }
@@ -179,6 +235,6 @@ pub async fn Client::get_group(self : Client, id : GroupId) -> Group {
     }
     group
   } catch {
-    _ => raise diagnostic(InvalidResponse, operation=GET_GROUP, status=200)
+    _ => raise diagnostic(InvalidResponse, operation~, status=200)
   }
 }

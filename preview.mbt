@@ -49,7 +49,8 @@ pub async fn Items::preview_create(
   self : Items,
   draft : NewItem,
 ) -> CreatePreview {
-  self.preview_target(draft, self.0.server_info())
+  self.library.require_personal("items.preview_create")
+  self.preview_target(draft, self.library.client.server_info())
 }
 
 ///|

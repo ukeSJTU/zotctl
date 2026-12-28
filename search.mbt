@@ -243,6 +243,7 @@ pub async fn Items::search(
   limit? : Int32,
   all~ : Bool = false,
 ) -> Page[Item] {
+  self.library.require_personal(SEARCH_ITEMS)
   let filters = query.filters()
   let offset = start.unwrap_or(0)
   let size = limit.unwrap_or(20)

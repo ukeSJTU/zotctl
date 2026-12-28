@@ -34,7 +34,7 @@ async fn CreateOperation::send(
   request : Request,
   payload : Bytes,
 ) -> Unit {
-  let client = self.items.0
+  let client = self.items.library.client
   let mut status = None
   let operation = request.operation
   @async.with_timeout(client.timeout, () => {
