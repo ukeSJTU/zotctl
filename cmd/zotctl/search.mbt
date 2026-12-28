@@ -1,7 +1,9 @@
 ///|
 fn search_command() -> @clap.Command {
   page_options(
-    @clap.Command::new("search").about("Search personal library bibliographies"),
+    @clap.Command::new("search").about(
+      "Search bibliographies and child matches. Select personal (default) or group:<id> with --library, ZOTCTL_LIBRARY, or config library.",
+    ),
   )
   .arg(@clap.Arg::new("keyword").index(1))
   .arg(@clap.Arg::new("author").long("author"))
@@ -32,13 +34,13 @@ fn cell(text : String) -> String {
 }
 
 ///|
-fn search_table(entries : Array[@sdk.Item]) -> String {
+fn search_table(entries : Array[@sdk.Item], library : String) -> String {
   let rows = [["Library", "Key", "Title", "Creators", "Year", "DOI"]]
   for item in entries {
     let row = match item.data {
       Bibliography(b) =>
         [
-          "personal",
+          library,
           item.key.0,
           b.title,
           creator_names(b),
@@ -47,7 +49,7 @@ fn search_table(entries : Array[@sdk.Item]) -> String {
         ]
       _ => {
         let title = raw_title(item)
-        ["personal", item.key.0, title, "", "", ""]
+        [library, item.key.0, title, "", "", ""]
       }
     }
     rows.push(row.map(cell))
@@ -68,21 +70,24 @@ async fn run_search(options : @clap.ArgMatches) -> Unit {
   )
   let json = options.get_flag("json")
   let all = options.get_flag("all")
-  let values = resource_settings(options)
+  let values = request_item_settings(options)
   let (start, limit) = (
     number(options, "start"),
     page_limit(options, values["limit"].value),
   ) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid page bounds", 2)
   }
-  let result = request_client(values)
-    .personal_library()
-    .items()
-    .search(query, start?, limit?, all~) catch {
-      @sdk.ClientError(f) => return report_failure(json, f)
-      e => raise e
-    }
-  print_page(result, options, search_table, library="personal")
+  let (items, library) = item_target(values)
+  let result = items.search(query, start?, limit?, all~) catch {
+    @sdk.ClientError(f) => return report_failure(json, f, library~)
+    e => raise e
+  }
+  print_page(
+    result,
+    options,
+    entries => search_table(entries, library),
+    library~,
+  )
 }
 
 ///|

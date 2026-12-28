@@ -6,9 +6,9 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` and `item list` to read items from a
-personal or group library. Only `auth` and actual writes access the system
-credential store.
+not require Zotero. Use `item get`, `item list` and `search` to read items
+from a personal or group library. Only `auth` and actual writes access the
+system credential store.
 
 ## Try the demo
 
@@ -79,7 +79,7 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. Only `item get` and `item list` accept a group target; `search`,
+a library. Only `item get`, `item list` and `search` accept a group target;
 `export` and `note create` reject it rather than falling back to personal
 data. CLI export supports BibTeX only. Use `--all` to ignore the configured
 page size, not an explicit `--limit`.
@@ -604,8 +604,9 @@ nonpositive version returns `InputError`. A different library then returns
 last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
 the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
-is `LIBRARY_MISMATCH` (exit 2). In the CLI, only [`item get`](#read-an-item-by-key)
-and [`item list`](#browse-library-items) accept a group target.
+is `LIBRARY_MISMATCH` (exit 2). In the CLI, only [`item get`](#read-an-item-by-key),
+[`item list`](#browse-library-items) and [`search`](#search-across-pages) accept a
+group target.
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -709,12 +710,12 @@ zotctl item get ABCD2345
 zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
 ```
 
-For `item get` (single or multiple keys) and `item list`, the command
-option `--library` overrides `ZOTCTL_LIBRARY`, then the config file's
-`library`, then the default `personal`.
+For `item get` (single or multiple keys), `item list` and `search`, the
+command option `--library` overrides `ZOTCTL_LIBRARY`, then the config
+file's `library`, then the default `personal`.
 Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
 fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
-reported as `group:7`). Both commands check all supplied settings, including
+reported as `group:7`). These commands check all supplied settings, including
 ones overridden by another source. `config get` and `config list` still show
 library strings as configured; use `config unset library` on the offending
 file to remove an old out-of-range value.
@@ -798,22 +799,32 @@ a 200 returns `Modified(page)`, even for an empty page.
 
 ```sh
 zotctl search --author Smith --year 2024 --limit 2 --json
-zotctl search "attention" --fulltext --year 2020..2025 --all
+zotctl search "attention" --library "group:$GROUP_ID" --fulltext --year 2020..2025 --all
 ```
 
+Search accepts the same library settings as `item get` and `item list`.
 Zotero handles keywords and sorting (`--sort dateModified --direction desc`
 by default). Add `--fulltext` to include indexed text. Zotctl reads candidate
-pages in order, resolves child hits to their parent bibliography, then filters
-by author and year before applying `--start` and `--limit` (0 and 20 by default).
-This may require a full library scan. Use `--include-children` to see the
-individual matches instead. Author substrings match personal or institutional
-authors, ignoring ASCII case and repeated whitespace. Years use the first
-standalone four-digit year in the bibliographic date.
+pages in order and resolves child hits to their parent bibliography. It reads
+missing ancestors from the selected library and instance, without reading
+group metadata first or falling back to personal data. It filters by author
+and year before applying `--start` and `--limit` (0 and the configured page
+size, which defaults to 20). This may require a full library scan. Use
+`--include-children` to see the individual matches instead; author and year
+still apply to the owning bibliography. Author substrings match personal or
+institutional authors, ignoring ASCII case and repeated whitespace. Years
+use the first standalone four-digit year in the bibliographic date.
 
-`--all` cannot be combined with explicit page bounds. In JSON, `meta.total`
-counts final matches, `meta.next_start` is null on the last page, and
-`meta.sources` maps each result key to its matching keys. `LIBRARY_CHANGED`
-warns that a scan may be incomplete; run it again against a stable library.
+`--all` ignores the configured page size and cannot be combined with
+explicit page bounds. Tables identify the selected library on each row.
+JSON preserves the raw item objects and includes the selected library,
+server ID and last candidate page's library version, even for empty results.
+`meta.total` counts final matches, `meta.next_start` is null on the last page,
+and `meta.sources` maps only the returned results to their matching keys.
+`LIBRARY_CHANGED` warns that a scan may be incomplete; run it again against a
+stable library. A missing ancestor reports `ITEM_NOT_FOUND` with the selected
+library and requested key in JSON diagnostics. Failed searches return no
+partial results.
 
 ```moonbit
 fn main {
@@ -836,7 +847,7 @@ zotctl item list --library personal --top --keys | zotctl export --library perso
 Use `--refs` to carry the server ID and library with the ordered keys.
 `export --stdin` reads through EOF, checks the whole document and rejects
 a different library or instance. Personal export rejects group refs from
-`item get` or `item list` (`LIBRARY_MISMATCH`); export never adopts the
+`item get`, `item list` or `search` (`LIBRARY_MISMATCH`); export never adopts the
 source library. Bare keys, one per line, refer to the receiving library and
 cannot verify the source: piping group keys to personal export may select
 unrelated personal items with the same keys. Prefer `--refs` when possible.
