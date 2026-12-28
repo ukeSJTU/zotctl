@@ -26,6 +26,7 @@ priv struct Request {
 ///|
 struct Client {
   mut instance : ServerId?
+  mut schema_snapshot : SchemaSnapshot?
   url : String
   timeout : Int32
   service : String
@@ -46,6 +47,17 @@ fn transport_reason(e : Error) -> Reason {
 }
 
 ///|
+fn Request::conflicts(
+  self : Request,
+  actual : String,
+  expected : String,
+) -> Bool {
+  // Schema validates a missing or blank identity with the other required headers.
+  actual != expected &&
+  (self.operation != "schema" || !actual.trim().is_empty())
+}
+
+///|
 async fn get(req : Request, timeout : Int32) -> Reply {
   let mut status = None
   @async.with_timeout(timeout, () => {
@@ -54,7 +66,7 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     status = Some(header.code)
     if req.headers.get("Zotero-Server-ID") is Some(expected) &&
       header.headers.get("Zotero-Server-ID") is Some(actual) &&
-      actual != expected {
+      req.conflicts(actual, expected) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
     }
     {
@@ -190,6 +202,7 @@ pub fn Client::new(
   {
     url,
     instance: None,
+    schema_snapshot: None,
     timeout: timeout_ms,
     send: get,
     send_auth: post_authorization,
@@ -262,7 +275,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
     }
     if self.instance is Some(id) &&
       r.headers.get("Zotero-Server-ID") is Some(actual) &&
-      actual != id.0 {
+      req.conflicts(actual, id.0) {
       raise diagnostic(
         InstanceChanged,
         status=r.status,

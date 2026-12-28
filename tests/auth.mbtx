@@ -184,6 +184,137 @@ priv enum RootResponse {
 }
 
 ///|
+async test "Z002 schema get reads the full document without credentials" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let fallback_url = "http://\{fallback.local_addr()}/api/"
+  let exe = fixture_build(root, fallback_url)
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  defer fallback.close()
+  let doc =
+    #|{"version":44,"itemTypes":[{"itemType":"artwork","fields":[{"field":"artworkMedium","baseField":"medium"}],"creatorTypes":[{"creatorType":"artist"}]}],"csl":{"type":"graphic"},"locales":{"zh":"绘画"},"future":{"exact":9007199254740993}}
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let args = [
+    "schema",
+    "get",
+    "--base-url",
+    "http://\{server.local_addr()}/api/",
+  ]
+  let paths = []
+  let mut code = 200
+  let mut root = 200
+  let mut body = doc
+  let mut id = "schema-test"
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        paths.push(req.path)
+        if req.path == "/api/" {
+          conn.send_response(root, "Root", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "schema-test",
+          })
+        } else {
+          assert_eq(req.path, "/api/schema")
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("schema-test"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          for
+            name in [
+              "If-Modified-Since-Version", "If-None-Match", "Authorization", "Cookie",
+              "Zotero-API-Key",
+            ] {
+            assert_true(req.headers.get(name) is None)
+          }
+          if code == 200 {
+            conn.send_response(200, "OK", extra_headers={
+              "Zotero-Server-ID": id,
+              "Zotero-Schema-Version": "44",
+            })
+            conn.write(@utf8.encode(body))
+          } else {
+            conn.send_response(code, "Error", extra_headers={
+              "Retry-After": "60",
+            })
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let help = run_auth(exe, home, args + ["--help"])
+    assert_eq(help.exit_code, 0)
+    assert_true(help.stdout_text().contains("schema"))
+    assert_eq(help.stderr_text(), "")
+    let bad = run_auth(exe, home, args + ["--library", "personal", "--json"])
+    assert_eq(bad.exit_code, 2)
+    assert_eq(bad.stdout_text(), "")
+    assert_true(bad.stderr_text().contains("Usage"))
+    let json = args + ["--json", "--verbose"]
+    check_failure(
+      run_auth(exe, home, json, env={ "ZOTCTL_LIBRARY": "SensitiveMarker" }),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    assert_true(paths.is_empty())
+    let ok = run_auth(exe, home, json, env={ "ZOTCTL_LIBRARY": "group:9" })
+    assert_eq(ok.exit_code, 0)
+    assert_eq(ok.stderr_text(), "")
+    let expected : Json = {
+      "data": @json.parse(doc, preserve_number_repr=true),
+      "meta": {
+        "schema_version": 1,
+        "server_id": "schema-test",
+        "zotero_schema_version": 44,
+      },
+    }
+    assert_eq(ok.stdout_text(), expected.stringify() + "\n")
+    assert_eq(paths, ["/api/", "/api/schema"])
+    for flag in ["--verbose", "--quiet"] {
+      let human = run_auth(exe, home, args + [flag])
+      assert_eq(human.stdout_text(), doc + "\n")
+      assert_eq(
+        human.stderr_text(),
+        if flag == "--verbose" {
+          "schema get: ok\n"
+        } else {
+          ""
+        },
+      )
+    }
+    root = 403
+    check_failure(run_auth(exe, home, json), 1, "API_DISABLED", Some(403))
+    root = 200
+    body = "SensitiveMarker"
+    check_failure(run_auth(exe, home, json), 1, "INVALID_RESPONSE", Some(200))
+    id = "foreign"
+    check_failure(run_auth(exe, home, json), 4, "INSTANCE_CHANGED", Some(200))
+    for
+      (status, exit, name) in [
+        (401, 3, "AUTH_REQUIRED"),
+        (501, 1, "UNSUPPORTED_VERSION"),
+        (503, 1, "HTTP_ERROR"),
+      ] {
+      code = status
+      let err = run_auth(exe, home, json)
+      check_failure(err, exit, name, Some(status))
+      if status == 503 {
+        assert_true(err.stderr_text().contains("\"retry_after_seconds\":60"))
+      }
+    }
+    assert_eq(paths.length(), 17)
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+  }
+}
+
+///|
 async test "auth commands isolate grants and credentials by discovered instance" {
   let root = @fs.tmpdir(prefix="zotctl-auth-")
   defer @fs.remove(root, recursive=true)

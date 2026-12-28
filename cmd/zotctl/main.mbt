@@ -52,6 +52,16 @@ fn command() -> @clap.Command {
   )
   .subcommand(config_command())
   .subcommand(
+    @clap.Command::new("schema")
+    .about("Inspect the global Zotero schema")
+    .subcommand_required(true)
+    .subcommand(
+      local_options(
+        @clap.Command::new("get").about("Read the complete global schema"),
+      ),
+    ),
+  )
+  .subcommand(
     @clap.Command::new("auth")
     .about("Manage local write permission")
     .subcommand(
@@ -443,6 +453,7 @@ async fn run_status(options : @clap.ArgMatches, action : StatusAction) -> Unit {
 ///|
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
+    Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()
       if name == "request" {

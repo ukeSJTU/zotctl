@@ -47,6 +47,7 @@ type Client
 pub async fn Client::authorize(Self, String) -> Authorization
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
+pub async fn Client::schema(Self) -> Schema
 pub async fn Client::server_info(Self) -> ServerInfo
 
 pub struct CollectionKey(String)
@@ -193,6 +194,12 @@ pub enum Reason {
   InstanceChanged
   Connection
   Timeout
+}
+
+pub struct Schema {
+  server_id : ServerId
+  zotero_schema_version : Int32
+  raw : @json.Json
 }
 
 pub struct ServerId(String)

@@ -131,6 +131,19 @@ unchanged file is left untouched. The default file can be created by
 not symlinks. Changes use the same exclusive staging and replacement as
 exports. Avoid editing the same file concurrently.
 
+## Inspect the global schema
+
+`zotctl schema get` prints the full JSON document. With `--json` it appears
+under `data`; `meta.zotero_schema_version` identifies the Zotero schema,
+not the CLI envelope version. No library selection or permission is needed.
+
+In the SDK, `let snapshot = client.schema()` in an async function returns
+the document as `snapshot.raw`. Each call checks the instance and version
+at the service root. The same client can reuse a matching download without
+sharing mutable JSON between results. Failed discovery never falls back
+to cached data. A changed instance raises `InstanceChanged`; inconsistent
+schema versions raise `InvalidResponse`.
+
 ## Request permission from the CLI
 
 Run `zotctl auth request` only against a trusted local Zotero service.
