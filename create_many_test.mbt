@@ -381,6 +381,16 @@ async fn switching_many_service(
 
 ///|
 async test "create_many fixes the first permitted identity before discovering a different instance" {
+  check_create_many_fixed_identity(false)
+}
+
+///|
+async test "group create_many fixes the first permitted identity before discovering a different instance" {
+  check_create_many_fixed_identity(true)
+}
+
+///|
+async fn check_create_many_fixed_identity(group : Bool) -> Unit {
   let id_a = "many-binding-a"
   let id_b = "many-binding-b"
   let mut id = id_a
@@ -390,10 +400,12 @@ async test "create_many fixes the first permitted identity before discovering a 
       let client_a = @zotctl.Client::new(base_url=url)
       let a = client_a.authorize("Synthetic A")
       let target = @zotctl.Client::new(base_url=url)
-      let op = target
-        .personal_library()
-        .items()
-        .create_many([@zotctl.NewItem::note(Text("draft"))])
+      let items = if group {
+        group_batch_items(target, "7")
+      } else {
+        target.personal_library().items()
+      }
+      let op = items.create_many([@zotctl.NewItem::note(Text("draft"))])
       id = id_b
       let client_b = @zotctl.Client::new(base_url=url)
       let b = client_b.authorize("Synthetic B")
@@ -496,13 +508,32 @@ async test "create_many excludes replaced permission secrets from later reports 
 
 ///|
 async test "create_many leaves the next chunk undispatched when permission or preflight fails" {
-  let mut report = batch_report(50)
+  check_create_many_preflight_retry(false)
+}
+
+///|
+async test "group create_many leaves the next chunk undispatched when permission or preflight fails" {
+  check_create_many_preflight_retry(true)
+}
+
+///|
+async fn check_create_many_preflight_retry(group : Bool) -> Unit {
+  let target = if group { "/api/groups/7/items" } else { "/api/users/0/items" }
+  let mut report = if group {
+    group_many_report("7", Array::make(50, { "note": "first" }))
+  } else {
+    batch_report(50)
+  }
   let mut missing = true
   let mut discovered = "writer"
   create_service(
     conn => send_created(conn, report),
     (client, paths, tokens, payloads) => {
-      let items = client.personal_library().items()
+      let items = if group {
+        group_batch_items(client, "7")
+      } else {
+        client.personal_library().items()
+      }
       let first = client.authorize("Synthetic first batch")
       let drafts = Array::make(50, @zotctl.NewItem::note(Text("first")))
       let parent = "ABCD2345"
@@ -515,6 +546,7 @@ async test "create_many leaves the next chunk undispatched when permission or pr
       let op = items.create_many(drafts)
       op.submit_next(first)
       let original = op.outcomes()
+      assert_eq(original.length(), 51)
       paths.clear()
       assert_true(many_error(op, first).reason is AuthRequired)
       assert_true(paths.is_empty())
@@ -532,13 +564,14 @@ async test "create_many leaves the next chunk undispatched when permission or pr
       let fresh = client.authorize("Synthetic next batch")
       paths.clear()
       assert_true(many_error(op, fresh).reason is NotFound)
-      assert_eq(paths, ["/api/", "/api/users/0/items/ABCD2345"])
+      assert_eq(paths, ["/api/", target + "/ABCD2345"])
       paths.clear()
       missing = false
       discovered = "changed-instance"
       assert_true(many_error(op, fresh).reason is InstanceChanged)
       assert_eq(paths, ["/api/"])
       let saved = op.outcomes()
+      assert_eq(saved.length(), 51)
       for i in 0..<50 {
         assert_true(
           original[i] is Some(Created(a, av)) &&
@@ -554,28 +587,39 @@ async test "create_many leaves the next chunk undispatched when permission or pr
       paths.clear()
       report = {
         "success": { "0": "BBBB2345" },
-        "successful": { "0": batch_created_note("BBBB2345", Some(parent)) },
+        "successful": {
+          "0": if group {
+            group_batch_note("7", "BBBB2345", Some(parent))
+          } else {
+            batch_created_note("BBBB2345", Some(parent))
+          },
+        },
         "failed": {},
         "unchanged": {},
       }
       op.submit_next(fresh)
+      let completed = op.outcomes()
+      assert_eq(completed.length(), 51)
       assert_true(
-        op.outcomes()[50] is Some(Created(k, _)) &&
+        completed[50] is Some(Created(k, _)) &&
         k.0 == "BBBB2345" &&
         op.next_index() is None,
       )
-      assert_eq(paths, [
-        "/api/", "/api/users/0/items/ABCD2345", "/api/users/0/items",
-      ])
+      assert_eq(paths, ["/api/", target + "/ABCD2345", target])
+      assert_eq(payloads.length(), 2)
       assert_eq(payloads[1], [
         { "itemType": "note", "note": "<p>last</p>", "parentItem": parent },
       ])
     },
     remember=false,
     discovered_id=() => discovered,
-    get=(_, conn) => {
+    write_paths=[target],
+    get=(req, conn) => {
+      assert_eq(req.path, target + "/ABCD2345")
       if missing {
         conn.send_response(404, "Missing")
+      } else if group {
+        group_write_parent(conn, "7", "7")
       } else {
         batch_parent(conn, "ABCD2345")
       }
@@ -592,14 +636,32 @@ priv enum ManySecondBatchFailure {
 
 ///|
 async test "create_many advances past rejected disconnected and repeated-token batches without replay" {
-  for mode in [Reject401, Disconnect, RepeatedToken412] {
+  for
+    (mode, group) in [
+      (Reject401, false),
+      (Disconnect, false),
+      (RepeatedToken412, false),
+      (Reject401, true),
+    ] {
+    let target = if group {
+      "/api/groups/7/items"
+    } else {
+      "/api/users/0/items"
+    }
+    let report = n => {
+      if group {
+        group_many_report("7", Array::make(n, { "note": "normalized" }))
+      } else {
+        batch_report(n)
+      }
+    }
     let mut post = 0
     let mut active_key = "SyntheticOriginalKey"
     create_service(
       conn => {
         post += 1
         match (post, mode) {
-          (1, _) => send_created(conn, batch_report(50))
+          (1, _) => send_created(conn, report(50))
           (2, Reject401) =>
             conn.send_response(401, "Synthetic rejection", extra_headers={
               "Zotero-Server-ID": "writer",
@@ -617,14 +679,19 @@ async test "create_many advances past rejected disconnected and repeated-token b
             conn.flush_partial_data()
             conn.close()
           }
-          (3, _) => send_created(conn, batch_report(1))
+          (3, _) => send_created(conn, report(1))
           _ => fail("unexpected extra write")
         }
       },
       (client, paths, tokens, payloads) => {
         let drafts = Array::make(101, @zotctl.NewItem::note(Text("body")))
         drafts[100] = @zotctl.NewItem::note(Text("remainder"))
-        let op = client.personal_library().items().create_many(drafts)
+        let items = if group {
+          group_batch_items(client, "7")
+        } else {
+          client.personal_library().items()
+        }
+        let op = items.create_many(drafts)
         let grant = client.authorize("Synthetic fixture")
         op.submit_next(grant)
         paths.clear()
@@ -640,6 +707,7 @@ async test "create_many advances past rejected disconnected and repeated-token b
         }
         assert_eq(tokens.length(), 2)
         let saved = op.outcomes()
+        assert_eq(saved.length(), 101)
         assert_eq(op.next_index(), Some(100))
         assert_true(
           saved[0] is Some(Created(k, _)) &&
@@ -670,12 +738,10 @@ async test "create_many advances past rejected disconnected and repeated-token b
           }
         }
         if mode is Reject401 {
-          assert_eq(paths, ["/api/", "/api/users/0/items"])
+          assert_eq(paths, ["/api/", target])
         } else {
           assert_eq(paths.length(), 4)
-          assert_eq(paths[:3].to_owned(), [
-            "/api/", "/api/users/0/items", "/api/",
-          ])
+          assert_eq(paths[:3].to_owned(), ["/api/", target, "/api/"])
           assert_true(paths[3].contains("start=0"))
         }
         let next = if mode is Reject401 {
@@ -686,18 +752,22 @@ async test "create_many advances past rejected disconnected and repeated-token b
         }
         paths.clear()
         op.submit_next(next)
-        assert_eq(paths, ["/api/", "/api/users/0/items"])
+        assert_eq(paths, ["/api/", target])
+        assert_eq(payloads.length(), 3)
         assert_eq(payloads[2], [
           { "itemType": "note", "note": "<p>remainder</p>" },
         ])
         assert_eq(tokens.length(), 3)
+        let completed = op.outcomes()
+        assert_eq(completed.length(), 101)
         assert_true(
-          op.outcomes()[100] is Some(Created(_, _)) && op.next_index() is None,
+          completed[100] is Some(Created(_, _)) && op.next_index() is None,
         )
       },
       // The server compares the actual Zotero-API-Key on each POST to this key.
       active_key=() => active_key,
       get=batch_scan_empty,
+      write_paths=[target],
     )
   }
 }

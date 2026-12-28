@@ -38,9 +38,9 @@ fn Item::note_parent_version(self : Item) -> ObjectVersion raise ClientError {
 /// Discovery does not establish that a group exists or that a write is allowed.
 /// Like `Items::get`, a parent read accepts a missing response instance header;
 /// its absence is not proof of origin. A preview is not a reservation or a
-/// promise of success. `Items::create` and `Items::create_batch` support group
-/// creation with explicit authorization; group multi-batch creation and group
-/// note update previews and submissions are unsupported.
+/// promise of success. `Items::create`, `Items::create_batch`, and
+/// `Items::create_many` support group creation with explicit authorization;
+/// group note update previews and submissions are unsupported.
 ///
 /// ```mbt check
 /// test {

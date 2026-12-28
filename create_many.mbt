@@ -13,8 +13,9 @@ struct CreateManyOperation {
 }
 
 ///|
-/// Prepare ordered batches of up to 50 new notes without contacting Zotero.
-/// The operation copies the drafts, preserving duplicates, and accepts an empty array.
+/// Prepare ordered batches of up to 50 new notes in the selected personal or
+/// group library without contacting Zotero. Copies the drafts, preserving
+/// duplicates, and accepts an empty array.
 ///
 /// ```mbt check
 /// test {
@@ -103,11 +104,16 @@ pub fn CreateManyOperation::next_index(self : CreateManyOperation) -> Int32? {
 }
 
 ///|
-/// Submit only the next batch, with explicit permission. Each call rediscovers
-/// the fixed instance and checks the current batch's distinct parents. Wait
-/// for the call to end, and inspect `outcomes` after errors or cancellation
-/// before deciding whether to continue. Later calls never resend positions
-/// already dispatched, even if their outcomes are failed or uncertain.
+/// Submit only the next batch with an explicit grant for the fixed service
+/// and instance. Local rejection neither rediscovers the instance nor records
+/// secrets. Once an attempt passes local validation, its secrets are kept out
+/// of new identifiers and evidence, even if the attempt never dispatches.
+/// Preflight rediscovers the instance and checks the current batch's distinct
+/// parents in the selected library. A remembered grant can be reused; use a
+/// fresh grant after dispatch with a single-use grant. Batches are not atomic
+/// together. Wait for each call to end and inspect `outcomes` before deciding
+/// whether to continue, especially after errors or cancellation. Later calls
+/// never resend dispatched positions, even when failed, rejected, or uncertain.
 ///
 /// ```mbt check
 /// test {
@@ -135,7 +141,6 @@ pub async fn CreateManyOperation::submit_next(
   self : CreateManyOperation,
   grant : Authorization,
 ) -> Unit {
-  self.library.require_personal(CREATE_MANY)
   guard !self.running && self.next_batch < self.batches.length() else {
     raise diagnostic(InputError, operation=CREATE_MANY)
   }

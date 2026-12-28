@@ -38,11 +38,16 @@ fn batch_created_note(
 }
 
 ///|
+fn batch_fixture_key(index : Int32) -> String {
+  "ABCDEF" + (index / 8 + 2).to_string() + (index % 8 + 2).to_string()
+}
+
+///|
 fn batch_report(count : Int32) -> Json {
   let objects : Map[String, Json] = Map([])
   let keys : Map[String, Json] = Map([])
   for i in 0..<count {
-    let key = "ABCDEF" + (i / 8 + 2).to_string() + (i % 8 + 2).to_string()
+    let key = batch_fixture_key(i)
     objects[i.to_string()] = batch_created_note(key, None)
     keys[i.to_string()] = Json::string(key)
   }

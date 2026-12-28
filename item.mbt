@@ -58,8 +58,8 @@ pub fn Client::personal_library(self : Client) -> Library {
 /// Group libraries support `get`, `get_if_modified`, `get_many`, `list`,
 /// `list_if_modified`, `children`, `search`, `export_items`, `export_keys`,
 /// and `preview_create`. With explicit authorization, they also support
-/// single-note `create` and single-batch `create_batch`. Group multi-batch
-/// creation and note updates are unsupported.
+/// single-note `create`, single-batch `create_batch`, and successive batches
+/// with `create_many`. Group note updates are unsupported.
 ///
 /// ```mbt check
 /// test {

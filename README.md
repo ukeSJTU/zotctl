@@ -156,10 +156,10 @@ instance, selected library, optional parent key and version, and a fresh
 the service; it does not establish that a group exists. A parent read accepts
 a missing response instance header, as `Items::get` does; this is not proof
 of origin. Preview does not request permission, write, reserve the target, or
-guarantee that a subsequent write will succeed. The SDK supports creating one
-note or submitting one batch in a group, but not group multi-batch creation
-or note updates (including their previews). CLI `note create` still rejects
-group targets even with `--dry-run`.
+guarantee that a subsequent write will succeed. The SDK can create group
+notes individually or in successive batches, but does not support group
+note updates or their previews. CLI `note create` still rejects group
+targets even with `--dry-run`.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -375,14 +375,22 @@ moon test --target native . --filter '*submits a mixed batch*'
 `items.create_many(drafts)` prepares any number of standalone or child notes,
 including zero. It copies the drafts without making requests. It keeps the
 original order and splits the inputs into consecutive batches of up to 50;
-51 drafts require two separate `submit_next` calls. The operation uses the
-same client and fixed database instance for every batch.
+51 drafts require two separate `submit_next` calls. Every batch uses the
+same client, selected personal or group library, and fixed service and
+database instance.
 
 Use an explicit grant to **write** to a trusted, controlled loopback service.
-Each `op.submit_next(grant)` rediscovers the instance, checks only the distinct
-parents in the next batch, and dispatches at most one POST. A remembered grant
-can be reused; supply a fresh grant for each batch if using single-use grants.
-Nothing requests permission or submits another batch automatically.
+After local validation, `op.submit_next(grant)` rediscovers the instance,
+checks only the distinct parents in the next batch, and dispatches at most
+one POST. A remembered grant can be reused; supply a fresh grant for each
+batch if using single-use grants. Nothing requests permission or submits
+another batch automatically.
+
+Local rejections do not rediscover the instance or add secrets to the
+operation's history. Secrets are retained only once an attempt passes local
+validation, even if it later fails before dispatch. Exact collisions with
+the instance ID, canonical group ID, or current parent keys are rejected
+locally, and matching response keys or recovery candidates are not exposed.
 
 ```moonbit
 // Given an operation and an explicitly obtained remembered grant:
@@ -408,11 +416,13 @@ notes are only clues, and the same key reported in two batches does not
 prove idempotence. Verify questionable outcomes manually before attempting
 any replacement write.
 
-Run the [51-note synthetic example](examples/writing/preview/create_many_test.mbt)
-from `examples/writing`:
+Run the synthetic 51-note examples for the
+[personal library](examples/writing/preview/create_many_test.mbt) or a
+[group library](examples/groups/group_create_many_test.mbt):
 
 ```sh
-moon test --target native ./preview --filter 'submit 51 notes*'
+(cd examples/writing && moon test --target native ./preview --filter 'submit 51 notes*')
+(cd examples/groups && moon test --target native . --filter '*submits 51 notes*')
 ```
 
 ## Inspect the global schema
@@ -837,9 +847,10 @@ only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
 for CLI examples and selection rules. The SDK supports
 [previewing and submitting one group note](#submit-one-note-with-the-sdk)
-and [submitting one group batch](#submit-a-batch-of-notes-with-the-sdk).
-Group multi-batch creation and `Notes` update previews and submissions still
-fail locally (`InputError`); CLI `note create` remains personal-only.
+and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
+[successive group batches](#submit-successive-batches-of-notes-with-the-sdk).
+Group `Notes` update previews and submissions still fail locally
+(`InputError`); CLI `note create` remains personal-only.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group
@@ -849,7 +860,9 @@ note, BibTeX export, and child-note creation preview. The
 [group creation example](examples/groups/group_create_test.mbt) explicitly
 requests a grant and submits a child note. The
 [group batch example](examples/groups/group_create_batch_test.mbt) submits one
-batch and checks the mixed report and recovery evidence:
+batch and checks the mixed report and recovery evidence. The
+[group multi-batch example](examples/groups/group_create_many_test.mbt)
+explicitly submits 51 notes in two batches:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

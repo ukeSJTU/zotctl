@@ -69,7 +69,11 @@ async test "create_many repeats preflight and keeps the unsent token after conne
 }
 
 ///|
-fn many_wire_report(count : Int32, partial : Bool) -> Bytes {
+fn many_wire_report(
+  count : Int32,
+  partial : Bool,
+  group~ : Bool = false,
+) -> Bytes {
   let objects : Map[String, Json] = Map([])
   let keys : Map[String, Json] = Map([])
   let failures : Map[String, Json] = Map([])
@@ -78,7 +82,11 @@ fn many_wire_report(count : Int32, partial : Bool) -> Bytes {
       objects["0"] = {
         "key": "AAAA2345",
         "version": 1,
-        "library": { "type": "user", "id": 0 },
+        "library": if group {
+          { "type": "group", "id": 7 }
+        } else {
+          { "type": "user", "id": 0 }
+        },
         "data": { "itemType": "note", "note": "<p>body</p>" },
       }
       keys["0"] = Json::string("AAAA2345")
@@ -105,16 +113,31 @@ fn many_wire_report(count : Int32, partial : Bool) -> Bytes {
 priv enum ManyCancelPhase {
   Connecting
   SendingHeaders
+  AwaitingResponse
   Scanning
 }
 
 ///|
 async test "create_many exposes the dispatch boundary across concurrent calls and cancellation" {
   @async.with_timeout(5000, () => {
-    for phase in [Connecting, SendingHeaders, Scanning] {
+    for
+      (phase, group) in [
+        (Connecting, false),
+        (SendingHeaders, false),
+        (Scanning, false),
+        (Connecting, true),
+        (AwaitingResponse, true),
+        (Scanning, true),
+      ] {
+      let target = if group {
+        "http://127.0.0.1:1/api/groups/7/items"
+      } else {
+        "http://127.0.0.1:1/api/users/0/items"
+      }
       let id = match phase {
         Connecting => "many-cancel-connect"
         SendingHeaders => "many-cancel-headers"
+        AwaitingResponse => "many-cancel-response"
         Scanning => "many-cancel-scan"
       }
       let reached = @async.Semaphore(1, initial_value=0)
@@ -144,6 +167,12 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
           if req.operation == "server_info" {
             return prompt_root(id)
           }
+          let start = if pages == 0 { 0 } else { 1 }
+          assert_eq(
+            req.url,
+            target +
+            "?start=\{start}&limit=100&sort=dateModified&direction=desc",
+          )
           pages += 1
           if pages == 2 {
             stall()
@@ -156,10 +185,15 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
               "Last-Modified-Version": "1",
               "Total-Results": "2",
             },
-            body: b"[{\"key\":\"BBBB2345\",\"version\":1,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"note\",\"note\":\"<p>body</p>\"}}]",
+            body: if group {
+              b"[{\"key\":\"BBBB2345\",\"version\":1,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"note\",\"note\":\"<p>body</p>\"}}]"
+            } else {
+              b"[{\"key\":\"BBBB2345\",\"version\":1,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"note\",\"note\":\"<p>body</p>\"}}]"
+            },
           }
         },
         open_creation: (service, req) => {
+          assert_eq(req.url, target)
           connections += 1
           tokens.push(req.headers.get("Zotero-Write-Token").unwrap())
           let second = connections == 2
@@ -183,24 +217,37 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
               count = drafts.length()
               lengths.push(count)
             },
-            read: () => many_wire_report(count, second && phase is Scanning),
+            response: () => {
+              if second && blocked && phase is AwaitingResponse {
+                stall()
+              }
+              (wire.response)()
+            },
+            read: () => {
+              many_wire_report(count, second && phase is Scanning, group~)
+            },
           }
         },
       }
       let grant = client.authorize("Synthetic cancellation")
-      let op = client
-        .personal_library()
+      let library = if group {
+        client.group_library(GroupId::parse("7"))
+      } else {
+        client.personal_library()
+      }
+      let op = library
         .items()
         .create_many(Array::make(101, NewItem::note(Text("body"))))
       op.submit_next(grant)
-      @async.with_task_group() <| group => {
-        let running = group.spawn(
+      @async.with_task_group() <| tasks => {
+        let running = tasks.spawn(
           () => op.submit_next(grant),
           allow_failure=true,
         )
         reached.acquire()
         let check = () => {
           let snapshot = op.outcomes()
+          assert_eq(snapshot.length(), 101)
           assert_true(
             snapshot[0] is Some(Created(k, _)) &&
             k.0 == "AAAA2345" &&
@@ -212,10 +259,17 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
               snapshot[99] is None &&
               op.next_index() == Some(50),
             )
-          } else if phase is SendingHeaders {
+          } else if phase is (SendingHeaders | AwaitingResponse) {
             assert_true(
               snapshot[50] is Some(Unknown(a)) &&
               a.index == 50 &&
+              a.failure.reason is Connection &&
+              a.failure.http_status is None &&
+              (if group {
+                a.library is Group(g) && g.0 == 7L
+              } else {
+                a.library is Personal
+              }) &&
               snapshot[99] is Some(Unknown(b)) &&
               b.index == 99 &&
               op.next_index() == Some(100),
@@ -232,6 +286,11 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
             }
             assert_true(
               u.index == 51 &&
+              (if group {
+                u.library is Group(g) && g.0 == 7L
+              } else {
+                u.library is Personal
+              }) &&
               !u.checked_complete &&
               u.failure.reason is InvalidResponse,
             )
@@ -253,10 +312,12 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
         blocked = false
         if phase is Connecting {
           op.submit_next(grant)
+          assert_eq(tokens.length(), 3)
           assert_eq(tokens[1], tokens[2])
+          let retried = op.outcomes()
+          assert_eq(retried.length(), 101)
           assert_true(
-            op.next_index() == Some(100) &&
-            op.outcomes()[50] is Some(Created(_, _)),
+            op.next_index() == Some(100) && retried[50] is Some(Created(_, _)),
           )
         }
         op.submit_next(grant)
@@ -271,8 +332,10 @@ async test "create_many exposes the dispatch boundary across concurrent calls an
             [50, 50, 1]
           },
         )
+        let completed = op.outcomes()
+        assert_eq(completed.length(), 101)
         assert_true(
-          op.next_index() is None && op.outcomes()[100] is Some(Created(_, _)),
+          op.next_index() is None && completed[100] is Some(Created(_, _)),
         )
       }
     }
@@ -322,8 +385,8 @@ async test "create_many keeps secrets from attempts that fail or are cancelled b
       .create_many([NewItem::note(Text("body"))])
     if cancelled {
       @async.with_timeout(3000, () => {
-        @async.with_task_group() <| group => {
-          let active = group.spawn(
+        @async.with_task_group() <| tasks => {
+          let active = tasks.spawn(
             () => op.submit_next(first),
             allow_failure=true,
           )

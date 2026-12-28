@@ -67,7 +67,17 @@ async test "group create_batch rechecks every parent after the later parent wait
 
 ///|
 async test "group create_batch shares the dispatch gate with another client's personal creation" {
-  let instance = "group-batch-gate"
+  check_group_creation_gate(false)
+}
+
+///|
+async test "group create_many shares the dispatch gate with another client's personal creation" {
+  check_group_creation_gate(true)
+}
+
+///|
+async fn check_group_creation_gate(many : Bool) -> Unit {
+  let instance = if many { "group-many-gate" } else { "group-batch-gate" }
   let entered = @async.Semaphore(1, initial_value=0)
   let release = @async.Semaphore(1, initial_value=0)
   let attempting = @async.Semaphore(1, initial_value=0)
@@ -93,25 +103,58 @@ async test "group create_batch shares the dispatch gate with another client's pe
   }
   let personal_grant = personal.authorize("Personal fixture")
   let grant = client.authorize("Group fixture")
-  let op = client
-    .group_library(GroupId::parse("7"))
-    .items()
-    .create_batch([NewItem::note(Text("note"))])
+  let items = client.group_library(GroupId::parse("7")).items()
+  let draft = NewItem::note(Text("note"))
+  let (submit, check_waiting, check_completed) : (
+    async () -> Unit,
+    () -> Unit raise,
+    () -> Unit raise,
+  ) = if many {
+    let op = items.create_many(Array::make(51, draft))
+    (
+      () => op.submit_next(grant),
+      () => {
+        let pending = op.outcomes()
+        assert_eq(pending.length(), 51)
+        assert_true(
+          op.next_index() == Some(0) &&
+          pending.iter().all(outcome => outcome is None),
+        )
+      },
+      () => {
+        let completed = op.outcomes()
+        assert_eq(completed.length(), 51)
+        assert_true(
+          op.next_index() == Some(50) &&
+          completed[0] is Some(Failed(400)) &&
+          completed[50] is None,
+        )
+      },
+    )
+  } else {
+    let op = items.create_batch([draft])
+    (
+      () => assert_true(op.submit(grant) is [Failed(400)]),
+      () => assert_true(op.outcomes() is None),
+      () => assert_true(op.outcomes() is Some([Failed(400)])),
+    )
+  }
   @async.with_timeout(5000, () => {
     @async.with_task_group() <| tasks => {
       let first = tasks.spawn(() => one_note(personal).submit(personal_grant))
       entered.acquire()
       let second = tasks.spawn(() => {
         attempting.release()
-        op.submit(grant)
+        submit()
       })
       attempting.acquire()
       @async.pause()
       assert_eq(trace, ["personal held"])
-      assert_true(op.outcomes() is None)
+      check_waiting()
       release.release()
       assert_true(first.wait() is Failed(400))
-      assert_true(second.wait() is [Failed(400)])
+      second.wait()
+      check_completed()
       assert_eq(trace, ["personal held", "personal released", "group transport"])
     }
   })

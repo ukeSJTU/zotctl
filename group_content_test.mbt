@@ -152,23 +152,6 @@ async fn with_group_write(
 }
 
 ///|
-async test "group Items::create_many cannot dispatch or spend a personal grant" {
-  with_group_write((group, _, grant, paths) => {
-    let operation = group
-      .items()
-      .create_many([@zotctl.NewItem::note(Text("group"))])
-    assert_true(
-      operation.outcomes() is [None] && operation.next_index() is Some(0),
-    )
-    assert_true(paths.is_empty())
-    expect_library_input("items.create_many", () => operation.submit_next(grant))
-    assert_true(
-      operation.outcomes() is [None] && operation.next_index() is Some(0),
-    )
-  })
-}
-
-///|
 async test "group Notes::update cannot dispatch or spend a personal grant" {
   with_group_write((group, preview, grant, paths) => {
     let operation = group.notes().update(preview)
