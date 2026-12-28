@@ -2,7 +2,7 @@
 fn list_command() -> @clap.Command {
   page_options(
     @clap.Command::new("list").about(
-      "List personal library items without merging children",
+      "List raw items without merging children. Select personal (default) or group:<id> with --library, ZOTCTL_LIBRARY, or config library.",
     ),
   )
   .arg(@clap.Arg::new("top").long("top").action(SetTrue))
@@ -32,7 +32,7 @@ fn page_limit(options : @clap.ArgMatches, value : String) -> Int32? raise {
 ///|
 async fn run_list(options : @clap.ArgMatches) -> Unit {
   let json = options.get_flag("json")
-  let values = resource_settings(options)
+  let values = request_item_settings(options)
   let (start, limit, since) = (
     number(options, "start"),
     page_limit(options, values["limit"].value),
@@ -45,23 +45,21 @@ async fn run_list(options : @clap.ArgMatches) -> Unit {
   ) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid list argument", 2)
   }
-  let result = request_client(values)
-    .personal_library()
-    .items()
-    .list(
-      start?,
-      limit?,
-      since?,
-      top=options.get_flag("top"),
-      keyword?=options.get_one("keyword"),
-      sort?=options.get_one("sort"),
-      direction?=options.get_one("direction"),
-      all=options.get_flag("all"),
-    ) catch {
-      @sdk.ClientError(f) => return report_failure(json, f)
-      e => raise e
-    }
-  print_page(result, options, list_table)
+  let (items, library) = item_target(values)
+  let result = items.list(
+    start?,
+    limit?,
+    since?,
+    top=options.get_flag("top"),
+    keyword?=options.get_one("keyword"),
+    sort?=options.get_one("sort"),
+    direction?=options.get_one("direction"),
+    all=options.get_flag("all"),
+  ) catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+    e => raise e
+  }
+  print_page(result, options, entries => list_table(entries, library), library~)
 }
 
 ///|
@@ -73,18 +71,14 @@ fn raw_title(item : @sdk.Item) -> String {
 }
 
 ///|
-fn list_table(entries : Array[@sdk.Item]) -> String {
+fn list_table(entries : Array[@sdk.Item], library : String) -> String {
   let rows = [["Library", "Key", "Type", "Version", "Title"]]
   for item in entries {
     let title = raw_title(item)
     rows.push(
-      [
-        "personal",
-        item.key.0,
-        item.item_type,
-        item.version.0.to_string(),
-        title,
-      ].map(cell),
+      [library, item.key.0, item.item_type, item.version.0.to_string(), title].map(
+        cell,
+      ),
     )
   }
   @tabular.Table::from_rows(rows).to_string() + "\n"

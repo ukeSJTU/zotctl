@@ -82,7 +82,7 @@ async fn run_search(options : @clap.ArgMatches) -> Unit {
       @sdk.ClientError(f) => return report_failure(json, f)
       e => raise e
     }
-  print_page(result, options, search_table)
+  print_page(result, options, search_table, library="personal")
 }
 
 ///|
@@ -90,6 +90,7 @@ async fn print_page(
   result : @sdk.Page[@sdk.Item],
   options : @clap.ArgMatches,
   table : (Array[@sdk.Item]) -> String,
+  library~ : String,
 ) -> Unit {
   print_warnings(options, result.warnings)
   if !options.get_flag("json") {
@@ -98,6 +99,7 @@ async fn print_page(
         options,
         result.server_id,
         result.entries.map(i => i.key.0),
+        library~,
       )
     }
     return @stdio.stdout.text.write(table(result.entries))
@@ -111,7 +113,7 @@ async fn print_page(
     "data": Json::array(result.entries.map(i => i.raw)),
     "meta": {
       "schema_version": 1,
-      "library": "personal",
+      "library": library,
       "server_id": result.server_id.0,
       "library_version": Json::number(
         version.to_double(),

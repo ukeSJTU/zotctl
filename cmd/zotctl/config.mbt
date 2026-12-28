@@ -240,7 +240,7 @@ fn effective_settings(
   options : @clap.ArgMatches,
   file : Map[String, String],
   inspect~ : Bool,
-  item_get~ : Bool = false,
+  group_target~ : Bool = false,
 ) -> Map[String, ResolvedSetting] raise {
   let result = Map([])
   for setting in settings {
@@ -256,7 +256,7 @@ fn effective_settings(
       check_setting(field, v)
     }
     let stored = file.get(field)
-    if item_get && field == "library" {
+    if group_target && field == "library" {
       // Validate every configured target, even when a higher source wins.
       for source in [flag, variable, stored] {
         if source is Some(value) {
@@ -288,15 +288,22 @@ async fn[T] report_invalid_request_settings(options : @clap.ArgMatches) -> T {
 ///|
 async fn request_settings(
   options : @clap.ArgMatches,
-  item_get~ : Bool = false,
+  group_target~ : Bool = false,
 ) -> Map[String, ResolvedSetting] {
   try {
     let path = config_path(options)
     let file = file_values(path, options.get_one("config") is Some(_))
-    effective_settings(options, file, inspect=false, item_get~)
+    effective_settings(options, file, inspect=false, group_target~)
   } catch {
     _ => report_invalid_request_settings(options)
   }
+}
+
+///|
+async fn request_item_settings(
+  options : @clap.ArgMatches,
+) -> Map[String, ResolvedSetting] {
+  request_settings(options, group_target=true)
 }
 
 ///|
@@ -319,11 +326,10 @@ fn parse_group_target(value : String) -> @sdk.GroupId? raise {
 }
 
 ///|
-async fn item_get_target(options : @clap.ArgMatches) -> (@sdk.Items, String) {
-  let values = request_settings(options, item_get=true)
-  let target = parse_group_target(values["library"].value) catch {
-    _ => return report_invalid_request_settings(options)
-  }
+fn item_target(
+  values : Map[String, ResolvedSetting],
+) -> (@sdk.Items, String) raise {
+  let target = parse_group_target(values["library"].value)
   let client = request_client(values)
   match target {
     None => (client.personal_library().items(), "personal")

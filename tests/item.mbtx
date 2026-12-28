@@ -581,20 +581,20 @@ async test "group single lookup classifies 412 without a conflicting instance he
 }
 
 ///|
-fn library_priority_cases() -> Array[
-  (Array[String], String?, String?, String, String),
-] {
+fn library_priority_cases(
+  cli_group~ : String = "9",
+) -> Array[(Array[String], String?, String?, String, String)] {
   let file = "library='group:0007'"
   [
     ([], None, None, "users/0", "personal"),
     ([], None, Some(file), "groups/7", "group:7"),
     ([], Some("group:8"), Some(file), "groups/8", "group:8"),
     (
-      ["--library", "group:9"],
+      ["--library", "group:\{cli_group}"],
       Some("group:8"),
       Some(file),
-      "groups/9",
-      "group:9",
+      "groups/\{cli_group}",
+      "group:\{cli_group}",
     ),
     (
       ["--library", "personal"],
@@ -864,10 +864,15 @@ async test "group refs passed byte for byte to personal export never redirect it
     "--library", "group:0007", "--refs", "BCDE2345", "ABCD2345",
   ])
   assert_eq(refs.exit_code, 0)
+  check_personal_export_rejects_group_refs(refs.stdout_binary())
+}
+
+///|
+async fn check_personal_export_rejects_group_refs(selection : Bytes) -> Unit {
   let dir = @fs.tmpdir(prefix="zotctl-selection-")
   defer @fs.remove(dir, recursive=true)
   let path = dir + "/selection"
-  @fs.write_binary(path, refs.stdout_binary())
+  @fs.write_binary(path, selection)
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
   @async.with_task_group() <| group => {
@@ -962,4 +967,528 @@ async test "item get help explains group targeting without contacting Zotero" {
   assert_eq(paths, [])
   assert_true(r.stdout_text().contains("group:<id>"))
   assert_true(r.stdout_text().contains("--library"))
+}
+
+///|
+priv struct ListReply {
+  status : Int32
+  total : Int32
+  version : String
+  body : String
+}
+
+///|
+fn list_page(
+  body : String,
+  total~ : Int32 = 1,
+  version~ : String = "9007199254740995",
+) -> ListReply {
+  { status: 200, total, version, body, }
+}
+
+///|
+fn list_book(
+  id : String,
+  key~ : String = "ABCD2345",
+  title~ : String = "First",
+) -> String {
+  let library = if id == "0" { "user" } else { "group" }
+  let body =
+    $|{"key":"\{key}","version":9007199254740993,"library":{"type":"\{library}","id":\{id}},"data":{"itemType":"book","title":\{Json::string(title).stringify()},"future":9007199254740997}}
+  body
+}
+
+///|
+async fn list_requests(
+  args : Array[String],
+  pages : Array[ListReply],
+  env_library? : String,
+  config_text? : String,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-None-Match", "If-Match", "If-Range",
+            "If-Modified-Since", "If-Unmodified-Since",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else {
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          if pages.get(paths.length() - 2) is Some(page) {
+            let headers = service_headers()
+            headers["Total-Results"] = page.total.to_string()
+            headers["Last-Modified-Version"] = page.version
+            headers["Link"] = "</api/unexpected>; rel=\"next\""
+            conn.send_response(page.status, "Fixture", extra_headers=headers)
+            conn.text.write(page.body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          "item",
+          "list",
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+          ..args,
+        ],
+        env_library?,
+        config_text?,
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "group item list selects CLI then environment then file then personal" {
+  for
+    (flags, env_library, config_text, route, library) in library_priority_cases(
+      cli_group="9007199254740993",
+    ) {
+    let id = if library == "personal" {
+      "0"
+    } else {
+      library.strip_prefix("group:").unwrap().to_owned()
+    }
+    let (r, paths) = list_requests(
+      [..flags, "--keys"],
+      [list_page("[" + list_book(id) + "]")],
+      env_library?,
+      config_text?,
+    )
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_binary(), b"")
+    assert_eq(r.stdout_binary(), b"ABCD2345\n")
+    assert_eq(paths, [
+      "/api/",
+      "/api/\{route}/items?start=0&limit=20&sort=dateModified&direction=desc",
+    ])
+  }
+}
+
+///|
+async test "group item list validates masked and effective library settings before discovery" {
+  for value in ["group:9223372036854775808", "group:000"] {
+    for
+      (flags, env_library, config_text) in [
+        (["--library", value], None, None),
+        (["--library", "personal"], Some(value), None),
+        (["--library", "personal"], Some("group:7"), Some("library='\{value}'")),
+      ] {
+      let (r, paths) = list_requests(
+        [..flags, "--json", "--verbose"],
+        [],
+        env_library?,
+        config_text?,
+      )
+      assert_eq(paths, [])
+      check_error(r, "INVALID_CONFIG", 2, None)
+      assert_false(r.stderr_text().contains(value))
+    }
+  }
+}
+
+///|
+async test "group item list JSON keeps ordered raw objects and canonical page identity" {
+  let first = list_book("7")
+  let note =
+    #|{"key":"NATE2345","version":8,"library":{"type":"group","id":7},"data":{"itemType":"note","parentItem":"ABCD2345"},"custom":true}
+  let duplicate = list_book("7", title="Later duplicate")
+  let data = "[" + [first, note, duplicate].join(",") + "]"
+  let (r, paths) = list_requests(
+    [
+      "--json", "--verbose", "--start", "2", "--limit", "4", "--keyword", "中文 +&%/#?",
+      "--since", "0", "--sort", "title", "--direction", "desc",
+    ],
+    [list_page(data, total=9)],
+    config_text="library='group:0007'\nlimit=2",
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items?start=2&limit=4&sort=title&direction=desc&since=0&q=%E4%B8%AD%E6%96%87%20%2B%26%25%2F%23%3F&qmode=titleCreatorYear",
+  ])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  let expected =
+    $|{"data":\{data},"meta":{"schema_version":1,"library":"group:7","server_id":"fixture-01","library_version":9007199254740995,"start":2,"limit":4,"total":9,"next_start":5,"sources":{},"warnings":[]}}
+  let out = r.stdout_text()
+  assert_true(out.has_suffix("\n") && out.split("\n").count() == 2)
+  assert_eq(@json.parse(out), @json.parse(expected))
+  // The parser's default floating-point mode is not sufficient for these values.
+  for
+    exact in [
+      "\"version\":9007199254740993", "\"library_version\":9007199254740995", "\"future\":9007199254740997",
+    ] {
+    assert_true(out.contains(exact))
+  }
+}
+
+///|
+async test "group item list top table labels every raw row and preserves configured page size" {
+  let file =
+    #|{"key":"FILE2345","version":8,"library":{"type":"group","id":7},"data":{"itemType":"attachment"}}
+  let first = list_book("7", title="A\nB\tC\u001b[0m")
+  let (r, paths) = list_requests(
+    ["--top", "--since", "9007199254740993"],
+    [list_page("[" + first + "," + file + "]", total=2)],
+    config_text="library='group:0007'\nlimit=3",
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items/top?start=0&limit=3&sort=dateModified&direction=desc&since=9007199254740993",
+  ])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  let out = r.stdout_text()
+  assert_true(out.contains("Type") && out.contains("Version"))
+  assert_false(out.contains("personal") || out.contains("\u001b"))
+  let book = out
+    .split("\n")
+    .find_first(line => line.contains("ABCD2345"))
+    .unwrap()
+    .to_owned()
+  let attachment = out
+    .split("\n")
+    .find_first(line => line.contains("FILE2345"))
+    .unwrap()
+    .to_owned()
+  for field in ["group:7", "book", "9007199254740993", "A B C"] {
+    assert_true(book.contains(field))
+  }
+  for field in ["group:7", "attachment", "8", "(missing)"] {
+    assert_true(attachment.contains(field))
+  }
+}
+
+///|
+fn check_list_refs(
+  r : @process.ProcessResult,
+  expected : Array[String],
+) -> Unit raise {
+  assert_eq(r.exit_code, 0)
+  let out = r.stdout_text()
+  assert_true(out.has_suffix("\n") && out.split("\n").count() == 2)
+  assert_true(
+    @json.parse(out)
+    is {
+      "data": Array(keys),
+      "meta": {
+        "schema_version": 1,
+        "library": "group:7",
+        "server_id": "fixture-01",
+        ..
+      },
+      ..
+    } &&
+    keys == expected.map(Json::string),
+  )
+}
+
+///|
+async test "group item list selections retain duplicate keys and carry canonical identity in refs" {
+  let books = [
+    list_book("7", key="BCDE2345"),
+    list_book("7"),
+    list_book("7", key="BCDE2345"),
+  ]
+  let pages = [list_page("[" + books.join(",") + "]", total=3)]
+  let (keys, key_paths) = list_requests(
+    ["--library", "group:0007", "--keys"],
+    pages,
+  )
+  assert_eq(keys.exit_code, 0)
+  assert_eq(keys.stderr_binary(), b"")
+  assert_eq(keys.stdout_binary(), b"BCDE2345\nABCD2345\nBCDE2345\n")
+  let (refs, paths) = list_requests(
+    ["--library", "group:0007", "--refs"],
+    pages,
+  )
+  assert_eq(paths, key_paths)
+  assert_eq(refs.stderr_binary(), b"")
+  check_list_refs(refs, ["BCDE2345", "ABCD2345", "BCDE2345"])
+}
+
+///|
+async test "group item list all bounds traversal, keeps first copies and routes warnings by format" {
+  let first = list_book("7")
+  let b = list_book("7", key="BCDE2345")
+  let c = list_book("7", key="CDEF2345")
+  let d = list_book("7", key="DEFG2345")
+  let duplicate = list_book("7", title="Later duplicate")
+  let pages = [
+    list_page("[" + first + "," + b + "]", total=7, version="9007199254740995"),
+    list_page("[" + duplicate + "]", total=5, version="9007199254740996"),
+    list_page("[" + c + "]", total=12, version="9007199254740997"),
+    list_page("[" + d + "]", total=12, version="9007199254740998"),
+  ]
+  let query = "&sort=title&direction=desc&since=9007199254740993&q=%E4%B8%AD%E6%96%87%2B%26&qmode=titleCreatorYear"
+  let expected = [
+    "/api/",
+    ..["0&limit=100", "2&limit=5", "3&limit=2", "4&limit=1"].map(offset => {
+      "/api/groups/7/items/top?start=" + offset + query
+    }),
+  ]
+  for
+    (display, diagnostic) in [
+      (["--json", "--verbose"], ""),
+      (["--json", "--quiet"], ""),
+      (["--refs", "--verbose"], "LIBRARY_CHANGED\nitem list: ok\n"),
+      (["--keys", "--quiet"], ""),
+      ([], "LIBRARY_CHANGED\n"),
+    ] {
+    let (r, paths) = list_requests(
+      [
+        "--all", "--top", "--since", "9007199254740993", "--keyword", "中文+&",
+        "--sort", "title", "--direction", "desc", ..display,
+      ],
+      pages,
+      config_text="library='group:0007'\nlimit=6",
+    )
+    assert_eq(paths, expected)
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_text(), diagnostic)
+    if display.contains("--json") {
+      let out = r.stdout_text()
+      assert_true(out.has_suffix("\n") && out.split("\n").count() == 2)
+      assert_true(out.contains("\"library_version\":9007199254740998"))
+      assert_true(
+        @json.parse(out)
+        is {
+          "data": [
+            { "key": "ABCD2345", "data": { "title": "First", .. }, .. },
+            { "key": "BCDE2345", .. },
+            { "key": "CDEF2345", .. },
+            { "key": "DEFG2345", .. },
+          ],
+          "meta": {
+            "schema_version": 1,
+            "library": "group:7",
+            "server_id": "fixture-01",
+            "start": 0,
+            "limit": Null,
+            "next_start": Null,
+            "total": 4,
+            "warnings": ["LIBRARY_CHANGED"],
+            "sources": Object(sources),
+            ..
+          },
+          ..
+        } &&
+        sources.is_empty(),
+      )
+    } else if display.contains("--refs") {
+      check_list_refs(r, ["ABCD2345", "BCDE2345", "CDEF2345", "DEFG2345"])
+    } else if display.contains("--keys") {
+      assert_eq(r.stdout_binary(), b"ABCD2345\nBCDE2345\nCDEF2345\nDEFG2345\n")
+    } else {
+      assert_false(
+        r.stdout_text().contains("LIBRARY_CHANGED") ||
+        r.stdout_text().contains("Later duplicate"),
+      )
+    }
+  }
+}
+
+///|
+async test "group item list empty single pages and scans still identify their source" {
+  for
+    (paging, query, start, limit, total) in [
+      (["--start", "9"], "start=9&limit=20", 9, Some(20), 3),
+      (["--all"], "start=0&limit=100", 0, None, 0),
+    ] {
+    for mode in ["--json", "--refs", "--keys"] {
+      let (r, paths) = list_requests(
+        ["--library", "group:0007", ..paging, mode],
+        [list_page("[]", total~)],
+      )
+      assert_eq(paths, [
+        "/api/",
+        "/api/groups/7/items?\{query}&sort=dateModified&direction=desc",
+      ])
+      assert_eq(r.exit_code, 0)
+      assert_eq(r.stderr_binary(), b"")
+      if mode == "--json" {
+        let out = r.stdout_text()
+        assert_true(out.has_suffix("\n") && out.split("\n").count() == 2)
+        assert_true(out.contains("\"library_version\":9007199254740995"))
+        guard @json.parse(out)
+          is {
+            "data": [],
+            "meta": {
+              "schema_version": 1,
+              "library": "group:7",
+              "server_id": "fixture-01",
+              "start": actual_start,
+              "total": actual_total,
+              "limit": actual_limit,
+              "next_start": Null,
+              "warnings": [],
+              "sources": Object(sources),
+              ..
+            },
+            ..
+          } else {
+          fail(out)
+        }
+        assert_eq(actual_start, Json::number(start.to_double()))
+        assert_eq(actual_total, Json::number(total.to_double()))
+        assert_eq(
+          actual_limit,
+          limit.map(n => Json::number(n.to_double())).unwrap_or(Json::null()),
+        )
+        assert_true(sources.is_empty())
+      } else if mode == "--refs" {
+        check_list_refs(r, [])
+      } else {
+        assert_eq(r.stdout_binary(), b"")
+      }
+    }
+  }
+}
+
+///|
+async test "group item list rejects conflicting output formats before discovery" {
+  for
+    flags in [["--json", "--refs"], ["--json", "--keys"], ["--keys", "--refs"]] {
+    let (r, paths) = list_requests(["--library", "group:7", ..flags], [])
+    assert_eq(paths, [])
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(r.stderr_text().contains("Usage:"))
+  }
+}
+
+///|
+async test "group item list rejects invalid paging, versions and sorting before discovery" {
+  for
+    flags in [
+      ["--all", "--start", "0"],
+      ["--all", "--limit", "20"],
+      ["--since", "-1"],
+      ["--since", "9223372036854775808"],
+      ["--sort", "invalid"],
+      ["--direction", "invalid"],
+    ] {
+    let (r, paths) = list_requests(
+      ["--library", "group:7", "--json", "--verbose", ..flags],
+      [],
+    )
+    assert_eq(paths, [])
+    check_error(r, "INVALID_INPUT", 2, None)
+  }
+}
+
+///|
+async test "group item list errors discard all bytes without fallback or diagnostic leaks" {
+  let first = list_page("[" + list_book("7") + "]", total=2)
+  let second = list_book("7", key="BCDE2345", title="SENSITIVE")
+  let wrong = list_page(
+    "[" + second.replace(old="\"id\":7", new="\"id\":8") + "]",
+    total=2,
+  )
+  let missing : ListReply = {
+    status: 404,
+    total: 0,
+    version: "0",
+    body: "SENSITIVE",
+  }
+  let moved = { ..missing, status: 412, }
+  for
+    (pages, status, code, exit, message) in [
+      ([missing], 404, "HTTP_ERROR", 1, "Local API request failed\n"),
+      ([first, moved], 412, "INSTANCE_CHANGED", 4, "Zotero instance changed\n"),
+      ([first, wrong], 200, "INVALID_RESPONSE", 1, "Invalid Zotero response\n"),
+    ] {
+    let suffix = "&sort=dateModified&direction=desc&q=SECRET_QUERY&qmode=titleCreatorYear"
+    let route = "/api/groups/7/items?start="
+    let scan = pages.length() == 2
+    let expected = if scan {
+      ["/api/", route + "0&limit=100" + suffix, route + "1&limit=1" + suffix]
+    } else {
+      ["/api/", route + "0&limit=20" + suffix]
+    }
+    for
+      (mode, diagnostics) in [
+        ("--json", "--verbose"),
+        ("--keys", "--quiet"),
+        ("--refs", "--verbose"),
+      ] {
+      let (r, paths) = list_requests(
+        [
+          "--library",
+          "group:7",
+          "--keyword",
+          "SECRET_QUERY",
+          mode,
+          diagnostics,
+          ..if scan {
+            ["--all"]
+          } else {
+            []
+          },
+        ],
+        pages,
+      )
+      assert_eq(paths, expected)
+      assert_eq(r.exit_code, exit)
+      assert_eq(r.stdout_binary(), b"")
+      let stderr = r.stderr_text()
+      assert_false(
+        stderr.contains("SECRET_QUERY") ||
+        stderr.contains("SENSITIVE") ||
+        stderr.contains("item list: ok"),
+      )
+      if mode == "--json" {
+        check_error(r, code, exit, Some(status))
+        guard @json.parse(stderr) is { "error": Object(error), .. } else {
+          fail(stderr)
+        }
+        assert_true(error.get("details") is None)
+      } else {
+        assert_eq(stderr, message)
+      }
+    }
+  }
+}
+
+///|
+async test "group item list refs cannot redirect personal export" {
+  let (refs, paths) = list_requests(["--library", "group:0007", "--refs"], [
+    list_page("[" + list_book("7") + "]"),
+  ])
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items?start=0&limit=20&sort=dateModified&direction=desc",
+  ])
+  check_list_refs(refs, ["ABCD2345"])
+  check_personal_export_rejects_group_refs(refs.stdout_binary())
+}
+
+///|
+async test "group item list help explains selection without discovery" {
+  let (r, paths) = list_requests(["--help"], [])
+  assert_eq(paths, [])
+  assert_eq(r.exit_code, 0)
+  for
+    label in [
+      "group:<id>", "--library", "ZOTCTL_LIBRARY", "config library", "personal",
+    ] {
+    assert_true(r.stdout_text().contains(label))
+  }
 }

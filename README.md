@@ -6,7 +6,9 @@ Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
 The SDK and CLI can identify a local Zotero service. The offline demo does
-not require Zotero. Use `item get` to read items from a personal or group library. Only `auth` and actual writes access the system credential store.
+not require Zotero. Use `item get` and `item list` to read items from a
+personal or group library. Only `auth` and actual writes access the system
+credential store.
 
 ## Try the demo
 
@@ -77,7 +79,7 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. Only `item get` accepts a group target; `item list`, `search`,
+a library. Only `item get` and `item list` accept a group target; `search`,
 `export` and `note create` reject it rather than falling back to personal
 data. CLI export supports BibTeX only. Use `--all` to ignore the configured
 page size, not an explicit `--limit`.
@@ -603,7 +605,7 @@ last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
 the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
 is `LIBRARY_MISMATCH` (exit 2). In the CLI, only [`item get`](#read-an-item-by-key)
-accepts a group target.
+and [`item list`](#browse-library-items) accept a group target.
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -707,11 +709,12 @@ zotctl item get ABCD2345
 zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
 ```
 
-For both single and multiple keys, the `item get` option `--library` overrides
-`ZOTCTL_LIBRARY`, then the config file's `library`, then the default `personal`.
+For `item get` (single or multiple keys) and `item list`, the command
+option `--library` overrides `ZOTCTL_LIBRARY`, then the config file's
+`library`, then the default `personal`.
 Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
 fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
-reported as `group:7`). `item get` checks all supplied settings, including
+reported as `group:7`). Both commands check all supplied settings, including
 ones overridden by another source. `config get` and `config list` still show
 library strings as configured; use `config unset library` on the offending
 file to remove an old out-of-range value.
@@ -761,19 +764,28 @@ library version are `null`.
 The SDK's `Items::get_many` also accepts a single key. Inspect each entry's
 `result` for `Found(item)`, `InvalidKey` or `Missing`. Invalid keys stay local.
 
-## Browse personal library items
+## Browse library items
 
 ```sh
-zotctl item list --start 0 --limit 20 --json
-zotctl item list --top --keyword "forest" --sort title --direction asc
-zotctl item list --since 42 --all --json
+zotctl item list --library personal --start 0 --limit 20 --json
+zotctl item list --library "group:$GROUP_ID" --top --keyword "forest" --sort title --direction asc
+zotctl item list --library "group:$GROUP_ID" --since 42 --all --json
 ```
 
-Unlike search, this lists objects in server order without resolving parents.
-`--top` selects top-level objects, including standalone attachments. A single
-page defaults to 20 objects; follow `meta.next_start` even after a short page.
-`--all` cannot be combined with explicit bounds. It keeps the first copy of
-each key and warns if the library version changes during traversal.
+The [same library settings as `item get`](#read-an-item-by-key) select the
+library. Neither the list nor `--top` reads group metadata, fetches item
+details, or falls back to personal data. A list 404 reports `HTTP_ERROR`,
+not proof that a group is missing.
+
+Unlike search, a page lists raw objects in server order, including duplicate
+keys and children, without resolving parents. `--top` selects top-level
+objects, including standalone attachments. A single page defaults to 20
+objects; follow `meta.next_start` even after a short page. `--all` ignores
+the configured page length and cannot be combined with explicit bounds. It
+keeps the first copy of each key and warns if the library version changes
+during traversal. JSON and `--refs` preserve the selected library and server
+identity even when the result is empty. A failed request produces no partial
+results.
 
 `--since N` filters for objects newer than N. An empty result is a normal
 page with a library version, not a deletion log. For cache validation instead,
@@ -817,17 +829,18 @@ fn main {
 ## Pipe a selection
 
 ```sh
-zotctl search "forest" --all --refs | zotctl export --stdin -o references.bib
-zotctl item list --top --keys | zotctl export --stdin
+zotctl search "forest" --library personal --all --refs | zotctl export --library personal --stdin -o references.bib
+zotctl item list --library personal --top --keys | zotctl export --library personal --stdin
 ```
 
 Use `--refs` to carry the server ID and library with the ordered keys.
 `export --stdin` reads through EOF, checks the whole document and rejects
-a different library or instance. In particular, group refs from `item get`
-are rejected by personal export (`LIBRARY_MISMATCH`); export never adopts
-the source library. It also accepts bare keys, one per line; these refer
-to the receiving library and cannot verify the source. Prefer
-`--refs` when possible. Empty selections cannot be exported.
+a different library or instance. Personal export rejects group refs from
+`item get` or `item list` (`LIBRARY_MISMATCH`); export never adopts the
+source library. Bare keys, one per line, refer to the receiving library and
+cannot verify the source: piping group keys to personal export may select
+unrelated personal items with the same keys. Prefer `--refs` when possible.
+Empty selections cannot be exported.
 
 `search`, `item list` and `item get` emit selections only on complete
 success. Choose one of `--keys`, `--refs` and `--json`. Check both process

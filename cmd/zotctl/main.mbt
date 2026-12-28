@@ -513,7 +513,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       let key = @sdk.ItemKey::parse(keys[0]) catch {
         _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
       }
-      let (items, library) = item_get_target(options)
+      let (items, library) = item_target(request_item_settings(options))
       let value = items.get(key) catch {
         @sdk.ClientError(f) => return report_failure(json, f, library~)
         e => raise e

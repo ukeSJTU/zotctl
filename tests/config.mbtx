@@ -764,7 +764,7 @@ async test "resource commands reject unavailable libraries before discovery" {
         ["export", "ABCD2345"],
       ] {
       let json = if args[0] == "export" { [] } else { ["--json", "--verbose"] }
-      let flags_to_reject = if args[1] == "get" {
+      let flags_to_reject = if args[0] == "item" {
         [["--library", "group:0"], ["--library", ""]]
       } else {
         [
