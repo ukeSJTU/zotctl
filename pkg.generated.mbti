@@ -25,6 +25,12 @@ pub suberror ExportValidationError {
 }
 
 // Types and methods
+pub struct Authorization {
+  server_id : ServerId
+  remember : Bool
+  // private fields
+}
+
 pub struct BibliographicData {
   title : String
   date : String
@@ -38,6 +44,7 @@ pub struct BibliographicData {
 pub fn BibliographicData::year(Self) -> String?
 
 type Client
+pub async fn Client::authorize(Self, String) -> Authorization
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
 pub async fn Client::server_info(Self) -> ServerInfo
@@ -179,6 +186,7 @@ pub enum Reason {
   NotFound
   ApiDisabled
   AuthRequired
+  AuthDenied
   HttpError
   InvalidResponse
   UnsupportedVersion

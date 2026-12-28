@@ -1,0 +1,185 @@
+///|
+/// A local write grant, not a guarantee that a particular library is editable.
+/// The key stays private. A single-use grant is consumed on successful
+/// authentication, even if the server subsequently rejects the data.
+pub struct Authorization {
+  server_id : ServerId
+  remember : Bool
+  priv key : String
+}
+
+///|
+fn prompt_failure(e : Error, status : Int32?) -> Error {
+  if @async.is_being_cancelled() || e is ClientError(_) {
+    e
+  } else {
+    diagnostic(transport_reason(e), status?, operation="authorize")
+  }
+}
+
+///|
+async fn post_authorization(
+  req : Request,
+  payload : Bytes,
+  timeout : Int32,
+) -> Reply {
+  let mut status = None
+  @async.with_timeout(timeout, () => {
+    let body = @http.post_stream(req.url, headers=req.headers)
+    defer body.close()
+    body.write(payload)
+    let response = body.end_request()
+    status = Some(response.code)
+    if response.code == 412 ||
+      (
+        response.headers.get("Zotero-Server-ID") is Some(actual) &&
+        Some(actual) != req.headers.get("Zotero-Server-ID")
+      ) {
+      raise diagnostic(InstanceChanged, status?, operation=req.operation)
+    }
+    {
+      status: response.code,
+      headers: response.headers,
+      body: if response.code is (200 | 403) {
+        body.read_all()
+      } else {
+        b""
+      },
+    }
+  }) catch {
+    e => raise prompt_failure(e, status)
+  }
+}
+
+///|
+priv struct SubmissionGate {
+  lock : @async.Mutex
+  mut users : Int32
+}
+
+///|
+let submissions : Map[String, SubmissionGate] = Map([])
+
+///|
+// Hold a reference while queued as well as while submitting. An idle
+// instance retains neither its identifier nor a synchronization primitive.
+async fn[T] serialize_submission(id : ServerId, submit : async () -> T) -> T {
+  let gate = match submissions.get(id.0) {
+    Some(gate) => gate
+    None => {
+      let gate : SubmissionGate = { lock: @async.Mutex(), users: 0, }
+      submissions[id.0] = gate
+      gate
+    }
+  }
+  gate.users += 1
+  defer {
+    gate.users -= 1
+    if gate.users == 0 {
+      submissions.remove(id.0)
+    }
+  }
+  gate.lock.acquire()
+  defer gate.lock.release()
+  submit()
+}
+
+///|
+/// Explicitly ask this Zotero instance for permission to write to local
+/// libraries the user can edit. This may display a desktop prompt. Allow
+/// up to 120 seconds for the prompt; the POST is never retried. A remembered
+/// grant is reusable until revoked. This call does not persist credentials.
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let ask : async () -> @zotctl.Authorization = () => {
+///     client.authorize("Example")
+///   }
+///   ignore(ask)
+/// }
+/// ```
+pub async fn Client::authorize(
+  self : Client,
+  app_name : String,
+) -> Authorization {
+  let name = app_name.trim(
+    chars=" \t\n\r\u000b\u000c\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+  )
+  guard !name.is_empty() else {
+    raise diagnostic(InputError, operation="authorize")
+  }
+  let (server_id, headers) = self.bound_headers()
+  headers["Content-Type"] = "application/json"
+  let data : Json = { "appName": name.to_owned() }
+  let payload = @utf8.encode(data.stringify())
+  headers["Content-Length"] = payload.length().to_string()
+  let request : Request = {
+    url: self.url + "local/authorize",
+    headers,
+    operation: "authorize",
+  }
+  let response = serialize_submission(server_id, () => {
+    (self.send_auth)(request, payload, 120000)
+  }) catch {
+    e => raise prompt_failure(e, None)
+  }
+  if response.status == 403 {
+    let bytes = response.body
+    let doc = @json.parse(@utf8.decode(bytes), reject_duplicate_keys=true) catch {
+      _ => Json::null()
+    }
+    let reason : Reason = if doc is { "denied": True, .. } &&
+      !(doc is { "key": _, .. }) &&
+      !(doc is { "remember": _, .. }) {
+      AuthDenied
+    } else {
+      HttpError
+    }
+    raise diagnostic(reason, status=403, operation="authorize")
+  }
+  if response.status != 200 {
+    let reason : Reason = match response.status {
+      401 => AuthRequired
+      501 => UnsupportedVersion
+      _ => HttpError
+    }
+    let delay = if response.status == 429 {
+      self.retry_delay(response.headers.get("Retry-After"))
+    } else {
+      None
+    }
+    raise diagnostic(
+      reason,
+      status=response.status,
+      delay?,
+      operation="authorize",
+    )
+  }
+  let invalid = diagnostic(
+    InvalidResponse,
+    status=response.status,
+    operation="authorize",
+  )
+  guard response.headers.get("Zotero-Server-ID") == Some(server_id.0) else {
+    raise invalid
+  }
+  let bytes = response.body
+  let json = @json.parse(@utf8.decode(bytes), reject_duplicate_keys=true) catch {
+    _ => raise invalid
+  }
+  guard json is { "key": String(key), "remember": True | False as reusable, .. } &&
+    !(json is { "denied": True, .. }) else {
+    raise invalid
+  }
+  let grant : Authorization = { server_id, remember: reusable is True, key, }
+  guard !grant.key.is_empty() &&
+    grant.key
+    .iter()
+    .all(c => {
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    }) else {
+    raise invalid
+  }
+  grant
+}

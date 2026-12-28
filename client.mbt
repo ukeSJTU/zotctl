@@ -31,6 +31,7 @@ struct Client {
   now : () -> Int64
   wait : async (Int32) -> Unit noraise
   send : async (Request, Int32) -> Reply
+  send_auth : async (Request, Bytes, Int32) -> Reply
 }
 
 ///|
@@ -83,6 +84,7 @@ pub enum Reason {
   NotFound
   ApiDisabled
   AuthRequired
+  AuthDenied
   HttpError
   InvalidResponse
   UnsupportedVersion
@@ -182,6 +184,7 @@ pub fn Client::new(
     instance: None,
     timeout: timeout_ms,
     send: get,
+    send_auth: post_authorization,
     now: () => (@env.now() / 1000).reinterpret_as_int64(),
     wait: @async.sleep,
   }
@@ -202,6 +205,18 @@ fn diagnostic(
     http_status: status,
     retry_after_seconds: delay,
   })
+}
+
+///|
+fn Client::retry_delay(self : Client, header : String?) -> BigInt? {
+  match header {
+    Some(s) if digits(s) =>
+      Some(@string.parse_bigint(s, radix=10)) catch {
+        _ => None
+      }
+    Some(s) => http_delay(s, (self.now)()).map(BigInt::from_int64)
+    None => None
+  }
 }
 
 ///|
@@ -230,11 +245,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
     if !(r.status is (429 | 502 | 503 | 504)) {
       break r
     }
-    let seconds = match r.headers.get("Retry-After") {
-      Some(s) if digits(s) => Some(@string.parse_bigint(s, radix=10))
-      Some(s) => http_delay(s, (self.now)()).map(BigInt::from_int64)
-      None => None
-    }
+    let seconds = self.retry_delay(r.headers.get("Retry-After"))
     if seconds is Some(n) && n > 30 {
       raise diagnostic(
         HttpError,

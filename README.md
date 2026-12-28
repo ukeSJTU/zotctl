@@ -131,6 +131,16 @@ unchanged file is left untouched. The default file can be created by
 not symlinks. Changes use the same exclusive staging and replacement as
 exports. Avoid editing the same file concurrently.
 
+## Request local write permission from the SDK
+
+`client.authorize("Example")` explicitly requests a desktop prompt for
+the bound database. It does not run during reads. The authorization POST
+waits up to 120 seconds and is never automatically retried. The returned
+grant exposes only `server_id` and `remember`, not the key. A single-use
+grant is consumed at authentication, even if the data is later rejected.
+Remembered grants can be revoked in Zotero. This call does not save keys
+or establish that any particular library is writable.
+
 ## Identify a local service
 
 Enable communication with other applications in Zotero's advanced settings.
