@@ -1,5 +1,8 @@
 ///|
-/// Evidence for a possibly dispatched note. Neither set of keys proves success.
+/// Evidence for a possibly dispatched note, tied to the requested library.
+/// Response keys are hints, even if a receipt identified another library.
+/// Candidates come from a read-only check of the requested library only.
+/// Neither set of keys proves success.
 pub struct UnconfirmedCreate {
   server_id : ServerId
   library : LibraryId
@@ -146,7 +149,7 @@ fn decode_creation(
     is_not_write_secret(key, grant, token) else {
     return uncertain(plan, invalid, keys~)
   }
-  let item = decode_item(obj, plan.server_id) catch {
+  let item = decode_item(obj, plan.server_id, library=plan.library) catch {
     _ => return uncertain(plan, invalid, keys~)
   }
   guard item.key.0 == key && matches_note(item, plan.parent) else {

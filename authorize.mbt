@@ -1,7 +1,9 @@
 ///|
 /// A local write grant, not a guarantee that a particular library is editable.
-/// The key stays private. A single-use grant is consumed on successful
-/// authentication, even if the server subsequently rejects the data.
+/// The key stays private. Zotero consumes a single-use grant when it
+/// authenticates a write, even if it later rejects the data. The SDK treats
+/// the grant as spent once a write may have been dispatched, even if it
+/// cannot confirm that Zotero received or authenticated the request.
 pub struct Authorization {
   server_id : ServerId
   remember : Bool

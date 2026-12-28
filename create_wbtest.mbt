@@ -4,6 +4,7 @@ fn create_fixture(
   stage : async (String) -> Unit,
   root~ : () -> Reply = () => prompt_root(id),
   ms~ : Int32 = 3000,
+  key~ : String = "OnlySynthetic",
 ) -> Client raise {
   {
     ..Client::new(base_url="http://127.0.0.1:1/api/", timeout_ms=ms),
@@ -21,7 +22,9 @@ fn create_fixture(
       {
         status: 200,
         headers: { "Zotero-Server-ID": id },
-        body: b"{\"key\":\"OnlySynthetic\",\"remember\":false}",
+        body: @utf8.encode(
+          ({ "key": key, "remember": false } : Json).stringify(),
+        ),
       }
     },
     open_creation: (_, _) => {

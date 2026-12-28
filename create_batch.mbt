@@ -132,7 +132,7 @@ async fn CreateBatchOperation::submit_batch(
     Json::array(self.drafts.map(d => d.to_json())).stringify(),
   )
   let request : Request = {
-    url: client.url + "users/0/items",
+    url: client.item_write_url(Personal),
     operation: CREATE_BATCH,
     require_instance_on_success: false,
     headers: {

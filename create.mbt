@@ -19,7 +19,8 @@ struct CreateOperation {
 }
 
 ///|
-/// Prepare a single logical note creation. Does not access Zotero.
+/// Prepare a single standalone or child note in the selected personal or
+/// group library. Does not access Zotero.
 ///
 /// ```mbt check
 /// test {
@@ -59,8 +60,16 @@ pub fn CreateOperation::outcome(self : CreateOperation) -> CreateOutcome? {
 }
 
 ///|
-/// Recheck the target and submit once, with explicit local permission.
-/// Inspect outcome after cancellation. Do not recreate an unknown write.
+/// Rediscover the local service and reread the specified parent, if any, in
+/// the selected library before submitting once. There is no separate check
+/// that a group exists. The explicit grant must match the service and instance;
+/// it does not establish group edit permission. A single-use grant is spent at
+/// possible dispatch and cannot then be used in another library. A group ID whose
+/// canonical decimal spelling exactly equals the grant key is rejected before
+/// preflight, without spending the grant.
+/// Inspect outcome after cancellation. An unknown write is not replayed;
+/// its read-only check is limited to the selected library and even a unique
+/// match is not proof of creation. Do not recreate an unknown write.
 ///
 /// ```mbt check
 /// test {
@@ -76,7 +85,6 @@ pub async fn CreateOperation::submit(
   grant : Authorization,
 ) -> CreateOutcome {
   let library = self.items.library
-  library.require_personal("items.create")
   let client = library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation="items.create")
@@ -91,6 +99,10 @@ pub async fn CreateOperation::submit(
   guard !grant.used.val else {
     raise diagnostic(AuthRequired, operation="items.create")
   }
+  let target_id = library.target_id()
+  if target_id is Group(group) && group.0.to_string() == grant.key {
+    raise diagnostic(InputError, operation="items.create")
+  }
   let headers : Map[@http.CaseInsensitiveString, String] = {
     "Zotero-Server-ID": grant.server_id.0,
     "Zotero-API-Version": "3",
@@ -102,7 +114,7 @@ pub async fn CreateOperation::submit(
   headers["Zotero-API-Key"] = grant.key
   headers["Zotero-Write-Token"] = self.token
   let req : Request = {
-    url: client.url + "users/0/items",
+    url: client.item_write_url(target_id),
     operation: "items.create",
     headers,
     require_instance_on_success: false,

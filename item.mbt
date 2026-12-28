@@ -57,7 +57,8 @@ pub fn Client::personal_library(self : Client) -> Library {
 /// Obtain an item handle without connecting, sharing the client's binding.
 /// Group libraries support `get`, `get_if_modified`, `get_many`, `list`,
 /// `list_if_modified`, `children`, `search`, `export_items`, `export_keys`,
-/// and the read-only `preview_create`. Group write submissions are unsupported.
+/// `preview_create`, and single-note `create` with explicit authorization.
+/// Group batch and multi-batch creation and note updates are unsupported.
 ///
 /// ```mbt check
 /// test {

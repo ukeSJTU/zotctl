@@ -8,7 +8,7 @@ async fn CreateOperation::reconcile(
   let client = self.items.library.client
   let id = client.server_info().server_id
   let (_, headers) = client.bound_headers()
-  let library : LibraryId = Personal
+  let library = info.library
 
   let query = ItemQuery::new()
   let seen : Set[String] = Set([])

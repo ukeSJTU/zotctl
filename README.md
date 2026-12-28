@@ -156,9 +156,10 @@ instance, selected library, optional parent key and version, and a fresh
 the service; it does not establish that a group exists. A parent read accepts
 a missing response instance header, as `Items::get` does; this is not proof
 of origin. Preview does not request permission, write, reserve the target, or
-guarantee that a subsequent write will succeed. Group write submissions and
-group note update previews remain unsupported; CLI `note create` still rejects
-group targets even with `--dry-run`.
+guarantee that a subsequent write will succeed. The SDK supports single-note
+creation in a group, but not group batch or multi-batch creation or note
+updates (including their previews). CLI `note create` still rejects group
+targets even with `--dry-run`.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -295,26 +296,38 @@ write, and check a hand-derived HTML example.
 
 ## Submit one note with the SDK
 
-Use only a trusted, controlled local endpoint and the personal library.
-Prepare a draft, check `items.preview_create(draft)`, and explicitly obtain
-permission with `client.authorize(app_name)`. Then keep the operation returned by
+Use a trusted, controlled loopback endpoint and select the personal library
+or one group with `client.group_library(id).items()`. Prepare a standalone or
+child note, check `items.preview_create(draft)`, and explicitly obtain a grant
+with `client.authorize(app_name)`. Keep the operation returned by
 `items.create(draft)` and call `op.submit(grant)`. This last call **writes**.
-It rechecks the instance and parent, but a check cannot prevent a change
-between discovery and delivery. Permission is scoped to the service and
-instance. A single-use grant is not reused after a possible dispatch.
+It checks the instance and reads any parent again in the selected library,
+with no fallback. Neither discovery nor the grant proves that the group
+exists or that the service will allow edits. A check cannot prevent a change
+between discovery and delivery.
+
+A grant is scoped to its service and instance. A single-use grant is consumed
+at possible dispatch and cannot then be used in any library. Preflight failure
+does not consume it. A group ID whose canonical decimal text exactly equals
+the grant key is refused before preflight without consuming the grant.
 
 - `Created(key, version)` reports the new object's identity, not a read-back.
 - `Failed(code)` is the service's per-item failure, not proof of rollback.
 - A request rejection raises a client error and records `Rejected`.
-- `Unknown` retains response keys separately from matching notes found
-  during a read-only scan. Even one exact match does not prove authorship.
+- `Unknown` always names the requested library. Response keys are hints,
+  even if they came from a wrong-library report; they are not used to fetch
+  details or switch libraries. The read-only check, when possible, scans only
+  the requested library on the same instance for live notes with the same
+  parent and exact HTML. Even one match does not prove creation.
   Check `checked_complete` before interpreting an empty scan.
 
 After cancellation or an error, inspect `op.outcome()`. Only an operation
 that finished without dispatch (`None`) can be submitted again. Never
 blindly start a new operation: it uses a new write token. The SDK does
-not persist operations. Run the synthetic example in
-`examples/writing/preview/create_test.mbt` with the preview tests above.
+not persist operations. Run the synthetic examples in
+`examples/writing/preview/create_test.mbt` for personal notes or
+[`examples/groups/group_create_test.mbt`](examples/groups/group_create_test.mbt)
+for a group child note.
 
 ## Submit a batch of notes with the SDK
 
@@ -418,8 +431,9 @@ Permission applies to editable libraries on that instance. It does not
 guarantee that a particular write will succeed. A successful request
 reports `data.remember` and `data.storage` in JSON:
 
-- `single_use` (false): nothing is saved. The first successful authentication
-  consumes a single-use grant. Zotctl cannot reuse it after the command exits.
+- `single_use` (false): nothing is saved. Zotero consumes the grant on the
+  first successful write authentication. Zotctl cannot reuse it after the
+  command exits.
 - `saved` (true): the system store confirmed the new credential.
 - `unavailable` (true): saving could not be confirmed. Do not rely on the
   new credential or assume the old one is unchanged.
@@ -458,10 +472,12 @@ dependencies to be installed, as for a normal build.
 `client.authorize("Example")` explicitly requests a desktop prompt for
 the bound database. It does not run during reads. The authorization POST
 waits up to 120 seconds and is never automatically retried. The returned
-grant exposes only `server_id` and `remember`, not the key. A single-use
-grant is consumed at authentication, even if the data is later rejected.
-Remembered grants can be revoked in Zotero. This call does not save keys
-or establish that any particular library is writable.
+grant exposes only `server_id` and `remember`, not the key. Zotero consumes
+single-use permission when it authenticates a write, even if it later rejects
+the data. The SDK treats a single-use grant as spent once a write may have
+been dispatched, even if it cannot confirm that Zotero received or
+authenticated the request. Remembered grants can be revoked in Zotero.
+This call does not save keys or establish that any particular library is writable.
 
 Local API reads share four in-flight slots across clients and endpoints in
 one process. Queueing and retry delays do not consume the per-attempt
@@ -809,15 +825,19 @@ Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
 keys, or use `export_keys` for raw strings. Preflight and native conversion use
 only that group and the client's bound instance. See
 [Export selected books and articles](#export-selected-books-and-articles)
-for CLI examples and selection rules. Group note creation preview is supported;
-`Notes::preview_update` and group write submissions still fail locally
-(`InputError`), and a rejected submission does not spend a grant.
+for CLI examples and selection rules. The SDK supports
+[previewing and submitting one group note](#submit-one-note-with-the-sdk).
+Group batch and multi-batch creation and `Notes` update previews and
+submissions still fail locally (`InputError`); CLI `note create` remains
+personal-only.
 
-Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for library discovery, group metadata, single-item and multi-key reads,
-top-level pages with conditional 304, direct children including a synthetic
-annotation, search through a child note, BibTeX export, and child-note creation
-preview. It uses a synthetic loopback service:
+The independent Native SDK examples use synthetic loopback services.
+[Group reads](examples/groups/groups_test.mbt) cover library discovery, group
+metadata, single-item and multi-key reads, top-level pages with conditional
+304, direct children including a synthetic annotation, search through a child
+note, BibTeX export, and child-note creation preview. The
+[group creation example](examples/groups/group_create_test.mbt) explicitly
+requests a grant and submits a child note:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

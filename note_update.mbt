@@ -146,7 +146,7 @@ pub async fn NoteUpdateOperation::submit(
   ]
   let payload = @utf8.encode(data.stringify())
   let request : Request = {
-    url: client.url + "users/0/items",
+    url: client.item_write_url(Personal),
     operation: NOTE_UPDATE,
     headers: {
       "Zotero-API-Version": "3",

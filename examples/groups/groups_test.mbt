@@ -3,6 +3,7 @@ async fn with_group_example(
   server_id : String,
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (@sdk.Client, Array[String]) -> Unit,
+  allow_write~ : Bool = false,
 ) -> Unit {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
@@ -10,8 +11,10 @@ async fn with_group_example(
     @async.with_task_group() <| tasks => {
       tasks.spawn_bg(no_wait=true) <| () => {
         server.run_forever() <| ((req, conn) => {
-          assert_true(req.meth is Get)
           paths.push(req.path)
+          if !allow_write || req.path == "/api/" {
+            assert_true(req.meth is Get)
+          }
           if req.path == "/api/" {
             conn.send_response(200, "OK", extra_headers={
               "X-Zotero-Version": "10.0.11",

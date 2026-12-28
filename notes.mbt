@@ -5,7 +5,8 @@ struct Notes {
 
 ///|
 /// Obtain a note handle sharing the client's binding without connecting.
-/// Group note previews and submissions are not supported.
+/// Note update previews and submissions are personal-only. For single-note
+/// creation in a group, use `Items::preview_create` and `Items::create`.
 ///
 /// ```mbt check
 /// test {
