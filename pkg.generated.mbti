@@ -61,6 +61,11 @@ type CreateBatchOperation
 pub fn CreateBatchOperation::outcomes(Self) -> Array[CreateOutcome]?
 pub async fn CreateBatchOperation::submit(Self, Authorization) -> Array[CreateOutcome]
 
+type CreateManyOperation
+pub fn CreateManyOperation::next_index(Self) -> Int32?
+pub fn CreateManyOperation::outcomes(Self) -> Array[CreateOutcome?]
+pub async fn CreateManyOperation::submit_next(Self, Authorization) -> Unit
+
 type CreateOperation
 pub fn CreateOperation::outcome(Self) -> CreateOutcome?
 pub async fn CreateOperation::submit(Self, Authorization) -> CreateOutcome
@@ -154,6 +159,7 @@ pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fullt
 type Items
 pub fn Items::create(Self, NewItem) -> CreateOperation
 pub fn Items::create_batch(Self, Array[NewItem]) -> CreateBatchOperation raise ClientError
+pub fn Items::create_many(Self, Array[NewItem]) -> CreateManyOperation
 pub async fn Items::export_items(Self, Array[ItemKey], ExportFormat) -> String
 pub async fn Items::export_keys(Self, Array[String], ExportFormat) -> String
 pub async fn Items::get(Self, ItemKey) -> Item

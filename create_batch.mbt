@@ -2,6 +2,9 @@
 const CREATE_BATCH = "items.create_batch"
 
 ///|
+const CREATE_BATCH_LIMIT = 50
+
+///|
 struct CreateBatchOperation {
   items : Items
   drafts : Array[NewItem]
@@ -25,12 +28,20 @@ pub fn Items::create_batch(
   self : Items,
   drafts : Array[NewItem],
 ) -> CreateBatchOperation raise ClientError {
-  guard drafts.length() is (1..<=50) else {
+  guard !drafts.is_empty() && drafts.length() <= CREATE_BATCH_LIMIT else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
+  prepare_create_batch(self, drafts[:])
+}
+
+///|
+fn prepare_create_batch(
+  items : Items,
+  drafts : ArrayView[NewItem],
+) -> CreateBatchOperation {
   {
-    items: self,
-    drafts: drafts.copy(),
+    items,
+    drafts: drafts.to_owned(),
     token: creation_token(),
     result: None,
     running: false,
@@ -85,6 +96,17 @@ pub async fn CreateBatchOperation::submit(
   self : CreateBatchOperation,
   grant : Authorization,
 ) -> Array[CreateOutcome] {
+  self.submit_batch(grant)
+  self.outcomes().unwrap()
+}
+
+///|
+async fn CreateBatchOperation::submit_batch(
+  self : CreateBatchOperation,
+  grant : Authorization,
+  prior_created~ : Set[String] = Set([]),
+  history_secrets~ : Set[String] = Set([]),
+) -> Unit {
   let client = self.items.0
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
@@ -93,15 +115,10 @@ pub async fn CreateBatchOperation::submit(
   defer {
     self.running = false
   }
-  guard is_not_write_secret(grant.server_id.0, grant, self.token) &&
-    self.drafts
-    .iter()
-    .all(draft => {
-      match draft.parent {
-        None => true
-        Some(key) => is_not_write_secret(key.0, grant, self.token)
-      }
-    }) else {
+  let allowed = value => {
+    is_not_batch_write_secret(value, grant, self.token, history_secrets)
+  }
+  guard self.valid_identifiers(grant.server_id, allowed) else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
   guard client.service == grant.service else {
@@ -148,7 +165,7 @@ pub async fn CreateBatchOperation::submit(
       guard !grant.used.val else {
         raise diagnostic(AuthRequired, operation=CREATE_BATCH)
       }
-      self.send_batch(grant, parents, request, payload)
+      self.send_batch(grant, parents, request, payload, allowed)
       if self.result is None {
         None
       } else {
@@ -160,11 +177,10 @@ pub async fn CreateBatchOperation::submit(
   if results
     .iter()
     .any(result => result is Unknown(u) && u.failure.reason != InstanceChanged) {
-    self.reconcile_batch(grant, results) catch {
+    self.reconcile_batch(grant, results, prior_created, allowed) catch {
       e => if @async.is_being_cancelled() { raise e }
     }
   }
-  self.outcomes().unwrap()
 }
 
 ///|
@@ -217,5 +233,32 @@ fn CreateBatchOperation::unconfirmed(
       candidates: [],
       checked_complete: false,
     })
+  })
+}
+
+///|
+fn is_not_batch_write_secret(
+  value : String,
+  grant : Authorization,
+  token : String,
+  history_secrets : Set[String],
+) -> Bool {
+  is_not_write_secret(value, grant, token) && !history_secrets.contains(value)
+}
+
+///|
+fn CreateBatchOperation::valid_identifiers(
+  self : CreateBatchOperation,
+  id : ServerId,
+  allowed : (String) -> Bool,
+) -> Bool {
+  allowed(id.0) &&
+  self.drafts
+  .iter()
+  .all(draft => {
+    match draft.parent {
+      None => true
+      Some(key) => allowed(key.0)
+    }
   })
 }

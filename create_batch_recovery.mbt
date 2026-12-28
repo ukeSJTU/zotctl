@@ -5,6 +5,8 @@ async fn CreateBatchOperation::reconcile_batch(
   self : CreateBatchOperation,
   grant : Authorization,
   results : Array[CreateOutcome],
+  prior_created : Set[String],
+  allowed : (String) -> Bool,
 ) -> Unit {
   let client = self.items.0
   let id = client.server_info().server_id
@@ -35,8 +37,9 @@ async fn CreateBatchOperation::reconcile_batch(
         repeated = true
       }
       seen.insert(key)
-      guard is_not_write_secret(key, grant, self.token) &&
+      guard allowed(key) &&
         !created.contains(key) &&
+        !prior_created.contains(key) &&
         item.raw is { "data": { "note": String(html), .. }, .. } else {
         continue
       }

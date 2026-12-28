@@ -11,16 +11,17 @@ fn has_valid_batch_indices(values : Map[String, Json], length : Int32) -> Bool {
 ///|
 fn CreateBatchOperation::decode_batch(
   self : CreateBatchOperation,
-  grant : Authorization,
+  id : ServerId,
   parents : Map[String, ObjectVersion],
   reply : Reply,
+  allowed : (String) -> Bool,
 ) -> Array[CreateOutcome] {
   let ClientError(invalid) = diagnostic(
     InvalidResponse,
     operation=CREATE_BATCH,
     status=200,
   )
-  let results = self.unconfirmed(grant.server_id, parents, invalid)
+  let results = self.unconfirmed(id, parents, invalid)
   let doc = parse_creation_report(reply.body) catch { _ => return results }
   let owners : Map[String, Int32] = Map([])
   let shared : Set[String] = Set([])
@@ -29,8 +30,7 @@ fn CreateBatchOperation::decode_batch(
     guard result is Unknown(u) else { continue }
     let pos = index.to_string()
     fn remember(value : String) -> Unit {
-      guard is_not_write_secret(value, grant, self.token) &&
-        !u.response_keys.iter().any(key => key.0 == value) else {
+      guard allowed(value) && !u.response_keys.iter().any(key => key.0 == value) else {
         return
       }
       let key = ItemKey::parse(value) catch { _ => return }
@@ -75,8 +75,8 @@ fn CreateBatchOperation::decode_batch(
     } else if objects.get(pos) is Some(obj) &&
       ids.get(pos) is Some(String(key)) &&
       !shared.contains(key) &&
-      is_not_write_secret(key, grant, self.token) {
-      let item = decode_item(obj, grant.server_id) catch { _ => continue }
+      allowed(key) {
+      let item = decode_item(obj, id) catch { _ => continue }
       if item.key.0 == key && matches_note(item, draft.parent) {
         results[index] = Created(item.key, item.version)
       }

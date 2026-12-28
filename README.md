@@ -268,6 +268,51 @@ Run the offline mixed-result example from `examples/writing`:
 moon test --target native ./preview --filter 'submit a mixed note batch*'
 ```
 
+## Submit successive batches of notes with the SDK
+
+`items.create_many(drafts)` prepares any number of standalone or child notes,
+including zero. It copies the drafts without making requests. It keeps the
+original order and splits the inputs into consecutive batches of up to 50;
+51 drafts require two separate `submit_next` calls. The operation uses the
+same client and fixed database instance for every batch.
+
+Use an explicit grant to **write** to a trusted, controlled loopback service.
+Each `op.submit_next(grant)` rediscovers the instance, checks only the distinct
+parents in the next batch, and dispatches at most one POST. A remembered grant
+can be reused; supply a fresh grant for each batch if using single-use grants.
+Nothing requests permission or submits another batch automatically.
+
+```moonbit
+// Given an operation and an explicitly obtained remembered grant:
+while op.next_index() is Some(_) {
+  op.submit_next(grant)
+  if op.outcomes().iter().any(out => out is Some(Failed(_) | Rejected(_) | Unknown(_))) {
+    break  // Review these outcomes before making another call.
+  }
+}
+```
+
+Wait for each call to finish. If it raises or is cancelled, inspect
+`op.outcomes()` before deciding whether to continue. Each entry corresponds
+to an original draft: `None` means it was not dispatched, and any
+`Unknown.index` is also in the original array. `op.next_index()` gives the
+first undispatched position; `None` does not mean all writes succeeded.
+If the last attempt ended before dispatch, the same position remains next.
+After dispatch, another call only sends the remaining drafts. It does not
+resume or retry a batch that reported `Failed`, `Rejected`, or `Unknown`.
+
+Batches are not atomic together, and operations are not persisted. Matching
+notes are only clues, and the same key reported in two batches does not
+prove idempotence. Verify questionable outcomes manually before attempting
+any replacement write.
+
+Run the [51-note synthetic example](examples/writing/preview/create_many_test.mbt)
+from `examples/writing`:
+
+```sh
+moon test --target native ./preview --filter 'submit 51 notes*'
+```
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears
