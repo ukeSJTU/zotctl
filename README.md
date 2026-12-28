@@ -237,6 +237,37 @@ blindly start a new operation: it uses a new write token. The SDK does
 not persist operations. Run the synthetic example in
 `examples/writing/preview/create_test.mbt` with the preview tests above.
 
+## Submit a batch of notes with the SDK
+
+Use `items.create_batch(drafts)` to prepare 1–50 standalone or child notes
+as one operation. It copies the ordered draft array without contacting
+Zotero. Identical drafts remain separate entries. Pass an explicit grant
+from `client.authorize(app_name)` to `batch.submit(grant)` to **write** to a
+trusted, controlled loopback service. Each attempt rediscovers the target
+and checks each distinct parent before sending one POST. If a parent read
+succeeds after waiting for a retry or cooldown, discovery and all parent
+checks restart once. If a parent read succeeds after another such wait,
+submission stops with `InputError`; fresh preflight is needed. If the read
+fails, its original error is returned. Preflight is not a reservation.
+
+Results are indexed by the original draft positions. Keep each
+`Created(key, version)` even if other positions are `Failed(code)` or
+`Unknown`. A failure code does not guarantee rollback. An explicit request
+rejection raises a client error and records `Rejected` at every position.
+After the previous `submit` call has ended, inspect `batch.outcomes()`.
+Retry the same operation only if it returns `None`, meaning nothing was
+dispatched. A single-use grant is spent once dispatch begins. Neither a
+repeated-token response nor a matching note proves that a write succeeded.
+The read-only check shares one scan across uncertain positions but retains
+each position's response keys and candidates separately. Never blindly
+resubmit the batch or start a replacement batch.
+
+Run the offline mixed-result example from `examples/writing`:
+
+```sh
+moon test --target native ./preview --filter 'submit a mixed note batch*'
+```
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears

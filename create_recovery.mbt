@@ -18,7 +18,7 @@ async fn CreateOperation::reconcile(
     let page = decode_page(path, reply, id, start, 100, operation)
     for item in page.entries {
       let key = item.key.0
-      if reportable_key(key, grant, self.token) &&
+      if is_not_write_secret(key, grant, self.token) &&
         !seen.contains(key) &&
         matches_note(item, info.parent) &&
         item.raw is { "data": { "note": String(html), .. }, .. } &&

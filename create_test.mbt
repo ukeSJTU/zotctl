@@ -31,6 +31,8 @@ async fn create_service(
   run : async (@zotctl.Client, Array[String], Array[String], Array[Json]) -> Unit,
   remember~ : Bool = true,
   nested~ : Bool = false,
+  id~ : String = "writer",
+  key~ : String = "ABCD6789",
   get? : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
 ) -> Unit {
   if !nested {
@@ -52,11 +54,11 @@ async fn create_service(
           assert_true(req.headers.get(name) is None)
         }
         if req.path != "/api/" {
-          assert_eq(req.headers.get("Zotero-Server-ID"), Some("writer"))
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some(id))
           assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
         }
         if req.meth is Post && req.path == "/api/users/0/items" {
-          assert_true(req.headers.get("Zotero-API-Key") == Some("ABCD6789"))
+          assert_true(req.headers.get("Zotero-API-Key") == Some(key))
           assert_eq(req.headers.get("Content-Type"), Some("application/json"))
           let bytes = conn.read_all()
           assert_eq(
@@ -81,16 +83,16 @@ async fn create_service(
             assert_true(req.meth is Post)
             ignore(conn.read_all())
             conn.send_response(200, "Grant", extra_headers={
-              "Zotero-Server-ID": "writer",
+              "Zotero-Server-ID": id,
             })
-            let auth : Json = { "key": "ABCD6789", "remember": remember }
+            let auth : Json = { "key": key, "remember": remember }
             conn.write(@utf8.encode(auth.stringify()))
           } else {
             assert_true(req.meth is Get)
             if req.path == "/api/" {
               conn.send_response(200, "Root", extra_headers={
                 "X-Zotero-Version": "10.0.11",
-                "Zotero-Server-ID": "writer",
+                "Zotero-Server-ID": id,
                 "Zotero-API-Version": "3",
                 "Zotero-Schema-Version": "44",
               })

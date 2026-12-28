@@ -53,8 +53,7 @@ async fn CreateOperation::send(
     (wire.write)(payload)
     let reply = (wire.response)()
     status = Some(reply.status)
-    if reply.status == 200 &&
-      reply.headers.get("Zotero-Server-ID") == Some(plan.server_id.0) {
+    if reply.has_creation_report(plan.server_id) {
       let ClientError(reading) = diagnostic(Connection, operation~, status?)
       self.result = Some(uncertain(plan, reading))
       let body = (wire.read)()

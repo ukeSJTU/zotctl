@@ -48,8 +48,47 @@ fn matches_note(item : Item, parent : ItemKey?) -> Bool {
 }
 
 ///|
-fn reportable_key(key : String, grant : Authorization, token : String) -> Bool {
-  key != grant.key && key != token
+fn is_not_write_secret(
+  value : String,
+  grant : Authorization,
+  token : String,
+) -> Bool {
+  value != grant.key && value != token
+}
+
+///|
+fn parse_creation_report(body : Bytes) -> Json raise {
+  @json.parse(
+    @utf8.decode(body),
+    preserve_number_repr=true,
+    reject_duplicate_keys=true,
+  )
+}
+
+///|
+priv struct CreationReportMaps {
+  successful : Map[String, Json]
+  success : Map[String, Json]
+  failed : Map[String, Json]
+  unchanged : Map[String, Json]
+}
+
+///|
+fn creation_report_maps(doc : Json, reply : Reply) -> CreationReportMaps? {
+  guard reply.headers.get("Last-Modified-Version") is Some(v) &&
+    digits(v) &&
+    (@string.parse_int64(v, radix=10) catch { _ => -1L }) >= 0L &&
+    doc
+    is {
+      "successful": Object(successful),
+      "success": Object(success),
+      "failed": Object(failed),
+      "unchanged": Object(unchanged),
+      ..
+    } else {
+    return None
+  }
+  Some({ successful, success, failed, unchanged, })
 }
 
 ///|
@@ -64,20 +103,12 @@ fn decode_creation(
     operation="items.create",
     status=reply.status,
   )
-  guard reply.status == 200 &&
-    reply.headers.get("Zotero-Server-ID") == Some(plan.server_id.0) else {
-    return uncertain(plan, invalid)
-  }
-  let doc = @json.parse(
-    @utf8.decode(reply.body),
-    preserve_number_repr=true,
-    reject_duplicate_keys=true,
-  ) catch {
+  let doc = parse_creation_report(reply.body) catch {
     _ => return uncertain(plan, invalid)
   }
   let keys : Array[ItemKey] = []
   fn remember(value : String) -> Unit {
-    if !reportable_key(value, grant, token) ||
+    if !is_not_write_secret(value, grant, token) ||
       keys.iter().any(k => k.0 == value) {
       return
     }
@@ -90,17 +121,10 @@ fn decode_creation(
   if doc is { "success": { "0": String(k), .. }, .. } {
     remember(k)
   }
-  guard reply.headers.get("Last-Modified-Version") is Some(v) &&
-    digits(v) &&
-    (@string.parse_int64(v, radix=10) catch { _ => -1L }) >= 0L &&
-    doc
-    is {
-      "successful": Object(objects),
-      "success": Object(ids),
-      "failed": Object(errors),
-      "unchanged": Object(same),
-      ..
-    } &&
+  guard creation_report_maps(doc, reply)
+    is Some(
+      { successful: objects, success: ids, failed: errors, unchanged: same, },
+    ) &&
     same.is_empty() else {
     return uncertain(plan, invalid, keys~)
   }
@@ -119,7 +143,7 @@ fn decode_creation(
     ids.length() == 1 &&
     objects.get("0") is Some(obj) &&
     ids.get("0") is Some(String(key)) &&
-    reportable_key(key, grant, token) else {
+    is_not_write_secret(key, grant, token) else {
     return uncertain(plan, invalid, keys~)
   }
   let item = decode_item(obj, plan.server_id) catch {
@@ -132,43 +156,65 @@ fn decode_creation(
 }
 
 ///|
+priv enum CreationReplyStatus {
+  CreationReport
+  RejectedRequest(Failure)
+  UnconfirmedRequest(Failure)
+}
+
+///|
+fn Reply::has_creation_report(self : Reply, id : ServerId) -> Bool {
+  self.status == 200 && self.headers.get("Zotero-Server-ID") == Some(id.0)
+}
+
+///|
+fn Client::classify_creation_reply(
+  self : Client,
+  id : ServerId,
+  reply : Reply,
+  operation : String,
+) -> CreationReplyStatus {
+  let status = reply.status
+  if reply.headers.get("Zotero-Server-ID") is Some(actual) &&
+    !actual.trim().is_empty() &&
+    actual != id.0 {
+    let ClientError(f) = diagnostic(InstanceChanged, status~, operation~)
+    return UnconfirmedRequest(f)
+  }
+  let delay = self.record_cooldown(reply)
+  if status is (400..<500 | 501) && status != 412 {
+    let reason = match status {
+      401 => AuthRequired
+      403 => ReadOnly
+      501 => UnsupportedVersion
+      _ => HttpError
+    }
+    let ClientError(f) = diagnostic(reason, operation~, status~, delay?)
+    return RejectedRequest(f)
+  }
+  if reply.has_creation_report(id) {
+    return CreationReport
+  }
+  let reason = if status is (200..<300) { InvalidResponse } else { HttpError }
+  let ClientError(f) = diagnostic(reason, operation~, status~, delay?)
+  UnconfirmedRequest(f)
+}
+
+///|
 fn CreateOperation::classify(
   self : CreateOperation,
   plan : CreatePreview,
   grant : Authorization,
   reply : Reply,
 ) -> Unit raise ClientError {
-  let status = reply.status
-  let operation = "items.create"
-  if reply.headers.get("Zotero-Server-ID") is Some(id) &&
-    !id.trim().is_empty() &&
-    id != plan.server_id.0 {
-    let ClientError(f) = diagnostic(InstanceChanged, status~, operation~)
-    self.result = Some(uncertain(plan, f))
-    return
-  }
-  let delay = self.items.0.record_cooldown(reply)
-  if status is (400..<500 | 501) && status != 412 {
-    let reason : Reason = match status {
-      401 => AuthRequired
-      403 => ReadOnly
-      501 => UnsupportedVersion
-      _ => HttpError
+  match
+    self.items.0.classify_creation_reply(plan.server_id, reply, "items.create") {
+    CreationReport =>
+      self.result = Some(decode_creation(plan, grant, self.token, reply))
+    UnconfirmedRequest(f) => self.result = Some(uncertain(plan, f))
+    RejectedRequest(f) => {
+      self.result = Some(Rejected(f))
+      raise ClientError(f)
     }
-    let error = diagnostic(reason, operation~, status~, delay?)
-    let ClientError(f) = error
-    self.result = Some(Rejected(f))
-    raise error
-  }
-  if status == 200 {
-    self.result = Some(decode_creation(plan, grant, self.token, reply))
-  } else {
-    let reason : Reason = if status is (200..<300) {
-      InvalidResponse
-    } else {
-      HttpError
-    }
-    let ClientError(f) = diagnostic(reason, operation~, status~, delay?)
-    self.result = Some(uncertain(plan, f))
   }
 }

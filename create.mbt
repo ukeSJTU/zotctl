@@ -29,17 +29,7 @@ struct CreateOperation {
 /// }
 /// ```
 pub fn Items::create(self : Items, draft : NewItem) -> CreateOperation {
-  let token = StringBuilder()
-  for _ in 0..<16 {
-    token.write_string(@random.int32(limit=256).to_byte().to_hex())
-  }
-  {
-    items: self,
-    draft,
-    token: token.to_string(),
-    result: None,
-    running: false,
-  }
+  { items: self, draft, token: creation_token(), result: None, running: false, }
 }
 
 ///|
@@ -160,4 +150,13 @@ pub async fn CreateOperation::submit(
     }
   }
   self.outcome().unwrap()
+}
+
+///|
+fn creation_token() -> String {
+  let token = StringBuilder()
+  for _ in 0..<16 {
+    token.write_string(@random.int32(limit=256).to_byte().to_hex())
+  }
+  token.to_string()
 }

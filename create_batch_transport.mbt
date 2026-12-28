@@ -1,0 +1,78 @@
+///|
+async fn CreateBatchOperation::send_batch(
+  self : CreateBatchOperation,
+  grant : Authorization,
+  parents : Map[String, ObjectVersion],
+  request : Request,
+  payload : Bytes,
+) -> Unit {
+  let client = self.items.0
+  let id = grant.server_id
+  let mut status = None
+  let response = @async.with_timeout(client.timeout, () => {
+    let wire = (client.open_creation)(client.service, request)
+    defer (wire.close)()
+    if client.remaining() > 0 {
+      return None
+    }
+    guard !grant.used.val else {
+      raise diagnostic(AuthRequired, operation=CREATE_BATCH)
+    }
+    if !grant.remember {
+      grant.used.val = true
+    }
+    let ClientError(pending) = diagnostic(Connection, operation=CREATE_BATCH)
+    self.result = Some(self.unconfirmed(id, parents, pending))
+    (wire.start)()
+    (wire.write)(payload)
+    let reply = (wire.response)()
+    status = Some(reply.status)
+    if reply.has_creation_report(id) {
+      let ClientError(reading) = diagnostic(
+        Connection,
+        operation=CREATE_BATCH,
+        status?,
+      )
+      self.result = Some(self.unconfirmed(id, parents, reading))
+      Some({ ..reply, body: (wire.read)(), })
+    } else {
+      Some(reply)
+    }
+  }) catch {
+    e => {
+      let error = diagnostic(
+        transport_reason(e),
+        operation=CREATE_BATCH,
+        status?,
+      )
+      if self.result is Some(_) {
+        let ClientError(f) = error
+        self.result = Some(self.unconfirmed(id, parents, f))
+      }
+      if @async.is_being_cancelled() {
+        raise e
+      }
+      if self.result is None {
+        if e is ClientError(_) {
+          raise e
+        }
+        raise error
+      }
+      None
+    }
+  }
+  // Classify only after the transfer: a transport error may replace pending
+  // evidence, never a completed report.
+  if response is Some(reply) {
+    match client.classify_creation_reply(id, reply, CREATE_BATCH) {
+      CreationReport =>
+        self.result = Some(self.decode_batch(grant, parents, reply))
+      UnconfirmedRequest(f) =>
+        self.result = Some(self.unconfirmed(id, parents, f))
+      RejectedRequest(f) => {
+        self.result = Some(Array::make(self.drafts.length(), Rejected(f)))
+        raise ClientError(f)
+      }
+    }
+  }
+}
