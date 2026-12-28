@@ -131,6 +131,18 @@ unchanged file is left untouched. The default file can be created by
 not symlinks. Changes use the same exclusive staging and replacement as
 exports. Avoid editing the same file concurrently.
 
+## Prepare a note offline
+
+`NewItem::note(Text("A & B"), parent~)` creates a draft for an
+`ItemKey`. Omit the parent for a standalone note. Text is escaped inside
+a paragraph, with CRLF, CR and LF converted to `<br>`. Use `Html` only
+for trusted markup: it is copied without sanitizing. Both forms reject
+empty, all-whitespace and NUL-containing input.
+
+`draft.to_json()` gives you a fresh copy of the creation fields. Neither
+step checks the parent in Zotero or writes to a library. Run the offline
+example with `moon test --target native .` in `examples/writing`.
+
 ## Inspect the global schema
 
 `zotctl schema get` prints the full JSON document. With `--json` it appears

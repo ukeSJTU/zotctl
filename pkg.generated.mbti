@@ -166,6 +166,15 @@ pub enum LookupResult {
   Missing
 }
 
+type NewItem
+pub fn NewItem::note(NoteBody, parent? : ItemKey) -> Self raise ClientError
+pub fn NewItem::to_json(Self) -> @json.Json
+
+pub(all) enum NoteBody {
+  Text(String)
+  Html(String)
+}
+
 pub struct ObjectVersion(Int64)
 
 pub struct Page[T] {
