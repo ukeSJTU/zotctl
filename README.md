@@ -248,6 +248,69 @@ Run the [independent group replacement example](examples/groups/group_note_updat
 from `examples/groups` with
 `moon test --target native . --filter '*submits a previewed group note replacement'`.
 
+## Append to an existing note from the SDK
+
+Call `notes.preview_append(key, Text("Next steps"))` on a personal or group
+`Notes` handle. It uses the same strict read as a replacement preview: without
+retries, one service discovery GET and one target detail GET. A successful
+preview requires a matching instance header, a live note and a positive
+version. The returned `NoteUpdatePreview`
+contains the complete original and proposed bodies and the original parent and
+version. Previewing does not authorize or write. `Text` is escaped; `Html` must
+already be trusted. Both bodies are sensitive and unsanitized: keep them out
+of logs and check trust before rendering.
+
+Inspect `after`, then use the same `notes.update(preview)` and explicit grant
+as for [replacement](#replace-a-previewed-note-from-the-sdk). The operation
+sends `after` unchanged at the original version; the service may normalize the
+HTML it saves. The SDK does not append to a newer body, even if that body
+already contains the same fragment. The pre-read
+does not eliminate version races. Do not replay `Unknown`, even if read-back
+matches `after`. There is no automatic separator or deduplication.
+
+### Supported HTML for append
+
+Both the stored body and the rendered addition must be balanced fragments in
+this limited subset. An ordinary body receives the addition at its end. When
+its sole root is a lowercase `div` with `data-schema-version="9"` (or another
+nonempty string of ASCII digits) as the first attribute, the SDK inserts just
+before the outer `</div>`. It preserves every original character, including
+citation attributes, nested `div`s and surrounding HTML ASCII whitespace
+(space, tab, LF, FF and CR). Only the stored body can have this attribute, and
+only on that root in the stated spelling and double-quoted form. Text and other
+attribute values mentioning the name do not count as markers.
+
+- Tags are lowercase and paired with exact closing tags, except `br`, `img`,
+  `hr` and `col`, which are void and may end in `/>`. Attribute names start with
+  an ASCII letter and may then include ASCII letters, digits, `-`, `_` and `:`.
+  Separate attributes with HTML ASCII whitespace and use `name="value"` or
+  `name='value'` without spaces around `=`. Names may not repeat irrespective of
+  ASCII case. Values may contain `>` but not a bare `<`. Text may not contain
+  a bare `<`; entities are not decoded.
+- Inline elements (`span`, `a`, `strong`, `b`, `em`, `i`, `u`, `s`, `strike`,
+  `del`, `ins`, `sup`, `sub`, `code`, `mark`, `small`, `br`, `img`), `p`, `pre`
+  and `h1`–`h6` only accept text and inline children when non-void. Links may
+  not nest, even through another element.
+- The top level and `div`, `blockquote`, `li`, `th`, `td`, `figure`, `figcaption`
+  accept text, inline elements and the blocks `div`, `p`, `pre`, `blockquote`,
+  `ul`, `ol`, `h1`–`h6`, `table`, `figure` and `hr`. `figcaption` is only
+  allowed directly inside `figure`.
+- `ul` and `ol` accept only `li`; `table` accepts only `thead`, `tbody`, `tfoot`,
+  `colgroup` and `tr`; `thead`, `tbody` and `tfoot` accept only `tr`; `tr` accepts
+  only `th` and `td`; `colgroup` accepts only `col`. These structural parents
+  permit only HTML ASCII whitespace as direct text.
+
+Unsupported or ambiguous markup (including comments, declarations, raw-text
+and unbalanced tags) returns `InputError` with the note key after a successful
+snapshot. Zotctl does not repair HTML, validate attribute safety, or guarantee
+how Zotero renders old or appended content. This is SDK-only; there is no CLI
+append command.
+
+The [independent group append example](examples/groups/group_note_append_test.mbt)
+previews and explicitly authorizes one append against a synthetic loopback
+service. Run it from `examples/groups` with
+`moon test --target native . --filter '*previewed group append*'`.
+
 ## Preview a note from the terminal
 
 ```sh
@@ -867,9 +930,10 @@ for CLI examples and selection rules. The SDK supports
 [previewing and submitting one group note](#submit-one-note-with-the-sdk)
 and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
 [successive group batches](#submit-successive-batches-of-notes-with-the-sdk).
-Group `Notes` can [preview replacements](#preview-replacing-an-existing-note-from-the-sdk)
-without writing and [submit a strict replacement](#replace-a-previewed-note-from-the-sdk)
-with explicit authorization. CLI `note create` remains personal-only.
+Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-from-the-sdk)
+or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
+[submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
+authorization. CLI `note create` remains personal-only.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group
