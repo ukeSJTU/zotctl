@@ -212,3 +212,52 @@ async test "independent Native SDK consumer lists and revalidates a group top pa
     },
   )
 }
+
+///|
+async test "independent Native SDK consumer reads explicitly selected group items" {
+  let route = "/api/groups/9007199254740993/items?start=0&limit=100&sort=dateModified&direction=desc&itemKey=ABCD2345,ZZZZ2345"
+  with_group_example(
+    "group-lookup-example",
+    (req, conn) => {
+      assert_eq(req.path, route)
+      assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_eq(conn.read_all(), b"")
+      conn.send_response(200, "OK", extra_headers={
+        "Last-Modified-Version": "9007199254740997",
+        "Total-Results": "2",
+      })
+      let body =
+        #|[{"key":"NATE2345","version":3,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"note","parentItem":"ABCD2345"}},
+        #|{"key":"ABCD2345","version":2,"library":{"type":"group","id":9007199254740993},"data":{"itemType":"book","title":"Selected book"}}]
+      conn.text.write(body)
+    },
+    (client, paths) => {
+      let id = @sdk.GroupId::parse("9007199254740993")
+      let items = client.group_library(id).items()
+      let report : @sdk.LookupReport = items.get_many([
+        "ABCD2345", "bad", "ABCD2345", "ZZZZ2345",
+      ])
+      guard report.entries
+        is [
+          { index: 0, key: "ABCD2345", result: Found(item), },
+          { index: 1, key: "bad", result: InvalidKey, },
+          { index: 3, key: "ZZZZ2345", result: Missing, },
+        ] else {
+        fail("expected only the explicitly selected keys")
+      }
+      assert_true(item.library is Group(group) && group.0 == id.0)
+      assert_eq(item.version.0, 2L)
+      assert_true(
+        item.data is Bibliography(book) && book.title == "Selected book",
+      )
+      assert_true(
+        report.server_id is Some(server) && server.0 == "group-lookup-example",
+      )
+      assert_true(
+        report.version is Some(version) && version.0 == 9007199254740997L,
+      )
+      assert_true(report.warnings.is_empty())
+      assert_eq(paths, ["/api/", route])
+    },
+  )
+}

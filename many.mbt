@@ -21,13 +21,17 @@ pub struct LookupReport {
 }
 
 ///|
-/// Fetch explicit keys in batches. Each distinct input gets one result at
-/// its first zero-based index. Extra children are not implicit selections.
-/// A protocol failure aborts the entire lookup.
+/// Fetch explicit keys from the selected personal or group library. Each
+/// distinct input gets one result at its first zero-based index. Children are
+/// returned only when explicitly selected; a child does not select its parent.
+/// `Missing` means no match was found in a successful scan of that key's batch.
+/// A request or protocol failure aborts the entire lookup without a report.
+/// Traversal is not a snapshot: check `warnings` for library version changes.
 ///
 /// ```mbt check
 /// test {
-///   let items = @zotctl.Client::new().personal_library().items()
+///   let group = @zotctl.GroupId::parse("7")
+///   let items = @zotctl.Client::new().group_library(group).items()
 ///   let read : async () -> @zotctl.LookupReport = () => {
 ///     items.get_many(["ABCD2345", "EFGH5678", "ABCD2345"])
 ///   }
@@ -38,7 +42,6 @@ pub async fn Items::get_many(
   self : Items,
   keys : Array[String],
 ) -> LookupReport {
-  self.library.require_personal("items.get_many")
   guard !keys.is_empty() else {
     raise diagnostic(InputError, operation="items.get_many")
   }

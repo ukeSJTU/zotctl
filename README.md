@@ -646,13 +646,27 @@ Only HTTP 304 means `NotModified`; a 200 page can still be empty. A list 404
 is `HttpError`, not proof that the group is missing. Neither list method reads
 group metadata first or falls back to the personal library.
 
-Group multi-key reads, search, exports, previews, and write submissions remain
-unsupported (`InputError`). A rejected submission does not spend a grant. Group
-selection remains SDK-only.
+### Read selected group items by key
+
+Call `client.group_library(id).items().get_many(keys)` for one or more keys.
+As in the personal library, each distinct input string appears at its first
+zero-based input index. Unselected children are ignored, and selecting a child
+does not select its parent. `Missing` means the key was not found in a
+successful scan of its batch, including a 200 empty page. A request or protocol
+failure (including HTTP 404) aborts the whole lookup without a partial report.
+If all input keys are invalid, they are handled locally and the report has
+no server ID or library version. When at least one key is valid and the scan
+succeeds, the report carries the library version from the last page. Traversal
+is not a snapshot: `LIBRARY_CHANGED` warns of a version change between pages
+or batches.
+
+Group search, exports, previews, and write submissions remain unsupported
+(`InputError`). A rejected submission does not spend a grant. Group selection
+remains SDK-only.
 
 Run the [independent Native SDK example](examples/groups/groups_test.mbt)
-for group metadata, single-item reads, and top-level pages with conditional
-304 against a synthetic loopback service:
+for group metadata, single-item and multi-key reads, and top-level pages with
+conditional 304 against a synthetic loopback service:
 
 ```sh
 (cd examples/groups && moon test --target native --deny-warn .)

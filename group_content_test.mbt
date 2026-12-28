@@ -12,18 +12,6 @@ async fn with_group_content(
 }
 
 ///|
-async test "group Items::get_many is rejected without requests" {
-  with_group_content((client, group, requests) => {
-    ignore(client.server_info())
-    let key = @zotctl.ItemKey::parse("ABCD2345")
-    expect_library_input("items.get_many", () => {
-      ignore(group.items().get_many([key.0]))
-    })
-    assert_eq(requests.map(req => req.path), ["/api/"])
-  })
-}
-
-///|
 async test "group Items::search is rejected without requests" {
   with_group_content((client, group, requests) => {
     ignore(client.server_info())
@@ -96,12 +84,43 @@ async test "group Notes::preview_update is rejected without requests" {
 }
 
 ///|
-async test "group Items::get_many rejects the library before invalid key results" {
-  with_group_content((_, group, requests) => {
-    expect_library_input("items.get_many", () => {
-      ignore(group.items().get_many(["bad"]))
-    })
-    assert_true(requests.is_empty())
+async test "Z018 group Items::get_many handles empty and invalid input without requests" {
+  with_group_content((client, group, requests) => {
+    let items = group.items()
+    for bound in [false, true] {
+      if bound {
+        ignore(client.server_info())
+      }
+      let f = expect_failure(() => ignore(items.get_many([])))
+      assert_list_failure(
+        f,
+        reason => reason is InputError,
+        "items.get_many",
+        None,
+      )
+      let report = items.get_many(["abcd2345", " ABCD2345", "bad", "BAD", "bad"])
+      assert_eq(report.entries.map(entry => entry.index), [0, 1, 2, 3])
+      assert_eq(report.entries.map(entry => entry.key), [
+        "abcd2345", " ABCD2345", "bad", "BAD",
+      ])
+      assert_true(
+        report.entries.map(entry => entry.result)
+        is [InvalidKey, InvalidKey, InvalidKey, InvalidKey],
+      )
+      assert_true(
+        report.server_id is None &&
+        report.version is None &&
+        report.warnings.is_empty(),
+      )
+      assert_eq(
+        requests.map(req => req.path),
+        if bound {
+          ["/api/"]
+        } else {
+          []
+        },
+      )
+    }
   })
 }
 
