@@ -60,8 +60,15 @@ fn Request::conflicts(
 }
 
 ///|
-fn Request::is_group_detail(self : Request) -> Bool {
-  self.operation == GET_GROUP || self.operation == GROUP_INFO
+fn Request::is_attachment_location(self : Request) -> Bool {
+  self.operation == FILE_LOCATION || self.operation == VIEW_LOCATION
+}
+
+///|
+fn Request::rejects_malformed_headers(self : Request) -> Bool {
+  self.operation == GET_GROUP ||
+  self.operation == GROUP_INFO ||
+  self.is_attachment_location()
 }
 
 ///|
@@ -71,8 +78,16 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     let (header, body) = @http.get_stream(req.url, headers=req.headers)
     defer body.close()
     status = Some(header.code)
+    let instance = header.headers.get("Zotero-Server-ID")
+    if req.is_attachment_location() && header.code == 302 {
+      // The HTTP parser joins repeated headers with a comma, even when
+      // the resulting value would equal the root discovery's instance ID.
+      guard instance is Some(id) && !id.trim().is_empty() && !id.contains(",") else {
+        raise diagnostic(InvalidResponse, status?, operation=req.operation)
+      }
+    }
     if req.headers.get("Zotero-Server-ID") is Some(expected) &&
-      header.headers.get("Zotero-Server-ID") is Some(actual) &&
+      instance is Some(actual) &&
       req.conflicts(actual, expected) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
     }
@@ -84,7 +99,7 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     {
       status: header.code,
       headers: header.headers,
-      body: if header.code == 200 {
+      body: if header.code == 200 && !req.is_attachment_location() {
         body.read_all()
       } else {
         b""
@@ -99,7 +114,9 @@ async fn get(req : Request, timeout : Int32) -> Reply {
         raise e
       }
       // The HTTP parser did not return a response header, so no status is known.
-      if req.is_group_detail() && status is None && e is @utf8.Malformed::_ {
+      if req.rejects_malformed_headers() &&
+        status is None &&
+        e is @utf8.Malformed::_ {
         raise diagnostic(InvalidResponse, operation=req.operation)
       }
       raise diagnostic(transport_reason(e), status?, operation=req.operation)
@@ -274,7 +291,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
         }
         if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
           (
-            (req.require_instance_on_success || req.is_group_detail()) &&
+            (req.require_instance_on_success || req.rejects_malformed_headers()) &&
             e is ClientError({ reason: InvalidResponse, .. })
           ) {
           raise e

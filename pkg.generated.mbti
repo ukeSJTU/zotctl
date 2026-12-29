@@ -25,6 +25,17 @@ pub suberror ExportValidationError {
 }
 
 // Types and methods
+pub struct AttachmentLocation {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  url : String
+}
+
+type Attachments
+pub async fn Attachments::file_location(Self, ItemKey) -> AttachmentLocation
+pub async fn Attachments::view_location(Self, ItemKey) -> AttachmentLocation
+
 pub struct Authorization {
   server_id : ServerId
   remember : Bool
@@ -197,6 +208,7 @@ pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library
+pub fn Library::attachments(Self) -> Attachments
 pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes

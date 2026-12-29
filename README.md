@@ -1225,6 +1225,48 @@ still identify the **selected** library, not independently observed item
 provenance. If the response omits the instance header, `meta.server_id` records
 the request binding only, not independent proof of which instance answered.
 
+## Read an attachment location from the SDK
+
+Use an existing attachment key and the same library handle that supplied it:
+
+```moonbit
+async fn read_location(
+  library : @sdk.Library,
+  key : @sdk.ItemKey,
+) -> @sdk.AttachmentLocation {
+  // Keep the returned URL private. Do not print or open it.
+  library.attachments().file_location(key)
+}
+```
+
+`file_location` reads `/items/{key}/file`; `view_location` reads
+`/items/{key}/file/view` with the same signature. Both use the selected
+personal or group library, without an item or parent lookup. They require a
+302 with a matching, unambiguous instance header, and return the original
+encoded URL with the request's instance, library and key. These fields do
+not prove file existence, accessibility, ownership, or path safety.
+
+The SDK neither follows redirects nor decodes the URL to a path, checks the
+file system, or opens a file. Treat the URL as sensitive and do not log it.
+Only `file:///` URLs with a nonempty local path and conservative ASCII URI
+syntax are accepted (drive letters and percent escapes are allowed, except
+`%00`). A literal comma is rejected because repeated HTTP headers are joined
+with commas; some real filenames containing commas may therefore not be
+supported, though `%2C` is accepted. Raw spaces, non-ASCII characters, query
+and fragment syntax, and remote authorities are rejected. Percent escapes
+are not a guarantee of valid UTF-8 or a safe path.
+
+Without an explicit instance conflict, a 400 or 404 is `HttpError`. If the
+response identifies a different instance, `InstanceChanged` takes precedence.
+A 404 does not distinguish a missing item from a missing group. This is
+SDK-only. The [independent group example](examples/groups/group_attachment_test.mbt)
+uses only a synthetic loopback service and does not establish desktop or
+filesystem behavior:
+
+```sh
+(cd examples/groups && moon test --target native --deny-warn . --filter '*attachment locations*')
+```
+
 ## Search across pages
 
 ```sh
