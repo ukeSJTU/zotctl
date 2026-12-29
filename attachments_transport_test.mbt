@@ -4,6 +4,7 @@ async fn with_raw_attachment_service(
   run : async (@zotctl.Client, Array[String]) -> Unit,
   instance~ : String = "groups-fixture",
   timeout_ms~ : Int32 = 10000,
+  root_response? : Bytes,
 ) -> Unit {
   let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
   defer server.close()
@@ -23,8 +24,10 @@ async fn with_raw_attachment_service(
             requests.push(line)
             if line == "GET /api/ HTTP/1.1" {
               conn.write(
-                @utf8.encode(
-                  "HTTP/1.1 200 OK\r\nX-Zotero-Version: 10.0.11\r\nZotero-API-Version: 3\r\nZotero-Schema-Version: 44\r\nZotero-Server-ID: \{instance}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                root_response.unwrap_or(
+                  @utf8.encode(
+                    "HTTP/1.1 200 OK\r\nX-Zotero-Version: 10.0.11\r\nZotero-API-Version: 3\r\nZotero-Schema-Version: 44\r\nZotero-Server-ID: \{instance}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                  ),
                 ),
               )
             } else {

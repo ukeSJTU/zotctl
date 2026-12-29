@@ -81,8 +81,8 @@ The inspection commands show values and sources in precedence order:
 command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
-a library. `library get`, `item get`, `item list`, `item children`, `search`
-and `export` accept a group target. Without `--dry-run`, `note create`,
+a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
+`note list/get` and `annotation list/get` accept a group target. Without `--dry-run`, `note create`,
 `note update` and `note append` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
@@ -488,10 +488,9 @@ instance's local API URL and keep the JSON from each step:
    Check the instance, library, parent and intended HTML.
 2. **Only to write to the isolated test library**, run `zotctl note create --base-url "$BASE" --library personal --parent ABCD2345 --format text --file summary.txt --json`.
    Keep the successful receipt, especially `meta.server_id`, `meta.library` and `data.key`.
-3. Run `zotctl item get NEW_KEY --base-url "$BASE" --library personal --json`, replacing NEW_KEY with that
+3. Run `zotctl note get NEW_KEY --base-url "$BASE" --library personal --json`, replacing NEW_KEY with that
    returned key. Verify all three instance IDs and libraries agree.
-   Check `data.key`, then `data.data.itemType`, `parentItem` and `note`
-   against the intended child.
+   Check `data.key`, `data.parent_key` and `data.note` against the intended child.
 
 A preview cannot pin the target across processes. Comparing receipts can
 detect a switch only after it happens. If a check fails, keep the creation
@@ -1016,8 +1015,9 @@ from which to read `Item.library`. If the response omits the instance header,
 `server_id` records the request binding, not independent proof of which
 instance answered. A successful empty page does not prove that the parent
 exists or that there are no annotations. Zotero may omit annotations from
-this endpoint; the synthetic example does not establish desktop support.
-HTTP 404 is `HttpError`, not proof that the parent is missing.
+this endpoint; use the [typed annotation scan](#read-notes-and-annotations)
+when looking for annotations of one attachment. The synthetic example does
+not establish desktop support. HTTP 404 is `HttpError`, not proof that the parent is missing.
 
 Single pages preserve order and duplicates. `all=true` keeps the first row
 for each key and the last page's library version; concurrent changes are not
@@ -1220,8 +1220,9 @@ parent.
 
 Only annotations returned by the service are visible. An empty page does not
 prove the parent exists or that it has no annotations, and the synthetic tests
-do not establish what Zotero Desktop returns. On empty pages JSON and `--refs`
-still identify the **selected** library, not independently observed item
+do not establish what Zotero Desktop returns. For targeted discovery use [`annotation list`](#read-notes-and-annotations)
+instead of treating attachment children as an annotation inventory. On empty
+pages JSON and `--refs` still identify the **selected** library, not independently observed item
 provenance. If the response omits the instance header, `meta.server_id` records
 the request binding only, not independent proof of which instance answered.
 
@@ -1340,6 +1341,76 @@ instance and reject conflicting, incomplete or changing child scans. They do
 not probe the filesystem. The independent group example above demonstrates
 record discovery → detail → `file_url` entirely on synthetic loopback data.
 
+## Read notes and annotations
+
+```sh
+zotctl note list --parent ABCD2345 --json
+zotctl note list --library group:123 --all --keys
+zotctl note get NATE2345 --json
+zotctl annotation list --attachment FILE2345 --type highlight --start 0 --limit 10 --json
+zotctl annotation get MARK2345 --json
+```
+
+Use the same library and compare `meta.server_id` across separate commands.
+`note list --parent` verifies a bibliographic record and reads only its direct
+notes. Without `--parent` it scans the selected library's notes, including
+independent notes. `annotation list` verifies the attachment and scans the
+selected library's `itemType=annotation` pages, because attachment children
+can omit annotations. Only exact parent matches are returned; `--type` adds a
+case-sensitive exact filter and cannot be blank. No command reads a file,
+full-text content, or saved credentials, or requests permission or writes.
+The detail commands read only the requested key: a recorded parent key does
+not establish anything about the current parent or its ancestors.
+
+Lists scan **every source page** in service `dateModified desc` order even
+when requesting a small result page. They then paginate the matches:
+`--start` and `--limit` work together; `--all` ignores the configured limit
+and conflicts with either explicit pagination option. JSON `meta.total` and
+`meta.next_start` describe the filtered result, not the source scan. `--keys`
+prints the resulting keys; `--refs` additionally preserves the selected
+library and instance for a selection consumer. The default table summarizes
+the results without displaying note bodies. Details show stored text without
+rendering HTML and neutralize terminal control characters.
+
+JSON v1 adds key, selected library, object version, and `parent_key` (null
+for an independent note) without forwarding raw objects. The note field
+`note` is exact, unsanitized stored HTML: treat it as sensitive. Annotation
+JSON includes `annotation_type`, `annotation_text`, `annotation_comment`,
+`annotation_color`, `annotation_sort_index`, `annotation_page_label` and
+`annotation_position`. Missing optional fields are null; existing values,
+including unknown types, page labels and opaque position strings, are not
+rewritten or interpreted.
+
+The SDK exposes `Library::notes()` and `Library::annotations()`. Each handle
+has `list` and `get`, returning typed `NoteRecord` or `AnnotationRecord`
+entries. Their `item` retains the original `Item` (including `raw`);
+`parent` retains the recorded key, and the typed text fields hold original
+values. For example:
+
+```moonbit
+async fn highlights(
+  library : @sdk.Library,
+  attachment : @sdk.ItemKey,
+) -> @sdk.Page[@sdk.AnnotationRecord] {
+  library.annotations().list(attachment, annotation_type="highlight", all=true)
+}
+```
+
+List scans require matching instance and library identity and reject bad rows,
+conflicting duplicates, incomplete scans, changes to the reported total or
+version, and request failures rather than emitting partial results. This is
+not a snapshot guarantee: for `users/0`, an unanchored scan checks that raw
+personal-library IDs agree with each other, not which account owns that ID.
+An empty result indicates only that the service returned no matching rows,
+not that an attachment truly has no annotations. Real Desktop behavior for
+annotation discovery remains to be verified against an isolated library with
+known annotations; the [independent Native example](examples/groups/group_reading_test.mbt)
+uses only synthetic loopback data:
+
+```sh
+(cd examples/groups && moon test --target native --deny-warn . --filter '*follows typed notes*')
+```
+
 ## Search across pages
 
 ```sh
@@ -1457,6 +1528,7 @@ moon build --release
 moon test tests/item.mbtx --deny-warn
 moon test tests/children.mbtx --deny-warn  # direct children and synthetic attachment annotations
 moon test tests/attachment.mbtx --deny-warn  # synthetic service, temp files and POSIX launcher substitutes
+moon test tests/reading_records.mbtx --deny-warn  # typed reading commands against a synthetic service
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn

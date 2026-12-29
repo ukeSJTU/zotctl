@@ -52,7 +52,7 @@ fn alter_detail(mode : String, key : String, data : Json) -> Json {
 }
 
 ///|
-async test "read back the returned key without modifying either older note" {
+async test "read back the returned key with Notes::get without modifying either older note" {
   for
     (key, mode) in [
       ("EEEE2345", "match"),
@@ -175,7 +175,8 @@ async test "read back the returned key without modifying either older note" {
       let client = @sdk.Client::new(
         base_url="http://\{server.local_addr()}/api/",
       )
-      let items = client.personal_library().items()
+      let library = client.personal_library()
+      let items = library.items()
       let draft = @sdk.NewItem::note(
         Text("A & <B>\n第二行"),
         parent=@sdk.ItemKey::parse("AAAA2345"),
@@ -193,7 +194,7 @@ async test "read back the returned key without modifying either older note" {
       if mode == "other" {
         active = ("B:1", other)
       }
-      let verified = try items.get(created) catch {
+      let verified = try library.notes().get(created) catch {
         @sdk.ClientError(f) => {
           assert_true(
             match mode {
@@ -209,12 +210,11 @@ async test "read back the returned key without modifying either older note" {
       } noraise {
         detail => {
           assert_true(mode is ("match" | "body" | "parent"))
-          detail.server_id.0 == preview.server_id.0 &&
-          detail.library is Personal &&
-          detail.key.0 == created.0 &&
-          detail.data is Note &&
-          detail.raw is { "data": data, .. } &&
-          data == expected
+          detail.item.server_id.0 == preview.server_id.0 &&
+          detail.item.library is Personal &&
+          detail.item.key.0 == created.0 &&
+          detail.parent.map(key => key.0) == Some("AAAA2345") &&
+          detail.note == EXPECTED_HTML
         }
       }
       assert_eq(verified, mode == "match")

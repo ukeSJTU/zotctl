@@ -26,6 +26,7 @@ priv struct ItemPageIdentity {
 priv enum ItemPageScope {
   LibraryItems
   TopLevelItems
+  ItemsByType(String)
   ItemsByKey(Array[ItemKey])
   DirectChildren(ItemKey)
 }
@@ -74,6 +75,9 @@ fn decode_page(
 
   for item in values {
     let link = item.parent_key(operation~)
+    if scope is ItemsByType(kind) && item.item_type != kind {
+      raise diagnostic(InvalidResponse, operation~, status=200)
+    }
     if scope is DirectChildren(expected) {
       guard link is Some(actual) && actual.0 == expected.0 else {
         raise diagnostic(InvalidResponse, operation~, status=200)
@@ -112,7 +116,7 @@ fn ItemQuery::page_path(
   since : Int64?,
 ) -> String {
   let route = match scope {
-    LibraryItems | ItemsByKey(_) => "items"
+    LibraryItems | ItemsByType(_) | ItemsByKey(_) => "items"
     TopLevelItems => "items/top"
     DirectChildren(key) => "items/\{key.0}/children"
   }
@@ -133,6 +137,8 @@ fn ItemQuery::page_path(
   }
   if scope is ItemsByKey(keys) {
     base + "&itemKey=" + keys.map(key => key.0).join(",")
+  } else if scope is ItemsByType(kind) {
+    base + "&itemType=" + kind
   } else {
     base
   }
@@ -365,7 +371,9 @@ async fn Items::read_page(
     }
   }
   let client = self.library.client
-  let (id, headers) = client.bound_headers()
+  let (id, headers) = client.bound_headers(
+    strict_instance=is_reading_record_operation(operation),
+  )
   if cached is Some(p) {
     guard id.0 == p.server_id.0 else {
       raise diagnostic(InstanceChanged, operation~)

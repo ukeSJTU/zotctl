@@ -61,10 +61,11 @@ fn Request::conflicts(
 
 ///|
 fn Request::rejects_malformed_headers(self : Request) -> Bool {
+  (self.operation == "server_info" && self.require_instance_on_success) ||
   self.operation == GET_GROUP ||
   self.operation == GROUP_INFO ||
   self.attachment_read_mode() is Some(_) ||
-  self.requires_attachment_instance()
+  self.requires_record_instance()
 }
 
 ///|
@@ -80,10 +81,10 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       header.code == source.status()
     })
     if attachment_success is Some(_) ||
-      (header.code == 200 && req.requires_attachment_instance()) {
+      (header.code == 200 && req.requires_record_instance()) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
-      guard instance is Some(id) && !id.trim().is_empty() && !id.contains(",") else {
+      guard instance is Some(id) && valid_record_instance(id) else {
         raise diagnostic(InvalidResponse, status?, operation=req.operation)
       }
     }
@@ -363,11 +364,19 @@ async fn Client::read(self : Client, req : Request) -> Reply {
 /// }
 /// ```
 pub async fn Client::server_info(self : Client) -> ServerInfo {
+  self.discover_server(strict_instance=false)
+}
+
+///|
+async fn Client::discover_server(
+  self : Client,
+  strict_instance~ : Bool,
+) -> ServerInfo {
   let reply = self.read({
     url: self.url,
     operation: "server_info",
     headers: {},
-    require_instance_on_success: false,
+    require_instance_on_success: strict_instance,
   })
   guard reply.status == 200 else {
     let reason = match reply.status {
@@ -388,7 +397,8 @@ pub async fn Client::server_info(self : Client) -> ServerInfo {
     h.get("Zotero-Schema-Version") is Some(schema) &&
     decimal(schema) is Some(zotero_schema_version) &&
     h.get("Zotero-Server-ID") is Some(id) &&
-    !id.trim().is_empty() else {
+    !id.trim().is_empty() &&
+    (!strict_instance || valid_record_instance(id)) else {
     raise invalid
   }
   guard major == 10 && api_version == 3 else {

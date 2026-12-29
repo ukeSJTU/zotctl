@@ -34,6 +34,8 @@ fn note_usage(args : Array[String]) -> String? {
         "Usage: zotctl note \{action} KEY [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]\n"
       "create" =>
         "Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n"
+      "list" => "Usage: zotctl note list [--parent KEY] [OPTIONS]\n"
+      "get" => "Usage: zotctl note get KEY [OPTIONS]\n"
       _ => "Usage: zotctl note <COMMAND>\n"
     },
   )
@@ -44,6 +46,17 @@ fn note_command() -> @clap.Command {
   @clap.Command::new("note")
   .about("Create, replace, append to, or preview notes")
   .subcommand_required(true)
+  .subcommand(reading_get_command("Read a stored note by key"))
+  .subcommand(
+    reading_list_options(
+      @clap.Command::new("list").about("List notes in the selected library"),
+    ).arg(
+      @clap.Arg::new("parent")
+      .long("parent")
+      .value_name("KEY")
+      .help("Only direct notes of this bibliographic item"),
+    ),
+  )
   .subcommand(
     note_body_options(
       @clap.Command::new("create").about(

@@ -2013,7 +2013,7 @@ fn success_doc(r : @process.ProcessResult) -> Json raise {
 }
 
 ///|
-async test "read back the submitted child across three isolated processes" {
+async test "read back the submitted child with note get across three isolated processes" {
   let root = @fs.tmpdir(prefix="zotctl-auth-")
   defer @fs.remove(root, recursive=true)
   let home = root + "/home"
@@ -2209,7 +2209,7 @@ async test "read back the submitted child across three isolated processes" {
         active = ("B:1", second)
       }
       let detail = run_auth(exe, home, [
-        "item", "get", created, "--json", "--base-url", url,
+        "note", "get", created, "--json", "--base-url", url,
       ])
       if mode == "gone" {
         check_failure(detail, 1, "ITEM_NOT_FOUND", Some(404))
@@ -2220,7 +2220,13 @@ async test "read back the submitted child across three isolated processes" {
         guard doc
           is {
             "meta": { "server_id": String(read_id), "library": "personal", .. },
-            "data": { "key": String(returned), "data": data, .. },
+            "data": {
+              "key": String(returned),
+              "item_type": "note",
+              "parent_key": String(parent),
+              "note": String(body),
+              ..
+            },
             ..
           } else {
           fail("bad detail")
@@ -2229,7 +2235,8 @@ async test "read back the submitted child across three isolated processes" {
         let verified = planned == written &&
           written == read_id &&
           returned == created &&
-          data == expected
+          parent == "AAAA2345" &&
+          body == EXPECTED_HTML
         assert_eq(verified, mode == "match")
       }
       assert_eq(first, if written == "A:1" { after } else { initial_books() })

@@ -1,0 +1,571 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn reading_cli(
+  args : Array[String],
+  pages : Array[(Int32, String, String, String)],
+  config_library? : String,
+  config_limit~ : Int32 = 1,
+  resource_instance~ : String = "reading-fixture",
+) -> (@process.ProcessResult, Array[String]) {
+  let home = @fs.tmpdir(prefix="zotctl-reading-home-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": "",
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  if config_library is Some(library) {
+    @fs.mkdir(home + "/zotctl")
+    @fs.write_text(
+      home + "/zotctl/config.toml",
+      "library = \"\{library}\"\nlimit = \{config_limit}\n",
+    )
+  }
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "reading-fixture",
+          "Content-Type": "text/plain; charset=utf-8",
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(200, "Fixture", extra_headers=headers)
+        } else {
+          assert_eq(
+            req.headers.get("Zotero-Server-ID"),
+            Some("reading-fixture"),
+          )
+          if pages.get(paths.length() - 2)
+            is Some((status, version, total, body)) {
+            headers["Zotero-Server-ID"] = resource_instance
+            headers["Last-Modified-Version"] = version
+            headers["Total-Results"] = total
+            conn.send_response(status, "Fixture", extra_headers=headers)
+            conn.text.write(body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      @process.Cmd(
+        "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+        [..args, "--base-url", "http://\{server.local_addr()}/api/"],
+        accepted_exit_code=_ => true,
+        inherit_env=false,
+        extra_env=env,
+      ).run(stdin=Empty, stdout=Collect, stderr=Collect),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+fn record(key : String, fields : String, group~ : Bool = false) -> String {
+  let library = if group {
+    "\"type\":\"group\",\"id\":7"
+  } else {
+    "\"type\":\"user\",\"id\":0"
+  }
+  let row =
+    $|{"key":"\{key}","version":1,"library":{\{library}},"data":{\{fields}},"meta":{"private":"RAW_SENTINEL"}}
+  row
+}
+
+///|
+async test "note get returns schema v1 provenance and exact unsanitized body without raw fields" {
+  let note = record(
+    "NATA2345",
+    "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\" <p>raw &amp;\\n</p> \"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    ["note", "get", "NATA2345", "--json"],
+    [(200, "1", "", note)],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_binary(), b"")
+  assert_false(result.stdout_text().contains("RAW_SENTINEL"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": {
+        "key": "NATA2345",
+        "library": "group:7",
+        "version": 1,
+        "item_type": "note",
+        "parent_key": "PPPP2345",
+        "note": " <p>raw &amp;\n</p> ",
+        ..
+      },
+      "meta": {
+        "server_id": "reading-fixture",
+        "schema_version": 1,
+        "library": "group:7",
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, ["/api/", "/api/groups/7/items/NATA2345"])
+}
+
+///|
+async test "annotation get returns source and opaque position labels on the selected library" {
+  let annotation = record(
+    "AAAA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"futureKind\",\"annotationText\":\"quote\",\"annotationComment\":\"\",\"annotationColor\":\"#ff9900\",\"annotationPageLabel\":\"iv\",\"annotationSortIndex\":\"0002|1\",\"annotationPosition\":\"{opaque}\"",
+  )
+  let (result, paths) = reading_cli(
+    ["annotation", "get", "AAAA2345", "--library", "personal", "--json"],
+    [(200, "1", "", annotation)],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_binary(), b"")
+  assert_false(result.stdout_text().contains("RAW_SENTINEL"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": {
+        "key": "AAAA2345",
+        "library": "personal",
+        "version": 1,
+        "item_type": "annotation",
+        "parent_key": "ATTA2345",
+        "annotation_type": "futureKind",
+        "annotation_text": "quote",
+        "annotation_comment": "",
+        "annotation_color": "#ff9900",
+        "annotation_sort_index": "0002|1",
+        "annotation_page_label": "iv",
+        "annotation_position": "{opaque}",
+        ..
+      },
+      "meta": {
+        "schema_version": 1,
+        "library": "personal",
+        "server_id": "reading-fixture",
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+async test "note list validates the selected parent and accepts simultaneous start and limit after filtering" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"", group=true)
+  let attachment = record(
+    "ATTA2345",
+    "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+    group=true,
+  )
+  let first = record(
+    "NATA2345",
+    "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"first\"",
+    group=true,
+  )
+  let second = record(
+    "NATB2345",
+    "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"second\"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    [
+      "note", "list", "--parent", "PPPP2345", "--start", "1", "--limit", "1", "--json",
+    ],
+    [
+      (200, "1", "", parent),
+      (200, "2", "3", "[\{first},\{attachment},\{second}]"),
+    ],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_binary(), b"")
+  assert_false(result.stdout_text().contains("RAW_SENTINEL"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        { "key": "NATB2345", "parent_key": "PPPP2345", "note": "second", .. },
+      ],
+      "meta": {
+        "schema_version": 1,
+        "library": "group:7",
+        "server_id": "reading-fixture",
+        "start": 1,
+        "limit": 1,
+        "total": 2,
+        "next_start": Null,
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items/PPPP2345", "/api/groups/7/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+  ])
+}
+
+///|
+async test "annotation list uses full typed scan and returns only attached filtered keys in refs despite configured limit" {
+  let attachment = record(
+    "ATTA2345",
+    "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+    group=true,
+  )
+  let first = record(
+    "AAAA2345",
+    "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\"",
+    group=true,
+  )
+  let other = record(
+    "AAAB2345",
+    "\"itemType\":\"annotation\",\"parentItem\":\"ATTB2345\",\"annotationType\":\"highlight\"",
+    group=true,
+  )
+  let second = record(
+    "AAAC2345",
+    "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\"",
+    group=true,
+  )
+  let case_mismatch = record(
+    "AAAD2345",
+    "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"Highlight\"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    [
+      "annotation", "list", "--attachment", "ATTA2345", "--type", "highlight", "--all",
+      "--refs",
+    ],
+    [
+      (200, "1", "", attachment),
+      (200, "2", "4", "[\{first},\{other}]"),
+      (200, "2", "4", "[\{second},\{case_mismatch}]"),
+    ],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_binary(), b"")
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": ["AAAA2345", "AAAC2345"],
+      "meta": {
+        "schema_version": 1,
+        "library": "group:7",
+        "server_id": "reading-fixture",
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items/ATTA2345", "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&itemType=annotation",
+    "/api/groups/7/items?start=2&limit=2&sort=dateModified&direction=desc&itemType=annotation",
+  ])
+}
+
+///|
+async test "annotation list reports a successful empty filter result but never publishes a failed later page" {
+  let attachment = record("ATTA2345", "\"itemType\":\"attachment\"")
+  let wanted = record(
+    "AAAA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\",\"annotationText\":\"PRIVATE_BODY\"",
+  )
+  let other = record(
+    "AAAB2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTB2345\",\"annotationType\":\"highlight\"",
+  )
+  let args = [
+    "annotation", "list", "--attachment", "ATTA2345", "--type", "highlight", "--json",
+  ]
+  let (empty, empty_paths) = reading_cli(args, [
+    (200, "1", "", attachment),
+    (200, "2", "1", "[\{other}]"),
+  ])
+  assert_eq(empty.exit_code, 0)
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is { "data": [], "meta": { "total": 0, "next_start": Null, .. }, .. },
+  )
+  let (failure, failure_paths) = reading_cli(args, [
+    (200, "1", "", attachment),
+    (200, "2", "2", "[\{wanted}]"),
+    (403, "", "", "PRIVATE_BODY"),
+  ])
+  assert_eq(failure.exit_code, 1)
+  assert_eq(failure.stdout_binary(), b"")
+  assert_false(failure.stderr_text().contains("PRIVATE_BODY"))
+  assert_true(
+    @json.parse(failure.stderr_text())
+    is { "error": { "code": "HTTP_ERROR", "http_status": 403, .. }, .. },
+  )
+  assert_eq(empty_paths, [
+    "/api/", "/api/users/0/items/ATTA2345", "/api/users/0/items?start=0&limit=100&sort=dateModified&direction=desc&itemType=annotation",
+  ])
+  assert_eq(
+    failure_paths,
+    empty_paths +
+    [
+      "/api/users/0/items?start=1&limit=1&sort=dateModified&direction=desc&itemType=annotation",
+    ],
+  )
+}
+
+///|
+async test "reading terminal details show stored text but neutralize control sequences" {
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"note\":\"<b>note</b>\\u001b[31m\\u009b\\u0007\"",
+  )
+  let annotation = record(
+    "AAAA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\",\"annotationComment\":\"comment\\u001b]52;unsafe\\u0007\",\"annotationPosition\":\"{opaque}\"",
+  )
+  for
+    (args, body, text) in [
+      (["note", "get", "NATA2345"], note, "Note: <b>note</b>"),
+      (["annotation", "get", "AAAA2345"], annotation, "Comment: comment"),
+    ] {
+    let (result, paths) = reading_cli([..args, "--verbose", "--no-color"], [
+      (200, "1", "", body),
+    ])
+    assert_eq(result.exit_code, 0)
+    let rendered = result.stdout_text()
+    assert_true(rendered.contains(text))
+    assert_false(
+      rendered.contains("\u001b") ||
+      rendered.contains("\u009b") ||
+      rendered.contains("\u0007"),
+    )
+    assert_eq(result.stderr_text(), "\{args[0]} get: ok\n")
+    assert_eq(paths, ["/api/", "/api/users/0/items/" + args[2]])
+  }
+}
+
+///|
+async test "reading help and invalid pagination, keys and filters do not connect" {
+  for
+    (family, action) in [
+      ("note", "get"),
+      ("note", "list"),
+      ("annotation", "get"),
+      ("annotation", "list"),
+    ] {
+    let (help, paths) = reading_cli([family, action, "--help"], [])
+    assert_eq(help.exit_code, 0)
+    assert_true(help.stdout_text().contains("Usage:"))
+    assert_eq(paths, [])
+  }
+  for
+    args in [
+      ["note", "get", "bad-secret"],
+      ["annotation", "get", "bad-secret"],
+      ["note", "list", "--parent", "bad-secret"],
+      ["annotation", "list", "--attachment", "bad-secret"],
+      ["annotation", "list", "--attachment", "ATTA2345", "--type", " \t"],
+      [
+        "annotation", "list", "--attachment", "ATTA2345", "--all", "--start", "0",
+      ],
+      ["note", "list", "--all", "--limit", "1"],
+      ["note", "list", "--limit", "0"],
+      ["note", "list", "--start", "-1"],
+    ] {
+    let (failure, paths) = reading_cli([..args, "--json"], [])
+    assert_eq(failure.exit_code, 2)
+    assert_eq(failure.stdout_binary(), b"")
+    assert_false(failure.stderr_text().contains("bad-secret"))
+    assert_true(
+      @json.parse(failure.stderr_text())
+      is { "error": { "code": "INVALID_INPUT", .. }, .. },
+    )
+    assert_eq(paths, [])
+  }
+}
+
+///|
+async test "note list keys honors configured size and an explicit personal library override" {
+  let first = record(
+    "NATA2345", "\"itemType\":\"note\",\"note\":\"independent\"",
+  )
+  let second = record(
+    "NATB2345", "\"itemType\":\"note\",\"note\":\"child\",\"parentItem\":\"PPPP2345\"",
+  )
+  let (result, paths) = reading_cli(
+    [
+      "note", "list", "--keys", "--library", "personal", "--quiet", "--non-interactive",
+    ],
+    [(200, "1", "2", "[\{first},\{second}]")],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stdout_text(), "NATA2345\n")
+  assert_eq(result.stderr_binary(), b"")
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items?start=0&limit=100&sort=dateModified&direction=desc&itemType=note",
+  ])
+}
+
+///|
+async test "reading CLI distinguishes instance conflict, missing key, wrong item type, and malformed data" {
+  let personal = record(
+    "AAAA2345", "\"itemType\":\"note\",\"note\":\"PRIVATE_BODY\"",
+  )
+  let malformed = record(
+    "AAAA2345", "\"itemType\":\"note\",\"parentItem\":\"BAD\",\"note\":\"PRIVATE_BODY\"",
+  )
+  for
+    (family, instance, status, body, exit, code) in [
+      ("note", "foreign", 200, personal, 4, "INSTANCE_CHANGED"),
+      ("note", "reading-fixture", 404, "PRIVATE_BODY", 1, "ITEM_NOT_FOUND"),
+      ("annotation", "reading-fixture", 200, personal, 2, "INVALID_INPUT"),
+      ("note", "reading-fixture", 200, malformed, 1, "INVALID_RESPONSE"),
+    ] {
+    let (r, paths) = reading_cli(
+      [family, "get", "AAAA2345", "--json"],
+      [(status, "1", "", body)],
+      resource_instance=instance,
+    )
+    assert_eq(r.exit_code, exit)
+    assert_eq(r.stdout_binary(), b"")
+    assert_false(r.stderr_text().contains("PRIVATE_BODY"))
+    assert_true(
+      @json.parse(r.stderr_text())
+      is {
+        "error": {
+          "code": String(actual),
+          "http_status": Number(http_status, ..),
+          ..
+        },
+        ..
+      } &&
+      actual == code &&
+      http_status == status.to_double(),
+    )
+    assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+  }
+}
+
+///|
+async test "note get does not describe a valid empty body as missing" {
+  let note = record("NATA2345", "\"itemType\":\"note\",\"note\":\"\"")
+  let (result, _) = reading_cli(["note", "get", "NATA2345"], [
+    (200, "1", "", note),
+  ])
+  assert_eq(result.exit_code, 0)
+  assert_true(result.stdout_text().has_suffix("Note: \n"))
+}
+
+///|
+async test "reading lists default to provenance tables without exposing raw objects" {
+  let page = record(
+    "NATA2345", "\"itemType\":\"note\",\"note\":\"only in detail\",\"parentItem\":\"PPPP2345\"",
+  )
+  let (notes, _) = reading_cli(["note", "list"], [(200, "1", "1", "[\{page}]")])
+  assert_eq(notes.exit_code, 0)
+  assert_true(
+    notes.stdout_text().contains("NATA2345") &&
+    notes.stdout_text().contains("PPPP2345"),
+  )
+  assert_false(
+    notes.stdout_text().contains("only in detail") ||
+    notes.stdout_text().contains("RAW_SENTINEL"),
+  )
+  let attachment = record("ATTA2345", "\"itemType\":\"attachment\"")
+  let highlight = record(
+    "AAAA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\"",
+  )
+  let (annotations, _) = reading_cli(
+    ["annotation", "list", "--attachment", "ATTA2345"],
+    [(200, "1", "", attachment), (200, "1", "1", "[\{highlight}]")],
+  )
+  assert_eq(annotations.exit_code, 0)
+  assert_true(
+    annotations.stdout_text().contains("ATTA2345") &&
+    annotations.stdout_text().contains("highlight") &&
+    annotations.stdout_text().contains("AAAA2345"),
+  )
+  assert_false(annotations.stdout_text().contains("RAW_SENTINEL"))
+}
+
+///|
+async test "annotation list JSON preserves optional location fields and filtered next_start" {
+  let attachment = record("ATTA2345", "\"itemType\":\"attachment\"")
+  let first = record(
+    "AAAA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\",\"annotationPosition\":\"{}\"",
+  )
+  let second = record(
+    "AAAB2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\",\"annotationPageLabel\":\"v\"",
+  )
+  let (result, _) = reading_cli(
+    ["annotation", "list", "--attachment", "ATTA2345", "--limit", "1", "--json"],
+    [(200, "1", "", attachment), (200, "2", "2", "[\{first},\{second}]")],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_false(result.stdout_text().contains("RAW_SENTINEL"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "AAAA2345",
+          "library": "personal",
+          "parent_key": "ATTA2345",
+          "annotation_type": "highlight",
+          "annotation_page_label": Null,
+          "annotation_position": "{}",
+          ..
+        },
+      ],
+      "meta": {
+        "schema_version": 1,
+        "start": 0,
+        "limit": 1,
+        "total": 2,
+        "next_start": 1,
+        ..
+      },
+      ..
+    },
+  )
+}

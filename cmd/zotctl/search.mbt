@@ -19,6 +19,11 @@ fn cell(text : String) -> String {
   if text.is_empty() {
     return "(missing)"
   }
+  terminal_text(text)
+}
+
+///|
+fn terminal_text(text : String) -> String {
   let out = StringBuilder()
   for c in text {
     if c < ' ' ||
@@ -98,13 +103,32 @@ async fn print_page(
   library~ : String,
   project~ : (@sdk.Item) -> Json = item => item.raw,
 ) -> Unit {
+  print_projected_page(
+    result,
+    options,
+    table,
+    library,
+    item => item.key.0,
+    project,
+  )
+}
+
+///|
+async fn[T] print_projected_page(
+  result : @sdk.Page[T],
+  options : @clap.ArgMatches,
+  table : (Array[T]) -> String,
+  library : String,
+  key : (T) -> String,
+  project : (T) -> Json,
+) -> Unit {
   print_warnings(options, result.warnings)
   if !options.get_flag("json") {
     if selecting(options) {
       return print_selection(
         options,
         result.server_id,
-        result.entries.map(i => i.key.0),
+        result.entries.map(key),
         library~,
       )
     }

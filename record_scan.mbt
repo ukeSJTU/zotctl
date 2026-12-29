@@ -1,0 +1,134 @@
+///|
+fn Request::requires_record_instance(self : Request) -> Bool {
+  self.operation is (GET_ATTACHMENT | LIST_ATTACHMENTS) ||
+  is_reading_record_operation(self.operation)
+}
+
+///|
+fn valid_record_instance(id : String) -> Bool {
+  // The HTTP parser folds duplicate values into a comma-separated string.
+  !id.trim().is_empty() && !id.contains(",")
+}
+
+///|
+async fn Items::read_record(
+  self : Items,
+  key : ItemKey,
+  operation : String,
+) -> Item {
+  match
+    self.read_detail(key, None, operation, require_instance_on_success=true) {
+    Modified(item) => item
+    NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
+  }
+}
+
+///|
+fn record_page_bounds(
+  start : Int32?,
+  limit : Int32?,
+  all : Bool,
+  operation : String,
+) -> (Int32, Int32) raise ClientError {
+  let (offset, size) = (start.unwrap_or(0), limit.unwrap_or(20))
+  guard !(all && (start is Some(_) || limit is Some(_))) &&
+    offset >= 0 &&
+    size > 0 else {
+    raise diagnostic(InputError, operation~)
+  }
+  (offset, size)
+}
+
+///|
+priv struct RecordScan {
+  entries : Array[Item]
+  server_id : ServerId
+  version : LibraryVersion
+}
+
+///|
+async fn Items::scan_records(
+  self : Items,
+  scope : ItemPageScope,
+  anchor : Item?,
+  operation : String,
+  validate~ : (Item) -> Unit raise ClientError = _ => (),
+) -> RecordScan {
+  let query = ItemQuery::new()
+  let records : Map[String, Item] = Map([])
+  let entries = []
+  let invalid = diagnostic(InvalidResponse, operation~, status=200)
+  let mut library_id = anchor.map(item => item.record_library_id())
+  for start = 0, limit = 100, expected = None {
+    let page = self.fetch_page(query, scope, start, limit, None, operation)
+    if expected is Some(identity) && identity != (page.total, page.version.0) {
+      raise invalid
+    }
+    for item in page.entries {
+      validate(item)
+      let row_id = item.record_library_id()
+      match library_id {
+        None => library_id = Some(row_id)
+        Some(id) => if row_id != id { raise invalid }
+      }
+      match records.get(item.key.0) {
+        Some(previous) => if previous.raw != item.raw { raise invalid }
+        None => {
+          records[item.key.0] = item
+          entries.push(item)
+        }
+      }
+    }
+    guard page.next_start is Some(next) else {
+      guard records.length() == page.total else { raise invalid }
+      break { entries, server_id: page.server_id, version: page.version, }
+    }
+    continue next,
+      (page.total - next).min(100),
+      Some((page.total, page.version.0))
+  }
+}
+
+///|
+fn Item::record_library_id(self : Item) -> String {
+  // The decoder requires an unsigned integer. Compare its preserved digits:
+  // JSON equality compares numbers as Double, which can round distinct IDs.
+  match self.raw {
+    { "library": { "id": id, .. }, .. } => id.stringify()
+    _ => abort("decoded item missing library id")
+  }
+}
+
+///|
+fn[T] RecordScan::page(
+  self : RecordScan,
+  matches : Array[T],
+  offset : Int32,
+  size : Int32,
+  all : Bool,
+) -> Page[T] {
+  let total = matches.length()
+  let first = offset.min(total)
+  let length = if all { total } else { size.min(total - first) }
+  let next = first + length
+  {
+    identity: None,
+    entries: matches[first:next].to_owned(),
+    total,
+    next_start: if next < total {
+      Some(next)
+    } else {
+      None
+    },
+    start: offset,
+    limit: if all {
+      None
+    } else {
+      Some(size)
+    },
+    server_id: self.server_id,
+    version: self.version,
+    sources: Map([]),
+    warnings: [],
+  }
+}

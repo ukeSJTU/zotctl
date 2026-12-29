@@ -53,6 +53,7 @@ fn command() -> @clap.Command {
   .subcommand(config_command())
   .subcommand(library_command())
   .subcommand(note_command())
+  .subcommand(annotation_command())
   .subcommand(attachment_command())
   .subcommand(parent_open_command())
   .subcommand(
@@ -373,7 +374,9 @@ async fn main {
       if e.use_stderr() {
         @stdio.stderr.text.write(
           attachment_usage(args).unwrap_or(
-            note_usage(args).unwrap_or(e.message()),
+            note_usage(args).unwrap_or(
+              annotation_usage(args).unwrap_or(e.message()),
+            ),
           ),
         )
         @env.exit(e.exit_code())
@@ -471,6 +474,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
     Some(("note", note)) =>
       match note.subcommand() {
+        Some(("get", options)) => run_note_get(options)
+        Some(("list", options)) => run_note_list(options)
         Some(("create", options)) => run_note_create(options)
         Some(("update", options)) => run_note_edit(options, Update)
         Some(("append", options)) => run_note_edit(options, Append)
@@ -479,6 +484,14 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
             cli.find_subcommand("note").unwrap().render_help(false),
           )
       }
+    Some(("annotation", annotation)) => {
+      let (action, options) = annotation.subcommand().unwrap()
+      if action == "list" {
+        run_annotation_list(options)
+      } else {
+        run_annotation_get(options)
+      }
+    }
     Some(("attachment", options)) => run_attachment(options)
     Some(("open", options)) => run_parent_open(options)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)

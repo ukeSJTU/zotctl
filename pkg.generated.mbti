@@ -25,6 +25,22 @@ pub suberror ExportValidationError {
 }
 
 // Types and methods
+pub struct AnnotationRecord {
+  item : Item
+  parent : ItemKey
+  annotation_type : String
+  annotation_text : String?
+  annotation_comment : String?
+  annotation_color : String?
+  annotation_sort_index : String?
+  annotation_page_label : String?
+  annotation_position : String?
+}
+
+type Annotations
+pub async fn Annotations::get(Self, ItemKey) -> AnnotationRecord
+pub async fn Annotations::list(Self, ItemKey, annotation_type? : String, start? : Int32, limit? : Int32, all? : Bool) -> Page[AnnotationRecord]
+
 pub struct AttachmentLocation {
   server_id : ServerId
   library : LibraryId
@@ -211,6 +227,7 @@ pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library
+pub fn Library::annotations(Self) -> Annotations
 pub fn Library::attachments(Self) -> Attachments
 pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
@@ -265,6 +282,12 @@ pub(all) enum NoteBody {
   Html(String)
 }
 
+pub struct NoteRecord {
+  item : Item
+  parent : ItemKey?
+  note : String
+}
+
 pub enum NoteUpdateCheck {
   NotChecked
   Missing
@@ -304,6 +327,8 @@ pub struct NoteUpdatePreview {
 }
 
 type Notes
+pub async fn Notes::get(Self, ItemKey) -> NoteRecord
+pub async fn Notes::list(Self, parent? : ItemKey, start? : Int32, limit? : Int32, all? : Bool) -> Page[NoteRecord]
 pub async fn Notes::preview_append(Self, ItemKey, NoteBody) -> NoteUpdatePreview
 pub async fn Notes::preview_update(Self, ItemKey, NoteBody) -> NoteUpdatePreview
 pub fn Notes::update(Self, NoteUpdatePreview) -> NoteUpdateOperation

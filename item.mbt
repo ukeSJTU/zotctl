@@ -186,10 +186,14 @@ pub async fn Items::get_if_modified(
 ///|
 async fn Client::bound_headers(
   client : Client,
+  strict_instance~ : Bool = false,
 ) -> (ServerId, Map[@http.CaseInsensitiveString, String]) {
   let id = match client.instance {
     Some(id) => id
-    None => client.server_info().server_id
+    None => client.discover_server(strict_instance~).server_id
+  }
+  guard !strict_instance || valid_record_instance(id.0) else {
+    raise diagnostic(InvalidResponse, operation="server_info")
   }
   let headers : Map[@http.CaseInsensitiveString, String] = {
     "Zotero-Server-ID": id.0,
@@ -214,7 +218,9 @@ async fn Items::read_detail(
   require_instance_on_not_found~ : Bool = false,
 ) -> ConditionalRead[Item] {
   let client = self.library.client
-  let (id, headers) = client.bound_headers()
+  let (id, headers) = client.bound_headers(
+    strict_instance=is_reading_record_operation(operation),
+  )
   if cached is Some(item) {
     guard item.server_id.0 == id.0 else {
       raise diagnostic(InstanceChanged, operation~)
