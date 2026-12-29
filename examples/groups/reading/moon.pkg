@@ -1,0 +1,14 @@
+import {
+  "ukeSJTU/zotctl" @sdk,
+  "ukeSJTU/zotctl/reading" @material,
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/stdio",
+}
+
+supported_targets = "+native"
+
+pkgtype(kind: "executable")
+
+options(
+  "allow-experimental-packages": true,
+)

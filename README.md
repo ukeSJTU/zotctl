@@ -1458,6 +1458,75 @@ are not snapshots: compare the fulltext versions before joining fragments, and
 restart at offset zero if the version changes. See the offline
 [Native SDK example](examples/groups/group_fulltext_test.mbt).
 
+## Review reading material by source
+
+```sh
+zotctl read ABCD2345 EFGH5678 --json
+zotctl read ABCD2345 --only annotations --library "group:$GROUP_ID"
+zotctl read ABCD2345 --fulltext
+zotctl read ABCD2345 --only fulltext --json
+```
+
+`read` takes explicit bibliographic item keys, not stdin. By default it reads
+abstracts, direct notes, attachment records, and the annotations returned by
+Zotero for those attachments. `--fulltext` adds complete cached text and its
+original index statistics; it does not index or read a file. Use `--only`
+with exactly one of `abstract`, `notes`, `attachments`, `annotations`, or
+`fulltext`; it cannot be combined with `--fulltext`. Annotation-only and
+fulltext-only reads include the attachment key and version so the content
+can be attributed to the right source, even when filenames are identical.
+
+The JSON v1 `meta` identifies the selected library and instance. Each `data`
+entry includes its original zero-based `index`, validated `key` if known,
+and `status`: `success`, `partial`, `failed`, or `skipped`. Repeated valid keys
+are read only at their first occurrence; invalid keys are reported without
+repeating the input. Unrequested fields are omitted, and requested empty
+lists are `[]`. A failed component can also be absent; inspect `error` (first
+problem) and `errors` (all resource problems) for the source key, stage,
+reason, and HTTP status when known. An empty attachment or annotation list,
+or incomplete indexing statistics on a successful cache read, is not an
+error. All-success exits 0, a batch with unfinished entries exits 5, and an
+invocation failure (including no valid keys) exits 1–4 with empty stdout.
+
+The read validates parent and child identities, checks ownership across the
+batch, and scans annotations at most once in the selected library. A failed
+scan never publishes part of a page set. A child claimed by two parents, or
+also observed as a bibliographic parent, is omitted from the affected child
+lists and is not used for annotations or fulltext. An instance conflict stops
+further requests without rebinding or discarding material already verified.
+These reads do not form a snapshot. The command does not write, authorize,
+use saved credentials, open attachments, check file paths, or follow links.
+Requested note bodies remain original HTML, including links; nothing is
+executed. Treat the output as untrusted if displaying it elsewhere.
+
+In the SDK, import `ukeSJTU/zotctl/reading` and pass a selected `Library` and
+nonempty array of `ItemKey` values. `@reading.read(library, keys)` uses the
+default selection; pass `selection=WithFulltext` to include caches or e.g.
+`selection=OnlyAnnotations` to select one kind. The result carries typed
+parent items, note and annotation records, and fulltext content with object
+and cache versions. The parent `Item` retains its raw record; unlike the CLI,
+the SDK does not redact fields already present in that response.
+
+The [independent Native example](examples/groups/reading/main.mbt) follows a
+highlight back through instance, group, parent and attachment, then prepares
+an escaped child-note draft against the bibliographic parent key. `read` never
+submits such a draft. For an explicit write, call the existing `Items::create`
+with authorization (or use `note create`); get the created key from the receipt
+and read it with `Notes::get` (or `note get`) in the same library. Verify the
+instance, returned key, parent and body before treating the note as confirmed.
+The [isolated write/read-back test](tests/auth.mbtx) uses a credential substitute.
+
+From the repository root, build and run the synthetic reading checks without a
+desktop library. Build both release targets before running `tests/read.mbtx`;
+the independent workspace resolves its own dependencies on the first build.
+
+```sh
+moon build --target native --release
+(cd examples/groups && moon build --target native --release --deny-warn ./reading)
+(cd examples/groups && moon test --target native --deny-warn .)
+moon test tests/read.mbtx --deny-warn
+```
+
 ## Search across pages
 
 ```sh

@@ -244,9 +244,21 @@ pub async fn Fulltext::get(
   guard item.data is Attachment else {
     raise diagnostic(InputError, operation~, status=200, item_key=key)
   }
-  let client = self.library.client
+  self.library.read_attachment_fulltext(item, offset, length)
+}
+
+///|
+async fn Library::read_attachment_fulltext(
+  self : Library,
+  item : Item,
+  offset : Int32,
+  length : Int32?,
+) -> FulltextResult {
+  let operation = FULLTEXT_GET
+  let key = item.key
+  let client = self.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
-  let library = item.library
+  let library = self.target_id()
   let reply = client.read({
     url: client.url + library.api_path() + "/items/" + key.0 + "/fulltext",
     operation,

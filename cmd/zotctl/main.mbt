@@ -56,6 +56,7 @@ fn command() -> @clap.Command {
   .subcommand(annotation_command())
   .subcommand(attachment_command())
   .subcommand(fulltext_command())
+  .subcommand(read_command())
   .subcommand(parent_open_command())
   .subcommand(
     @clap.Command::new("schema")
@@ -502,6 +503,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     Some(("attachment", options)) => run_attachment(options)
     Some(("fulltext", options)) =>
       run_fulltext_get(options.subcommand().unwrap().1)
+    Some(("read", options)) => run_read(options)
     Some(("open", options)) => run_parent_open(options)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {

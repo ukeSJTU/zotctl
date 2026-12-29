@@ -1,0 +1,5 @@
+import {
+  "ukeSJTU/zotctl" @sdk,
+}
+
+supported_targets = "+native"

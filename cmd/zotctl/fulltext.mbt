@@ -75,28 +75,7 @@ async fn print_fulltext_json(
   library : String,
 ) -> Unit {
   let doc : Json = {
-    "data": {
-      "content": text.content,
-      "indexed_pages": text.indexed_pages
-      .map(fulltext_int_json)
-      .unwrap_or(Json::null()),
-      "total_pages": text.total_pages
-      .map(fulltext_int_json)
-      .unwrap_or(Json::null()),
-      "indexed_chars": text.indexed_chars
-      .map(fulltext_int_json)
-      .unwrap_or(Json::null()),
-      "total_chars": text.total_chars
-      .map(fulltext_int_json)
-      .unwrap_or(Json::null()),
-      "total_scalars": text.total_scalars,
-      "offset": text.offset,
-      "length": text.length,
-      "next_offset": match text.next_offset {
-        Some(offset) => Json::number(offset.to_double())
-        None => Json::null()
-      },
-    },
+    "data": Json::object(fulltext_fields(text)),
     "meta": {
       "schema_version": 1,
       "library": library,
@@ -110,6 +89,42 @@ async fn print_fulltext_json(
 }
 
 ///|
+fn fulltext_fields(text : @sdk.FulltextContent) -> Map[String, Json] {
+  {
+    "content": Json::string(text.content),
+    "indexed_pages": text.indexed_pages
+    .map(fulltext_int_json)
+    .unwrap_or(Json::null()),
+    "total_pages": text.total_pages
+    .map(fulltext_int_json)
+    .unwrap_or(Json::null()),
+    "indexed_chars": text.indexed_chars
+    .map(fulltext_int_json)
+    .unwrap_or(Json::null()),
+    "total_chars": text.total_chars
+    .map(fulltext_int_json)
+    .unwrap_or(Json::null()),
+    "total_scalars": Json::number(text.total_scalars.to_double()),
+    "offset": Json::number(text.offset.to_double()),
+    "length": Json::number(text.length.to_double()),
+    "next_offset": match text.next_offset {
+      Some(offset) => Json::number(offset.to_double())
+      None => Json::null()
+    },
+  }
+}
+
+///|
+fn fulltext_statistics(text : @sdk.FulltextContent) -> Array[(String, Int64?)] {
+  [
+    ("Indexed pages", text.indexed_pages),
+    ("Total pages", text.total_pages),
+    ("Indexed characters", text.indexed_chars),
+    ("Total characters", text.total_chars),
+  ]
+}
+
+///|
 async fn print_fulltext_text(
   text : @sdk.FulltextContent,
   library : String,
@@ -118,13 +133,7 @@ async fn print_fulltext_text(
   out.write_string(
     "Library: \{library}\nKey: \{text.key.0}\nObject version: \{text.object_version.0}\nFulltext version: \{text.fulltext_version.0}\n",
   )
-  for
-    (label, value) in [
-      ("Indexed pages", text.indexed_pages),
-      ("Total pages", text.total_pages),
-      ("Indexed characters", text.indexed_chars),
-      ("Total characters", text.total_chars),
-    ] {
+  for (label, value) in fulltext_statistics(text) {
     let value = value.map(n => n.to_string()).unwrap_or("-")
     out.write_string("\{label}: \{value}\n")
   }

@@ -1,0 +1,1428 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/env",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+const CLI = "../_build/native/release/build/cmd/zotctl/zotctl.exe"
+
+///|
+async test "read help describes opt-in fulltext and works offline" {
+  let home = @fs.tmpdir(prefix="zotctl-read-help-")
+  defer @fs.remove(home, recursive=true)
+  let result = @process.Cmd(
+    CLI,
+    ["--config", home + "/missing.toml", "read", "--help"],
+    accepted_exit_code=_ => true,
+  ).run(stdin=Empty, stdout=Collect, stderr=Collect)
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_text(), "")
+  assert_true(result.stdout_text().contains("--fulltext"))
+  assert_true(result.stdout_text().contains("--only"))
+  assert_false(result.stdout_text().contains("--refs"))
+}
+
+///|
+async test "read only abstract returns a group parent without requesting children or exposing raw fields" {
+  let item = record(
+    "PPPP2345",
+    "\"itemType\":\"book\",\"title\":\"Example\",\"abstractNote\":\"An abstract\",\"url\":\"http://127.0.0.1:1/private\"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "abstract", "--json"],
+    [(200, "1", "", item)],
+    config_library="group:7",
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(result.stderr_text(), "")
+  assert_eq(paths, ["/api/", "/api/groups/7/items/PPPP2345"])
+  let body = result.stdout_text()
+  assert_false(body.contains("RAW_SENTINEL"))
+  assert_false(body.contains("/private"))
+  assert_true(
+    @json.parse(body)
+    is {
+      "data": [
+        {
+          "index": 0,
+          "key": "PPPP2345",
+          "status": "success",
+          "parent": { "key": "PPPP2345", "version": 1, .. },
+          "abstract": "An abstract",
+          ..
+        },
+      ],
+      "meta": {
+        "library": "group:7",
+        "server_id": "reading-fixture",
+        "schema_version": 1,
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async fn reading_cli(
+  args : Array[String],
+  pages : Array[(Int32, String, String, String)],
+  config_library? : String,
+  missing_instance_at? : Int32,
+  changed_instance_at? : Int32,
+  discovery_status~ : Int32 = 200,
+  executable~ : String = CLI,
+) -> (@process.ProcessResult, Array[String]) {
+  let home = @fs.tmpdir(prefix="zotctl-reading-home-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": "",
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  if config_library is Some(library) {
+    @fs.mkdir(home + "/zotctl")
+    @fs.write_text(
+      home + "/zotctl/config.toml",
+      "library = \"\{library}\"\nlimit = 1\n",
+    )
+  }
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "reading-fixture",
+          "Content-Type": "text/plain; charset=utf-8",
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(discovery_status, "Fixture", extra_headers=headers)
+        } else {
+          assert_eq(
+            req.headers.get("Zotero-Server-ID"),
+            Some("reading-fixture"),
+          )
+          if pages.get(paths.length() - 2)
+            is Some((status, version, total, body)) {
+            let response_index = paths.length() - 2
+            if missing_instance_at == Some(response_index) {
+              headers.remove("Zotero-Server-ID")
+            } else if changed_instance_at == Some(response_index) {
+              headers["Zotero-Server-ID"] = "replaced-fixture"
+            }
+            headers["Last-Modified-Version"] = version
+            headers["Total-Results"] = total
+            conn.send_response(status, "Fixture", extra_headers=headers)
+            conn.text.write(body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      @process.Cmd(
+        executable,
+        [..args, "--base-url", "http://\{server.local_addr()}/api/"],
+        accepted_exit_code=_ => true,
+        inherit_env=false,
+        extra_env=env,
+      ).run(stdin=Empty, stdout=Collect, stderr=Collect),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+fn record(key : String, fields : String, group~ : Bool = false) -> String {
+  let library = if group {
+    "\"type\":\"group\",\"id\":7"
+  } else {
+    "\"type\":\"user\",\"id\":0"
+  }
+  let row =
+    $|{"key":"\{key}","version":1,"library":{\{library}},"data":{\{fields}},"meta":{"private":"RAW_SENTINEL"}}
+  row
+}
+
+///|
+async test "read preserves original indices and reports invalid keys without echo while deduplicating valid keys" {
+  let first = record("AAAA2345", "\"itemType\":\"book\"")
+  let last = record("BBBB2345", "\"itemType\":\"book\"")
+  let (result, paths) = reading_cli(
+    [
+      "read", "AAAA2345", "INVALID_SENTINEL", "AAAA2345", "BBBB2345", "--only", "abstract",
+      "--json",
+    ],
+    [(200, "1", "", first), (200, "1", "", last)],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/AAAA2345", "/api/users/0/items/BBBB2345",
+  ])
+  assert_false(
+    (result.stdout_text() + result.stderr_text()).contains("INVALID_SENTINEL"),
+  )
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        { "index": 0, "key": "AAAA2345", "status": "success", .. },
+        {
+          "index": 1,
+          "key"? : None,
+          "status": "failed",
+          "error": { "code": "INVALID_INPUT", .. },
+          ..
+        },
+        { "index": 3, "key": "BBBB2345", "status": "success", .. },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read with no valid keys fails locally without any HTTP or input echo" {
+  let (result, paths) = reading_cli(["read", "INVALID_SENTINEL", "--json"], [])
+  assert_eq(result.exit_code, 2)
+  assert_eq(paths, [])
+  assert_eq(result.stdout_text(), "")
+  assert_false(result.stderr_text().contains("INVALID_SENTINEL"))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is { "error": { "code": "INVALID_INPUT", .. }, .. },
+  )
+}
+
+///|
+async test "read rejects only with fulltext before HTTP" {
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "--only", "abstract", "--fulltext", "--json"],
+    [],
+  )
+  assert_eq(result.exit_code, 2)
+  assert_eq(paths, [])
+  assert_eq(result.stdout_text(), "")
+  assert_true(
+    @json.parse(result.stderr_text())
+    is { "error": { "code": "INVALID_INPUT", .. }, .. },
+  )
+}
+
+///|
+async test "read reports a missing parent without losing the next abstract" {
+  let second = record(
+    "BBBB2345", "\"itemType\":\"book\",\"abstractNote\":\"second\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--only", "abstract", "--json"],
+    [(404, "", "", "PRIVATE_SERVICE_BODY"), (200, "1", "", second)],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/AAAA2345", "/api/users/0/items/BBBB2345",
+  ])
+  assert_false(
+    (result.stdout_text() + result.stderr_text()).contains(
+      "PRIVATE_SERVICE_BODY",
+    ),
+  )
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "AAAA2345",
+          "status": "failed",
+          "error": {
+            "code": "ITEM_NOT_FOUND",
+            "http_status": 404,
+            "stage": "parent",
+            ..
+          },
+          ..
+        },
+        { "key": "BBBB2345", "status": "success", "abstract": "second", .. },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read stops after a parent instance conflict and skips unstarted inputs" {
+  let first = record("AAAA2345", "\"itemType\":\"book\"")
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "CCCC2345", "--only", "abstract", "--json"],
+    [(200, "1", "", first), (412, "", "", "PRIVATE_CONFLICT")],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/AAAA2345", "/api/users/0/items/BBBB2345",
+  ])
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        { "key": "AAAA2345", "status": "success", .. },
+        {
+          "key": "BBBB2345",
+          "status": "failed",
+          "error": { "code": "INSTANCE_CHANGED", "http_status": 412, .. },
+          ..
+        },
+        {
+          "key": "CCCC2345",
+          "status": "skipped",
+          "error": { "code": "INSTANCE_CHANGED", .. },
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read only notes preserves raw linked HTML without accessing the link or emitting other materials" {
+  let parent = record(
+    "PPPP2345", "\"itemType\":\"book\",\"abstractNote\":\"UNSELECTED_ABSTRACT\"",
+  )
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"<a href='http://127.0.0.1:1/private'>raw</a>\"",
+  )
+  let attachment = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"path\":\"PRIVATE_PATH\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "notes", "--json"],
+    [(200, "1", "", parent), (200, "7", "2", "[\{note},\{attachment}]")],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/PPPP2345", "/api/users/0/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+  ])
+  let body = result.stdout_text()
+  assert_false(body.contains("UNSELECTED_ABSTRACT"))
+  assert_false(body.contains("PRIVATE_PATH"))
+  assert_true(
+    @json.parse(body)
+    is {
+      "data": [
+        {
+          "status": "success",
+          "attachments"? : None,
+          "abstract"? : None,
+          "notes": [
+            {
+              "key": "NATA2345",
+              "version": 1,
+              "parent_key": "PPPP2345",
+              "note": "<a href='http://127.0.0.1:1/private'>raw</a>",
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read only attachments follows child pagination without annotations, note bodies or file addresses" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"PRIVATE_NOTE\"",
+  )
+  let attachment = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"path\":\"PRIVATE_PATH\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "attachments", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "7", "2", "[\{note}]"),
+      (200, "7", "2", "[\{attachment}]"),
+    ],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/PPPP2345", "/api/users/0/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+    "/api/users/0/items/PPPP2345/children?start=1&limit=1&sort=dateModified&direction=desc",
+  ])
+  let body = result.stdout_text()
+  assert_false(body.contains("PRIVATE_NOTE"))
+  assert_false(body.contains("PRIVATE_PATH"))
+  assert_true(
+    @json.parse(body)
+    is {
+      "data": [
+        {
+          "status": "success",
+          "notes"? : None,
+          "abstract"? : None,
+          "attachments": [
+            {
+              "key": "ATTA2345",
+              "version": 1,
+              "parent_key": "PPPP2345",
+              "annotations"? : None,
+              "fulltext"? : None,
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read excludes a child claimed by both parents and preserves their other attachments" {
+  let first = record("AAAA2345", "\"itemType\":\"book\"")
+  let second = record("BBBB2345", "\"itemType\":\"book\"")
+  let first_claim = record(
+    "DUPL2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+  )
+  let second_claim = record(
+    "DUPL2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"",
+  )
+  let kept = record(
+    "KEEP2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+  )
+  let (result, _) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--only", "attachments", "--json"],
+    [
+      (200, "1", "", first),
+      (200, "2", "2", "[\{first_claim},\{kept}]"),
+      (200, "1", "", second),
+      (200, "2", "1", "[\{second_claim}]"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "AAAA2345",
+          "status": "partial",
+          "error": { "code": "SOURCE_CONFLICT", "key": "DUPL2345", .. },
+          "attachments": [{ "key": "KEEP2345", .. }],
+          ..
+        },
+        {
+          "key": "BBBB2345",
+          "status": "partial",
+          "error": { "code": "SOURCE_CONFLICT", "key": "DUPL2345", .. },
+          "attachments": [],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read defaults to two articles with one shared annotation scan and per-attachment provenance" {
+  let first = record(
+    "AAAA2345", "\"itemType\":\"book\",\"abstractNote\":\"first\"",
+  )
+  let second = record(
+    "BBBB2345", "\"itemType\":\"book\",\"abstractNote\":\"second\"",
+  )
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"BBBB2345\",\"note\":\"<p>second note</p>\"",
+  )
+  let a = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\",\"title\":\"same.pdf\",\"contentType\":\"application/pdf\"",
+  )
+  let b = record(
+    "ATTB2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\",\"title\":\"same.pdf\",\"contentType\":\"application/pdf\"",
+  )
+  let ann_a = record(
+    "ANNA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"futureKind\",\"annotationPosition\":\"opaque position\",\"annotationText\":\"first quote\"",
+  )
+  let ann_b = record(
+    "ANNB2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTB2345\",\"annotationType\":\"highlight\",\"annotationPageLabel\":\"ix\"",
+  )
+  let foreign = record(
+    "ANNC2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTC2345\",\"annotationText\":\"FOREIGN_MATERIAL\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--json"],
+    [
+      (200, "1", "", first),
+      (200, "7", "2", "[\{a},\{b}]"),
+      (200, "1", "", second),
+      (200, "7", "1", "[\{note}]"),
+      (200, "8", "3", "[\{ann_b}]"),
+      (200, "8", "3", "[\{foreign},\{ann_a}]"),
+    ],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths.length(), 7)
+  assert_eq(
+    paths[5:],
+    [
+      "/api/users/0/items?start=0&limit=100&sort=dateModified&direction=desc&itemType=annotation",
+      "/api/users/0/items?start=1&limit=2&sort=dateModified&direction=desc&itemType=annotation",
+    ][:],
+  )
+  let body = result.stdout_text()
+  assert_false(body.contains("FOREIGN_MATERIAL"))
+  assert_true(
+    @json.parse(body)
+    is {
+      "data": [
+        {
+          "status": "success",
+          "abstract": "first",
+          "notes": [],
+          "attachments": [
+            {
+              "key": "ATTA2345",
+              "parent_key": "AAAA2345",
+              "version": 1,
+              "fulltext"? : None,
+              "annotations": [
+                {
+                  "key": "ANNA2345",
+                  "version": 1,
+                  "parent_key": "ATTA2345",
+                  "annotation_type": "futureKind",
+                  "annotation_position": "opaque position",
+                  "annotation_page_label": Null,
+                  ..
+                },
+              ],
+              ..
+            },
+            {
+              "key": "ATTB2345",
+              "annotations": [
+                {
+                  "key": "ANNB2345",
+                  "parent_key": "ATTB2345",
+                  "annotation_page_label": "ix",
+                  ..
+                },
+              ],
+              ..
+            },
+          ],
+          ..
+        },
+        {
+          "status": "success",
+          "abstract": "second",
+          "attachments": [],
+          "notes": [{ "key": "NATA2345", "parent_key": "BBBB2345", .. }],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read only annotations retains minimal group attachment source and explicitly empty annotations" {
+  let parent = record(
+    "PPPP2345",
+    "\"itemType\":\"book\",\"abstractNote\":\"UNSELECTED\"",
+    group=true,
+  )
+  let file = record(
+    "FILE2345",
+    "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"url\":\"PRIVATE_URL\"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    [
+      "read", "PPPP2345", "--only", "annotations", "--library", "group:7", "--json",
+    ],
+    [
+      (200, "1", "", parent),
+      (200, "3", "1", "[\{file}]"),
+      (200, "3", "0", "[]"),
+    ],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths.length(), 4)
+  assert_true(paths[3].has_prefix("/api/groups/7/items?"))
+  assert_false(result.stdout_text().contains("PRIVATE_URL"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "success",
+          "abstract"? : None,
+          "notes"? : None,
+          "attachments": [
+            {
+              "key": "FILE2345",
+              "parent_key": "PPPP2345",
+              "library": "group:7",
+              "annotations": [],
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read only fulltext reads the validated child cache with its original partial index statistics" {
+  let parent = record(
+    "PPPP2345", "\"itemType\":\"book\",\"abstractNote\":\"UNSELECTED\"",
+  )
+  let pdf = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"contentType\":\"application/pdf\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "fulltext", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "1", "[\{pdf}]"),
+      (
+        200, "9", "", "{\"content\":\"first 📖 page\",\"indexedPages\":1,\"totalPages\":3}",
+      ),
+    ],
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths.length(), 4)
+  assert_eq(paths[3], "/api/users/0/items/FILE2345/fulltext")
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "success",
+          "abstract"? : None,
+          "notes"? : None,
+          "attachments": [
+            {
+              "key": "FILE2345",
+              "annotations"? : None,
+              "fulltext": {
+                "content": "first 📖 page",
+                "fulltext_version": 9,
+                "object_version": 1,
+                "indexed_pages": 1,
+                "total_pages": 3,
+                ..
+              },
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read fulltext augments defaults and keeps sibling cache, annotation and note on a confirmed cache miss" {
+  let parent = record(
+    "PPPP2345", "\"itemType\":\"book\",\"abstractNote\":\"abstract\"",
+  )
+  let a = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"linkMode\":\"imported_file\",\"contentType\":\"application/pdf\"",
+  )
+  let b = record(
+    "ATTB2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"note\"",
+  )
+  let ann = record(
+    "ANNA2345", "\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"annotationType\":\"highlight\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--fulltext", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "3", "[\{a},\{b},\{note}]"),
+      (200, "5", "1", "[\{ann}]"),
+      (404, "", "", "PRIVATE_CACHE_ERROR"),
+      (200, "9", "", "{\"content\":\"sibling\"}"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(
+    paths[4:],
+    [
+      "/api/users/0/items/ATTA2345/fulltext", "/api/users/0/items/ATTB2345/fulltext",
+    ][:],
+  )
+  assert_false(
+    (result.stdout_text() + result.stderr_text()).contains(
+      "PRIVATE_CACHE_ERROR",
+    ),
+  )
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "abstract": "abstract",
+          "notes": [{ "note": "note", .. }],
+          "error": {
+            "code": "FULLTEXT_UNAVAILABLE",
+            "key": "ATTA2345",
+            "stage": "fulltext",
+            "http_status": 404,
+            "reason": "CACHE_MISS",
+            ..
+          },
+          "attachments": [
+            {
+              "key": "ATTA2345",
+              "annotations": [{ "key": "ANNA2345", .. }],
+              "fulltext"? : None,
+              ..
+            },
+            {
+              "key": "ATTB2345",
+              "annotations": [],
+              "fulltext": { "content": "sibling", .. },
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read discards annotation first page on a later 412, retains complete rows and stops before fulltext" {
+  let first = record(
+    "AAAA2345", "\"itemType\":\"book\",\"abstractNote\":\"first\"",
+  )
+  let second = record(
+    "BBBB2345", "\"itemType\":\"book\",\"abstractNote\":\"second\"",
+  )
+  let file = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+  )
+  let ann = record(
+    "ANNA2345", "\"itemType\":\"annotation\",\"parentItem\":\"FILE2345\",\"annotationType\":\"highlight\",\"annotationText\":\"FIRST_PAGE_PRIVATE\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--fulltext", "--json"],
+    [
+      (200, "1", "", first),
+      (200, "5", "1", "[\{file}]"),
+      (200, "1", "", second),
+      (200, "5", "0", "[]"),
+      (200, "5", "2", "[\{ann}]"),
+      (412, "", "", "conflict"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 7)
+  assert_true(paths[6].contains("start=1&limit=1"))
+  assert_false(result.stdout_text().contains("FIRST_PAGE_PRIVATE"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "abstract": "first",
+          "error": {
+            "code": "INSTANCE_CHANGED",
+            "stage": "annotations",
+            "http_status": 412,
+            ..
+          },
+          "attachments": [
+            { "key": "FILE2345", "annotations"? : None, "fulltext"? : None, .. },
+          ],
+          ..
+        },
+        { "status": "success", "abstract": "second", "attachments": [], .. },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read discards incomplete direct child pages without dropping the checked parent or next entry" {
+  let first = record(
+    "AAAA2345", "\"itemType\":\"book\",\"abstractNote\":\"first\"",
+  )
+  let second = record("BBBB2345", "\"itemType\":\"book\"")
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"AAAA2345\",\"note\":\"INCOMPLETE_NOTE\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--json"],
+    [
+      (200, "1", "", first),
+      (200, "5", "2", "[\{note}]"),
+      (500, "", "", "PRIVATE_FAILURE"),
+      (200, "1", "", second),
+      (200, "5", "0", "[]"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 6)
+  assert_false(
+    (result.stdout_text() + result.stderr_text()).contains("INCOMPLETE_NOTE"),
+  )
+  assert_false(
+    (result.stdout_text() + result.stderr_text()).contains("PRIVATE_FAILURE"),
+  )
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "abstract": "first",
+          "parent": { "key": "AAAA2345", .. },
+          "notes"? : None,
+          "error": {
+            "code": "HTTP_ERROR",
+            "stage": "children",
+            "http_status": 500,
+            ..
+          },
+          ..
+        },
+        { "status": "success", "notes": [], "attachments": [], .. },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read rejects unknown only values as an input error before contacting Zotero" {
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "--only", "pdf", "--json"],
+    [],
+  )
+  assert_eq(result.exit_code, 2)
+  assert_eq(paths, [])
+  assert_eq(result.stdout_text(), "")
+  assert_true(
+    @json.parse(result.stderr_text())
+    is { "error": { "code": "INVALID_INPUT", .. }, .. },
+  )
+}
+
+///|
+async test "read human output shows source and missing attachments with safe terminal text and stderr diagnostics" {
+  let parent = record(
+    "PPPP2345", "\"itemType\":\"book\",\"abstractNote\":\"safe\\u001b[2Jtext\"",
+  )
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"<p>body\\u009b2J</p>\"",
+  )
+  let (result, _) = reading_cli(["read", "PPPP2345", "INVALID_SENTINEL"], [
+    (200, "1", "", parent),
+    (200, "4", "1", "[\{note}]"),
+  ])
+  assert_eq(result.exit_code, 5)
+  let out = result.stdout_text()
+  assert_true(out.contains("Library: personal"))
+  assert_true(out.contains("Instance: reading-fixture"))
+  assert_true(out.contains("PPPP2345"))
+  assert_true(out.contains("No attachments"))
+  assert_true(out.contains("NATA2345"))
+  assert_true(out.contains("<p>body"))
+  assert_false(out.contains("\u001b"))
+  assert_false(out.contains("\u009b"))
+  assert_false(out.contains("INVALID_INPUT"))
+  assert_true(result.stderr_text().contains("INVALID_INPUT"))
+  assert_false(result.stderr_text().contains("INVALID_SENTINEL"))
+}
+
+///|
+async test "read does not classify a cache 404 without instance evidence as a cache miss" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let file = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\"linkMode\":\"imported_file\",\"contentType\":\"application/pdf\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "fulltext", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "1", "[\{file}]"),
+      (404, "", "", "private"),
+    ],
+    missing_instance_at=2,
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 4)
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "error": {
+            "code": "INVALID_RESPONSE",
+            "stage": "fulltext",
+            "http_status": 404,
+            ..
+          },
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read JSON lists every attachment failure with its own source and status" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let a = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let b = record(
+    "ATTB2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let (result, _) = reading_cli(
+    ["read", "PPPP2345", "--only", "fulltext", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "2", "[\{a},\{b}]"),
+      (404, "", "", "first"),
+      (500, "", "", "second"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "errors": [
+            {
+              "key": "ATTA2345",
+              "code": "FULLTEXT_UNAVAILABLE",
+              "http_status": 404,
+              ..
+            },
+            { "key": "ATTB2345", "code": "HTTP_ERROR", "http_status": 500, .. },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+const EXAMPLE = "../examples/groups/_build/native/release/build/example/groups/reading/reading.exe"
+
+///|
+async test "independent reading SDK consumer derives a safe child-note draft from annotation provenance" {
+  let parent = record(
+    "PPPP2345",
+    "\"itemType\":\"book\",\"abstractNote\":\"group abstract\"",
+    group=true,
+  )
+  let file = record(
+    "FILE2345",
+    "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+    group=true,
+  )
+  let ann = record(
+    "ANNA2345",
+    "\"itemType\":\"annotation\",\"parentItem\":\"FILE2345\",\"annotationType\":\"highlight\",\"annotationText\":\"A & B\"",
+    group=true,
+  )
+  let (result, paths) = reading_cli(
+    ["7", "PPPP2345", "PPPP2345"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "1", "[\{file}]"),
+      (200, "5", "1", "[\{ann}]"),
+    ],
+    executable=EXAMPLE,
+  )
+  assert_eq(result.exit_code, 0)
+  assert_eq(paths.length(), 4)
+  assert_true(paths[1:].iter().all(path => path.has_prefix("/api/groups/7/")))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is [
+      {
+        "index": 0,
+        "instance": "reading-fixture",
+        "group": 7,
+        "parent": "PPPP2345",
+        "attachment": "FILE2345",
+        "annotation": "ANNA2345",
+        "draft": {
+          "itemType": "note",
+          "parentItem": "PPPP2345",
+          "note": "<p>A &amp; B</p>",
+          ..
+        },
+        ..
+      },
+    ],
+  )
+}
+
+///|
+async test "independent reading SDK rejects an empty batch before discovery" {
+  let (result, paths) = reading_cli(["7"], [], executable=EXAMPLE)
+  assert_eq(result.exit_code, 2)
+  assert_eq(paths, [])
+  assert_eq(result.stdout_text(), "")
+  assert_eq(result.stderr_text(), "Reading requires at least one item key\n")
+}
+
+///|
+async test "read keeps good notes when another verified child has an invalid note body" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let bad = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":6",
+  )
+  let good = record(
+    "NATB2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"valid\"",
+  )
+  let (result, _) = reading_cli(
+    ["read", "PPPP2345", "--only", "notes", "--json"],
+    [(200, "1", "", parent), (200, "5", "2", "[\{bad},\{good}]")],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "error": {
+            "key": "NATA2345",
+            "stage": "children",
+            "code": "INVALID_RESPONSE",
+            ..
+          },
+          "notes": [{ "key": "NATB2345", "note": "valid", .. }],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read rejects contradictory raw personal IDs across checked parents" {
+  let a = record("AAAA2345", "\"itemType\":\"book\",\"abstractNote\":\"keep\"").replace(
+    old="\"id\":0",
+    new="\"id\":9007199254740992",
+  )
+  let b = record(
+    "BBBB2345", "\"itemType\":\"book\",\"abstractNote\":\"WRONG_LIBRARY\"",
+  ).replace(old="\"id\":0", new="\"id\":9007199254740993")
+  let (result, _) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--only", "abstract", "--json"],
+    [(200, "1", "", a), (200, "1", "", b)],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_false(result.stdout_text().contains("WRONG_LIBRARY"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        { "key": "AAAA2345", "status": "success", "abstract": "keep", .. },
+        {
+          "key": "BBBB2345",
+          "status": "failed",
+          "parent"? : None,
+          "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. },
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read respects each selected library for the same key and rejects a response from another library" {
+  let personal = record(
+    "PPPP2345", "\"itemType\":\"book\",\"abstractNote\":\"personal material\"",
+  )
+  let group = record(
+    "PPPP2345",
+    "\"itemType\":\"book\",\"abstractNote\":\"group material\"",
+    group=true,
+  )
+  let args = ["read", "PPPP2345", "--only", "abstract", "--json"]
+  let (personal_result, personal_paths) = reading_cli(
+    [..args, "--library", "personal"],
+    [(200, "1", "", personal)],
+    config_library="group:7",
+  )
+  let (group_result, group_paths) = reading_cli(
+    args,
+    [(200, "1", "", group)],
+    config_library="group:7",
+  )
+  let (wrong_result, _) = reading_cli(
+    args,
+    [(200, "1", "", personal)],
+    config_library="group:7",
+  )
+  assert_eq(personal_result.exit_code, 0)
+  assert_eq(group_result.exit_code, 0)
+  assert_eq(wrong_result.exit_code, 5)
+  assert_eq(personal_paths, ["/api/", "/api/users/0/items/PPPP2345"])
+  assert_eq(group_paths, ["/api/", "/api/groups/7/items/PPPP2345"])
+  assert_true(
+    @json.parse(personal_result.stdout_text())
+    is { "data": [{ "abstract": "personal material", .. }], .. },
+  )
+  assert_true(
+    @json.parse(group_result.stdout_text())
+    is { "data": [{ "abstract": "group material", .. }], .. },
+  )
+  assert_false(wrong_result.stdout_text().contains("personal material"))
+}
+
+///|
+async test "read discovery rejection is a whole invocation error with no material output" {
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--json"],
+    [],
+    discovery_status=401,
+  )
+  assert_eq(result.exit_code, 3)
+  assert_eq(paths, ["/api/"])
+  assert_eq(result.stdout_text(), "")
+  assert_true(
+    @json.parse(result.stderr_text())
+    is { "error": { "code": "AUTH_REQUIRED", "http_status": 401, .. }, .. },
+  )
+}
+
+///|
+async test "read does not request fulltext for an attachment removed by cross-parent ownership checks" {
+  let a = record("AAAA2345", "\"itemType\":\"book\"")
+  let b = record("BBBB2345", "\"itemType\":\"book\"")
+  let a_claim = record(
+    "DUPL2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+  )
+  let b_claim = record(
+    "DUPL2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"",
+  )
+  let kept = record(
+    "KEEP2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--only", "fulltext", "--json"],
+    [
+      (200, "1", "", a),
+      (200, "5", "1", "[\{a_claim}]"),
+      (200, "1", "", b),
+      (200, "5", "2", "[\{kept},\{b_claim}]"),
+      (200, "9", "", "{\"content\":\"verified cache\"}"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 6)
+  assert_eq(paths[5], "/api/users/0/items/KEEP2345/fulltext")
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        { "status": "partial", "attachments": [], .. },
+        {
+          "status": "partial",
+          "attachments": [
+            {
+              "key": "KEEP2345",
+              "fulltext": { "content": "verified cache", .. },
+              ..
+            },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read rejects repeated only options before any request" {
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "--only", "notes", "--only", "abstract"],
+    [],
+  )
+  assert_eq(result.exit_code, 2)
+  assert_eq(paths, [])
+  assert_eq(result.stdout_text(), "")
+}
+
+///|
+async test "read rejects a later children page with a different raw personal library ID" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let a = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"FIRST_PAGE_NOTE\"",
+  )
+  let b = record(
+    "NATB2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":\"WRONG_ID_NOTE\"",
+  ).replace(old="\"id\":0", new="\"id\":7")
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "notes", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "5", "2", "[\{a}]"),
+      (200, "5", "2", "[\{b}]"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 4)
+  assert_false(result.stdout_text().contains("_NOTE"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "notes"? : None,
+          "error": { "code": "INVALID_RESPONSE", "stage": "children", .. },
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read retains verified fulltext and stops on a different cache response instance" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let a = record(
+    "ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let b = record(
+    "ATTB2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let c = record(
+    "ATTC2345", "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "PPPP2345", "--only", "fulltext", "--json"],
+    [
+      (200, "1", "", parent),
+      (200, "4", "3", "[\{a},\{b},\{c}]"),
+      (200, "7", "", "{\"content\":\"verified\"}"),
+      (200, "7", "", "{\"content\":\"WRONG_INSTANCE\"}"),
+    ],
+    changed_instance_at=3,
+  )
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths.length(), 5)
+  assert_eq(paths[4], "/api/users/0/items/ATTB2345/fulltext")
+  assert_false(result.stdout_text().contains("WRONG_INSTANCE"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "status": "partial",
+          "attachments": [
+            { "key": "ATTA2345", "fulltext": { "content": "verified", .. }, .. },
+            { "key": "ATTB2345", "fulltext"? : None, .. },
+            { "key": "ATTC2345", "fulltext"? : None, .. },
+          ],
+          "errors": [
+            { "code": "INSTANCE_CHANGED", "key": "ATTB2345", .. },
+            { "code": "INSTANCE_CHANGED", "key": "ATTC2345", .. },
+          ],
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read reports a nonbibliographic key as failed without scanning children" {
+  let item = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"title\":\"UNTRUSTED_FILE\"",
+  )
+  let (result, paths) = reading_cli(["read", "FILE2345", "--json"], [
+    (200, "1", "", item),
+  ])
+  assert_eq(result.exit_code, 5)
+  assert_eq(paths, ["/api/", "/api/users/0/items/FILE2345"])
+  assert_false(result.stdout_text().contains("UNTRUSTED_FILE"))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "FILE2345",
+          "status": "failed",
+          "parent"? : None,
+          "error": { "stage": "parent", "http_status": 200, .. },
+          ..
+        },
+      ],
+      ..
+    },
+  )
+}
+
+///|
+async test "read human output reports confirmed empty attachments even when a note failed" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"")
+  let note = record(
+    "NATA2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\",\"note\":6",
+  )
+  let (result, _) = reading_cli(["read", "PPPP2345"], [
+    (200, "1", "", parent),
+    (200, "4", "1", "[\{note}]"),
+  ])
+  assert_eq(result.exit_code, 5)
+  assert_true(result.stdout_text().contains("No attachments\n"))
+  assert_true(result.stderr_text().contains("NATA2345: INVALID_RESPONSE"))
+}
+
+///|
+async test "read human output distinguishes a disputed empty attachment list from confirmed absence" {
+  let a = record("AAAA2345", "\"itemType\":\"book\"")
+  let b = record("BBBB2345", "\"itemType\":\"book\"")
+  let first = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+  )
+  let second = record(
+    "FILE2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"",
+  )
+  let (result, paths) = reading_cli(
+    ["read", "AAAA2345", "BBBB2345", "--only", "attachments"],
+    [
+      (200, "1", "", a),
+      (200, "4", "1", "[\{first}]"),
+      (200, "1", "", b),
+      (200, "4", "1", "[\{second}]"),
+    ],
+  )
+  assert_eq(result.exit_code, 5)
+  assert_true(result.stdout_text().contains("No verified attachments\n"))
+  assert_false(result.stdout_text().contains("No attachments\n"))
+  assert_true(result.stderr_text().contains("FILE2345: SOURCE_CONFLICT"))
+  assert_eq(paths.length(), 5)
+}
+
+///|
+async test "read explains source conflicts for both conflicting identity and ownership" {
+  let a = record("AAAA2345", "\"itemType\":\"book\"")
+  let b = record("BBBB2345", "\"itemType\":\"book\"")
+  for ownership in [false, true] {
+    let key = if ownership { "FILE2345" } else { "AAAA2345" }
+    let a_children = if ownership {
+      let claim = record(
+        key, "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\"",
+      )
+      (200, "4", "1", "[\{claim}]")
+    } else {
+      (200, "4", "0", "[]")
+    }
+    let claim = record(
+      key, "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"",
+    )
+    let (result, paths) = reading_cli(
+      ["read", "AAAA2345", "BBBB2345", "--only", "attachments", "--json"],
+      [
+        (200, "1", "", a),
+        a_children,
+        (200, "1", "", b),
+        (200, "4", "1", "[\{claim}]"),
+      ],
+    )
+    assert_eq(result.exit_code, 5)
+    assert_eq(paths.length(), 5)
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": [
+          _,
+          {
+            "key": "BBBB2345",
+            "status": "partial",
+            "error": {
+              "code": "SOURCE_CONFLICT",
+              "key": String(source),
+              "message": "Child has conflicting identity or ownership",
+              ..
+            },
+            ..
+          },
+        ],
+        ..
+      } &&
+      source == key,
+    )
+  }
+}

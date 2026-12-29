@@ -1,5 +1,6 @@
 import {
   "ukeSJTU/zotctl" @sdk,
+  "ukeSJTU/zotctl/reading",
   "moonbitlang/core/async",
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",

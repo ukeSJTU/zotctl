@@ -1,6 +1,13 @@
 ///|
 fn is_reading_record_operation(operation : String) -> Bool {
-  operation is (GET_NOTE | GET_ANNOTATION | LIST_NOTES | LIST_ANNOTATIONS)
+  operation
+  is (GET_NOTE
+  | GET_ANNOTATION
+  | LIST_NOTES
+  | LIST_ANNOTATIONS
+  | READING_PARENT
+  | READING_CHILDREN
+  | READING_ANNOTATIONS)
 }
 
 ///|

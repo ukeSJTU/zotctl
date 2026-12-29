@@ -236,6 +236,7 @@ pub struct Item {
   data : ItemData
   raw : @json.Json
 }
+pub fn Item::to_note_record(Self) -> NoteRecord raise ClientError
 
 pub enum ItemData {
   Bibliography(BibliographicData)
@@ -282,6 +283,7 @@ pub fn Library::fulltext(Self) -> Fulltext
 pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes
+pub async fn Library::reading_resources(Self) -> ReadingResources
 
 pub enum LibraryEntry {
   Personal
@@ -397,6 +399,16 @@ pub struct Page[T] {
   sources : Map[String, Array[String]]
   // private fields
 }
+
+pub struct ReadingResources {
+  server_id : ServerId
+  library_id : LibraryId
+  // private fields
+}
+pub async fn ReadingResources::annotation_records(Self, Array[Item]) -> Array[AnnotationRecord]
+pub async fn ReadingResources::attachment_fulltext(Self, Item) -> FulltextResult
+pub async fn ReadingResources::children(Self, Item) -> Array[Item]
+pub async fn ReadingResources::parent(Self, ItemKey) -> Item
 
 #derive(Eq, @debug.Debug)
 pub enum Reason {

@@ -1,0 +1,78 @@
+// Generated file, DON'T EDIT IT
+package "ukeSJTU/zotctl/reading"
+
+import {
+  "ukeSJTU/zotctl",
+}
+
+// Values
+pub async fn read(@zotctl.Library, Array[@zotctl.ItemKey], selection? : ReadingSelection) -> ReadingBatch
+
+// Errors
+pub suberror EmptyReadingBatch {
+  EmptyReadingBatch
+}
+
+// Types and methods
+pub struct ReadingAttachment {
+  item : @zotctl.Item
+  annotations : Array[@zotctl.AnnotationRecord]?
+  fulltext : @zotctl.FulltextContent?
+}
+
+pub struct ReadingBatch {
+  library : @zotctl.LibraryId
+  server_id : @zotctl.ServerId
+  entries : Array[ReadingMaterial]
+}
+
+pub struct ReadingFailure {
+  key : @zotctl.ItemKey
+  stage : ReadingStage
+  reason : ReadingFailureReason
+}
+
+pub enum ReadingFailureReason {
+  ResourceFailure(@zotctl.Failure)
+  SourceConflict
+  FulltextUnavailable(@zotctl.FulltextUnavailable)
+}
+
+pub struct ReadingMaterial {
+  index : Int32
+  key : @zotctl.ItemKey
+  status : ReadingStatus
+  parent : @zotctl.Item?
+  abstract_note : String?
+  notes : Array[@zotctl.NoteRecord]?
+  attachments : Array[ReadingAttachment]?
+  failures : Array[ReadingFailure]
+}
+
+pub(all) enum ReadingSelection {
+  Default
+  WithFulltext
+  OnlyAbstract
+  OnlyNotes
+  OnlyAttachments
+  OnlyAnnotations
+  OnlyFulltext
+}
+
+pub enum ReadingStage {
+  Parent
+  Children
+  Annotations
+  Fulltext
+}
+
+pub enum ReadingStatus {
+  Success
+  Partial
+  Failed
+  Skipped
+}
+
+// Type aliases
+
+// Traits
