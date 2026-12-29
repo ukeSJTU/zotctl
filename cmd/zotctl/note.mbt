@@ -400,6 +400,7 @@ async fn print_note_preview(
   description~ : String,
   json~ : Bool,
   escape_bidi~ : Bool = false,
+  escape_json~ : Bool = false,
 ) -> Unit {
   let result : Json = {
     "data": data,
@@ -411,7 +412,11 @@ async fn print_note_preview(
     },
   }
   let output = if json {
-    result.stringify()
+    if escape_json {
+      terminal_json(result, escape_bidi~)
+    } else {
+      result.stringify()
+    }
   } else {
     "Dry run: " + description + " " + terminal_json(result, escape_bidi~)
   }

@@ -176,6 +176,7 @@ async fn run_auth(
   home : String,
   args : Array[String],
   env~ : Map[String, String] = {},
+  input~ : @process.ProcessInput = Empty,
 ) -> @process.ProcessResult {
   for name in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
     env[name] = home
@@ -187,7 +188,7 @@ async fn run_auth(
     inherit_env=false,
     extra_env=fixture_env(env),
     accepted_exit_code=_ => true,
-  ).run(stdout=Collect, stderr=Collect)
+  ).run(stdin=input, stdout=Collect, stderr=Collect)
 }
 
 ///|
@@ -5280,4 +5281,670 @@ async test "schema directories ignore library settings and never touch the crede
     }
     assert_eq(@fs.readdir(home, include_hidden=true), ["schema.toml"])
   }
+}
+
+///|
+fn create_cli_schema() -> (String, String) {
+  let schema =
+    #|{"version":44,"itemTypes":[{"itemType":"journalArticle","fields":[{"field":"title"},{"field":"date"},{"field":"DOI"},{"field":"url"},{"field":"abstractNote"},{"field":"volume"},{"field":"accessDate"},{"field":"extra"}],"creatorTypes":[{"creatorType":"author"}]}]}
+  ("44", schema)
+}
+
+///|
+async fn item_create_cli(
+  run : async (String, String, String, Array[String]) -> Unit,
+  route : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  catalog~ : () -> (String, String) = create_cli_schema,
+) -> Unit {
+  let root = @fs.tmpdir(prefix="zotctl-create-item-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let exe = fixture_build(root, "http://\{fallback.local_addr()}/api/")
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        if req.path is ("/api/" | "/api/schema") {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          let (version, schema) = catalog()
+          conn.send_response(200, "Fixture", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-Server-ID": "A:1",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": version,
+          })
+          if req.path == "/api/schema" {
+            conn.text.write(schema)
+          }
+        } else {
+          route(req, conn)
+        }
+        conn.end_response()
+      })
+    }
+    run(exe, home, "http://\{server.local_addr()}/api/", paths)
+  }
+}
+
+///|
+async test "item create journalArticle command previews without touching credential storage" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let result = run_auth(
+        exe,
+        home,
+        [
+          "item", "create", "--type", "journalArticle", "--title", " Example ", "--set",
+          "volume=12", "--dry-run", "--json", "--base-url", url,
+        ],
+        env={ "FIXTURE_LOAD": "A", "FIXTURE_TERMINALS": "both" },
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_eq(@json.parse(result.stdout_text()), {
+        "data": {
+          "action": "create",
+          "after": {
+            "itemType": "journalArticle",
+            "title": "Example",
+            "volume": "12",
+          },
+        },
+        "meta": {
+          "schema_version": 1,
+          "dry_run": true,
+          "server_id": "A:1",
+          "library": "personal",
+        },
+      })
+      assert_eq(paths.filter(path => path == "/api/schema").length(), 1)
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    },
+    (_, _) => fail("unexpected route in preview"),
+  )
+}
+
+///|
+async test "item create stdin takes one strict UTF-8 data object and rejects mixed modes" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let args = [
+        "item", "create", "--stdin", "--dry-run", "--json", "--base-url", url, "--library",
+        "group:7",
+      ]
+      let input = b"{\"itemType\":\"journalArticle\",\"title\":\"Example\",\"creators\":[{\"creatorType\":\"author\",\"name\":\"Lab\"}]}"
+      let file = home + "/stdin.json"
+      @fs.write_binary(file, input)
+      let valid = run_auth(exe, home, args, input=FromFile(file[:]))
+      assert_eq(valid.exit_code, 0, msg=valid.stderr_text())
+      assert_true(
+        @json.parse(valid.stdout_text())
+        is {
+          "data": { "after": { "creators": [{ "name": "Lab", .. }], .. }, .. },
+          "meta": { "library": "group:7", .. },
+          ..
+        },
+      )
+      paths.clear()
+      for
+        bytes in [
+          b"{\"title\":\"SensitiveMarker\",\"title\":\"Duplicate\"}", b"{} {}", b"[]",
+          b"{\"title\":\"\xff\"}", b"",
+        ] {
+        @fs.write_binary(file, bytes)
+        check_failure(
+          run_auth(exe, home, args, input=FromFile(file[:])),
+          2,
+          "INVALID_INPUT",
+          None,
+        )
+      }
+      @fs.write_binary(file, input)
+      check_failure(
+        run_auth(
+          exe,
+          home,
+          args + ["--title", "SensitiveMarker"],
+          input=FromFile(file[:]),
+        ),
+        2,
+        "INVALID_INPUT",
+        None,
+      )
+      @fs.remove(file)
+      assert_true(paths.is_empty())
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    },
+    (_, _) => fail("unexpected stdin preview route"),
+  )
+}
+
+///|
+async test "item create submits once with an isolated saved grant in either selected library" {
+  let mut posts = 0
+  item_create_cli(
+    (exe, home, url, _) => {
+      for
+        (target, path) in [
+          ("personal", "/api/users/0/items"),
+          ("group:7", "/api/groups/7/items"),
+        ] {
+        let base = ["--base-url", url, "--library", target, "--json"]
+        let result = run_auth(
+          exe,
+          home,
+          [
+            "item", "create", "--type", "journalArticle", "--title", "Example", "--non-interactive",
+            ..base,
+          ],
+          env={ "FIXTURE_LOAD": "A" },
+        )
+        assert_eq(result.exit_code, 0, msg=result.stderr_text())
+        assert_eq(result.stderr_text(), "")
+        assert_eq(@json.parse(result.stdout_text()), {
+          "data": { "key": "ABCD2345", "version": 7 },
+          "meta": {
+            "schema_version": 1,
+            "library": target,
+            "server_id": "A:1",
+            "storage": "restored",
+          },
+        })
+        let read = run_auth(exe, home, ["item", "get", "ABCD2345", ..base])
+        assert_eq(read.exit_code, 0, msg=path + ": " + read.stderr_text())
+        assert_true(
+          @json.parse(read.stdout_text())
+          is { "data": { "data": { "title": "Example", .. }, .. }, .. },
+        )
+      }
+      assert_eq(posts, 2)
+    },
+    (req, conn) => {
+      let path = req.path
+      let group = path.has_prefix("/api/groups/7/items")
+      let target = if group {
+        "/api/groups/7/items"
+      } else {
+        "/api/users/0/items"
+      }
+      let library : Json = if group {
+        { "type": "group", "id": 7 }
+      } else {
+        { "type": "user", "id": 13 }
+      }
+      let data : Json = { "itemType": "journalArticle", "title": "Example" }
+      let record : Json = {
+        "key": "ABCD2345",
+        "version": 7,
+        "library": library,
+        "data": data,
+      }
+      assert_eq(req.headers.get("Zotero-Server-ID"), Some("A:1"))
+      if req.meth is Post {
+        assert_eq(path, target)
+        assert_true(req.headers.get("Zotero-API-Key") is Some(_))
+        assert_true(req.headers.get("Zotero-Write-Token") is Some(_))
+        assert_eq(
+          @json.parse(@utf8.decode(conn.read_all())),
+          Json::array([data]),
+        )
+        posts += 1
+        conn.send_response(200, "Created", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "12",
+        })
+        let report : Json = {
+          "successful": { "0": record },
+          "success": { "0": "ABCD2345" },
+          "failed": {},
+          "unchanged": {},
+        }
+        conn.text.write(report.stringify())
+      } else {
+        assert_eq(path, target + "/ABCD2345")
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        conn.send_response(200, "Item", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        conn.text.write(record.stringify())
+      }
+    },
+  )
+}
+
+///|
+async test "item create field mode keeps repeated tags and collections plus equals inside a field value" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let args = [
+        "item", "create", "--type", "journalArticle", "--title", "Example", "--set",
+        "url=http://example.invalid/?a=b", "--set", "volume=12", "--tag", "alpha",
+        "--tag", "beta", "--collection", "ABCD2345", "--collection", "EFGH2345",
+        "--dry-run", "--json", "--base-url", url,
+      ]
+      let result = run_auth(exe, home, args)
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": {
+            "after": {
+              "url": "http://example.invalid/?a=b",
+              "volume": "12",
+              "tags": [{ "tag": "alpha", .. }, { "tag": "beta", .. }],
+              "collections": ["ABCD2345", "EFGH2345"],
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+      assert_true(
+        paths.contains("/api/users/0/collections/ABCD2345") &&
+        paths.contains("/api/users/0/collections/EFGH2345"),
+      )
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    },
+    (req, conn) => {
+      let key = req.path
+        .strip_prefix("/api/users/0/collections/")
+        .unwrap()
+        .to_owned()
+      assert_true(req.meth is Get && key is ("ABCD2345" | "EFGH2345"))
+      conn.send_response(200, "Collection", extra_headers={
+        "Zotero-Server-ID": "A:1",
+        "Last-Modified-Version": "7",
+      })
+      let collection : Json = {
+        "key": key,
+        "version": 7,
+        "library": { "type": "user", "id": 13 },
+        "data": {},
+      }
+      conn.text.write(collection.stringify())
+    },
+  )
+}
+
+///|
+async test "item create invalid field options emit a safe error without network access" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let base = [
+        "item", "create", "--type", "journalArticle", "--title", "Example", "--json",
+        "--base-url", url,
+      ]
+      for
+        invalid in [
+          ["--set", "title=SensitiveMarker"],
+          ["--set", "volume=1", "--set", "volume=SensitiveMarker"],
+          ["--set", "creators=SensitiveMarker"],
+          ["--set", "SensitiveMarker"],
+          ["--SensitiveMarker\u001b[31m"],
+        ] {
+        let result = run_auth(exe, home, base + invalid)
+        check_failure(result, 2, "INVALID_INPUT", None)
+        assert_false(result.stderr_text().contains("\u001b"))
+      }
+      assert_true(paths.is_empty())
+    },
+    (_, _) => fail("unexpected invalid-input route"),
+  )
+}
+
+///|
+async test "item create keeps the collection snapshot across authorization and never posts after replacement" {
+  let mut collection_version = 7
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let result = run_auth(
+        exe,
+        home,
+        [
+          "item", "create", "--type", "journalArticle", "--title", "Example", "--collection",
+          "ABCD2345", "--json", "--base-url", url, "--library", "group:7",
+        ],
+        env={ "FIXTURE_LOAD": "missing", "FIXTURE_TERMINALS": "both" },
+      )
+      check_failure(result, 4, "VERSION_CONFLICT", Some(412))
+      assert_eq(
+        paths.filter(path => path != "/api/" && path != "/api/schema"),
+        [
+          "/api/groups/7/collections/ABCD2345", "/api/local/authorize", "/api/groups/7/collections/ABCD2345",
+        ],
+      )
+    },
+    (req, conn) => {
+      if req.path == "/api/local/authorize" {
+        assert_true(req.meth is Post)
+        ignore(conn.read_all())
+        collection_version = 8
+        conn.send_response(200, "Grant", extra_headers={
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.write(b"{\"key\":\"SensitiveMarker\",\"remember\":false}")
+      } else {
+        assert_true(
+          req.meth is Get && req.path == "/api/groups/7/collections/ABCD2345",
+        )
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        conn.send_response(200, "Collection", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": collection_version.to_string(),
+        })
+        let collection : Json = {
+          "key": "ABCD2345",
+          "version": collection_version,
+          "library": { "type": "group", "id": 7 },
+          "data": {},
+        }
+        conn.text.write(collection.stringify())
+      }
+    },
+  )
+}
+
+///|
+async test "item create never prompts or posts without a grant in non-interactive use" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let base = [
+        "item", "create", "--type", "journalArticle", "--title", "Example", "--json",
+        "--base-url", url,
+      ]
+      for
+        (args, terminals) in [
+          (base + ["--non-interactive"], "both"),
+          (base, "stderr"),
+        ] {
+        check_failure(
+          run_auth(exe, home, args, env={
+            "FIXTURE_LOAD": "missing",
+            "FIXTURE_TERMINALS": terminals,
+          }),
+          3,
+          "AUTH_REQUIRED",
+          None,
+        )
+      }
+      assert_true(paths.iter().all(path => path is ("/api/" | "/api/schema")))
+      assert_eq(@fs.read_text(home + "/reads"), "rr")
+    },
+    (_, _) => fail("non-interactive invocation attempted a write or a prompt"),
+  )
+}
+
+///|
+async test "item create duplicate write token reports safe unknown evidence on stderr only" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let result = run_auth(
+        exe,
+        home,
+        [
+          "item", "create", "--type", "journalArticle", "--title", "Example", "--json",
+          "--non-interactive", "--base-url", url,
+        ],
+        env={ "FIXTURE_LOAD": "A" },
+      )
+      check_failure(result, 5, "WRITE_UNKNOWN", Some(412))
+      assert_true(
+        @json.parse(result.stderr_text())
+        is {
+          "error": {
+            "details": {
+              "library": "personal",
+              "index": 0,
+              "candidates": ["ABCD2345"],
+              "checked_complete": true,
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+      assert_eq(paths.filter(path => path == "/api/users/0/items").length(), 1)
+    },
+    (req, conn) => {
+      if req.meth is Post {
+        assert_eq(req.path, "/api/users/0/items")
+        assert_true(req.headers.get("Zotero-Write-Token") is Some(_))
+        ignore(conn.read_all())
+        conn.send_response(412, "Token used", extra_headers={
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.write(b"SensitiveMarker")
+      } else {
+        assert_true(req.path.has_prefix("/api/users/0/items?"))
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        conn.send_response(200, "Page", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "12",
+          "Total-Results": "1",
+        })
+        conn.write(
+          b"[{\"key\":\"ABCD2345\",\"version\":7,\"library\":{\"type\":\"user\",\"id\":13},\"data\":{\"itemType\":\"journalArticle\",\"title\":\"Example\"}}]",
+        )
+      }
+    },
+  )
+}
+
+///|
+async test "item create lets the selected group decide write permission without falling back" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let config = home + "/group.toml"
+      @fs.write_text(config, "library = 'personal'\n")
+      let result = run_auth(
+        exe,
+        home,
+        [
+          "--config", config, "item", "create", "--type", "journalArticle", "--title",
+          "Example", "--json", "--non-interactive", "--base-url", url, "--library",
+          "group:7",
+        ],
+        env={ "FIXTURE_LOAD": "A", "ZOTCTL_LIBRARY": "group:8" },
+      )
+      check_failure(result, 3, "READ_ONLY", Some(403))
+      assert_eq(
+        paths.filter(path => path != "/api/" && path != "/api/schema"),
+        ["/api/groups/7/items"],
+      )
+    },
+    (req, conn) => {
+      assert_true(req.meth is Post && req.path == "/api/groups/7/items")
+      ignore(conn.read_all())
+      conn.send_response(403, "Forbidden", extra_headers={
+        "Zotero-Server-ID": "A:1",
+      })
+      conn.write(b"SensitiveMarker")
+    },
+  )
+}
+
+///|
+async test "item create preview escapes terminal controls without changing machine data" {
+  item_create_cli(
+    (exe, home, url, _) => {
+      let title = "Unsafe\u001b[31m\u0085\u202eExample"
+      let args = [
+        "item", "create", "--type", "journalArticle", "--title", title, "--dry-run",
+        "--base-url", url,
+      ]
+      for json in [false, true] {
+        let result = run_auth(
+          exe,
+          home,
+          if json {
+            args + ["--json"]
+          } else {
+            args
+          },
+        )
+        assert_eq(result.exit_code, 0, msg=result.stderr_text())
+        for c in ['\u001b', '\u0085', '\u202e'] {
+          assert_false(result.stdout_text().iter().any(value => value == c))
+        }
+        if json {
+          assert_true(
+            @json.parse(result.stdout_text())
+            is { "data": { "after": { "title": String(actual), .. }, .. }, .. } &&
+            actual == title,
+          )
+        }
+      }
+    },
+    (_, _) => fail("unexpected preview route"),
+  )
+}
+
+///|
+async test "item create rejects extra and invalid accessDate before POST with safe field evidence" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let args = [
+        "item", "create", "--type", "journalArticle", "--title", "Example", "--json",
+        "--base-url", url,
+      ]
+      for
+        (field, value) in [
+          ("extra", "SensitiveMarker"),
+          ("accessDate", "1900-02-29"),
+        ] {
+        let result = run_auth(
+          exe,
+          home,
+          args + ["--set", field + "=" + value],
+          env={ "FIXTURE_LOAD": "A" },
+        )
+        check_failure(result, 2, "INVALID_INPUT", None)
+        assert_true(
+          @json.parse(result.stderr_text())
+          is { "error": { "details": { "field": String(path), .. }, .. }, .. } &&
+          path == field,
+        )
+      }
+      assert_true(paths.iter().all(path => path is ("/api/" | "/api/schema")))
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    },
+    (_, _) => fail("invalid creation dispatched"),
+  )
+}
+
+///|
+async test "item create help and demo stay offline in the Release process" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let help = run_auth(
+        exe,
+        home,
+        ["item", "create", "--help", "--base-url", url],
+        env={ "FIXTURE_LOAD": "A" },
+      )
+      assert_eq(help.exit_code, 0, msg=help.stderr_text())
+      assert_eq(help.stderr_text(), "")
+      for option in ["--type", "--stdin", "--set", "--collection", "--dry-run"] {
+        assert_true(help.stdout_text().contains(option))
+      }
+      let demo = run_auth(exe, home, ["demo", "--json"], env={
+        "FIXTURE_LOAD": "A",
+      })
+      assert_eq(demo.exit_code, 0, msg=demo.stderr_text())
+      assert_eq(demo.stderr_text(), "")
+      assert_true(@json.parse(demo.stdout_text()) is { "name": "zotctl", .. })
+      assert_true(paths.is_empty())
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    },
+    (_, _) => fail("help or demo contacted the synthetic service"),
+  )
+}
+
+///|
+async test "item create authorization-window schema failure keeps safe path and storage state" {
+  let mut changed = false
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let file = home + "/stdin.json"
+      @fs.write_text(
+        file, "{\"itemType\":\"journalArticle\",\"title\":\"Example\",\"creators\":[{\"creatorType\":\"author\",\"name\":\"SensitiveMarker\"}]}",
+      )
+      let result = run_auth(
+        exe,
+        home,
+        ["item", "create", "--stdin", "--json", "--base-url", url],
+        input=FromFile(file[:]),
+        env={ "FIXTURE_LOAD": "missing", "FIXTURE_TERMINALS": "both" },
+      )
+      check_failure(result, 2, "INVALID_INPUT", None)
+      assert_true(
+        @json.parse(result.stderr_text())
+        is {
+          "error": {
+            "details": { "field": "creators", "storage": "single_use", .. },
+            ..
+          },
+          ..
+        },
+      )
+      assert_eq(paths.filter(path => path == "/api/schema").length(), 2)
+      assert_false(paths.contains("/api/users/0/items"))
+    },
+    (req, conn) => {
+      assert_true(req.meth is Post && req.path == "/api/local/authorize")
+      ignore(conn.read_all())
+      changed = true
+      conn.send_response(200, "Grant", extra_headers={
+        "Zotero-Server-ID": "A:1",
+      })
+      conn.write(b"{\"key\":\"SensitiveMarker\",\"remember\":false}")
+    },
+    catalog=() => {
+      if !changed {
+        return create_cli_schema()
+      }
+      let schema =
+        #|{"version":45,"itemTypes":[{"itemType":"journalArticle","fields":[{"field":"title"}],"creatorTypes":[]}]}
+      ("45", schema)
+    },
+  )
+}
+
+///|
+async test "item create stdin retains tag number text until validation" {
+  item_create_cli(
+    (exe, home, url, paths) => {
+      let file = home + "/stdin.json"
+      @fs.write_text(
+        file, "{\"itemType\":\"journalArticle\",\"title\":\"Example\",\"tags\":[{\"tag\":\"SensitiveMarker\",\"type\":1.00000000000000001}]}",
+      )
+      let result = run_auth(
+        exe,
+        home,
+        ["item", "create", "--stdin", "--json", "--base-url", url],
+        input=FromFile(file[:]),
+        env={ "FIXTURE_LOAD": "A" },
+      )
+      check_failure(result, 2, "INVALID_INPUT", None)
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "details": { "field": "tags", .. }, .. }, .. },
+      )
+      assert_eq(paths, ["/api/", "/api/schema"])
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+    (_, _) => fail("invalid tag reached authorization or write"),
+  )
 }

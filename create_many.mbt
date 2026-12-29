@@ -13,8 +13,8 @@ struct CreateManyOperation {
 }
 
 ///|
-/// Prepare ordered batches of up to 50 new notes in the selected personal or
-/// group library without contacting Zotero. Copies the drafts, preserving
+/// Prepare ordered batches of up to 50 bibliography items and/or notes in the
+/// selected personal or group library without contacting Zotero. Copies the drafts, preserving
 /// duplicates, and accepts an empty array.
 ///
 /// ```mbt check
@@ -108,8 +108,9 @@ pub fn CreateManyOperation::next_index(self : CreateManyOperation) -> Int32? {
 /// and instance. Local rejection neither rediscovers the instance nor records
 /// secrets. Once an attempt passes local validation, its secrets are kept out
 /// of new identifiers and evidence, even if the attempt never dispatches.
-/// Preflight rediscovers the instance and checks the current batch's distinct
-/// parents in the selected library. A remembered grant can be reused; use a
+/// Preflight rediscovers the instance and checks the current batch's schema
+/// where applicable, and its distinct collections and note parents in the
+/// selected library. A remembered grant can be reused; use a
 /// fresh grant after dispatch with a single-use grant. Batches are not atomic
 /// together. Wait for each call to end and inspect `outcomes` before deciding
 /// whether to continue, especially after errors or cancellation. Later calls

@@ -5,6 +5,7 @@ async fn CreateBatchOperation::reconcile_batch(
   self : CreateBatchOperation,
   grant : Authorization,
   results : Array[CreateOutcome],
+  plan : CreateBatchPlan,
   prior_created : Set[String],
   allowed : (String) -> Bool,
 ) -> Unit {
@@ -17,7 +18,7 @@ async fn CreateBatchOperation::reconcile_batch(
   for result in results {
     match result {
       Created(key, _) => created.insert(key.0)
-      Unknown(u) => unknown.push(u)
+      Unknown(u) if u.failure.reason != InstanceChanged => unknown.push(u)
       _ => ()
     }
   }
@@ -39,6 +40,10 @@ async fn CreateBatchOperation::reconcile_batch(
     let page = decode_page(path, library, reply, id, start, 100, operation)
     for item in page.entries {
       let key = item.key.0
+      if !item.matches_create_source(plan.library_id) {
+        repeated = true
+        continue
+      }
       let duplicate = seen.contains(key)
       if duplicate {
         repeated = true
@@ -46,14 +51,13 @@ async fn CreateBatchOperation::reconcile_batch(
       seen.insert(key)
       guard allowed(key) &&
         !created.contains(key) &&
-        !prior_created.contains(key) &&
-        item.raw is { "data": { "note": String(html), .. }, .. } else {
+        !prior_created.contains(key) else {
         continue
       }
       for u in unknown {
-        if html == self.drafts[u.index].html &&
-          matches_note(item, u.parent) &&
-          (!duplicate || !u.candidates.iter().any(k => k.0 == key)) {
+        let draft = self.drafts[u.index]
+        let matches = draft.matches_create_candidate(item, plan.rows[u.index])
+        if matches && (!duplicate || !u.candidates.iter().any(k => k.0 == key)) {
           u.candidates.push(item.key)
         }
       }

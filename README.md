@@ -83,7 +83,7 @@ values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
 `note list/get` and `annotation list/get` accept a group target. Without `--dry-run`, `note create`,
-`note update` and `note append` can write to the effective library without
+`note update`, `note append`, and `item create` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
 CLI safety notes for [creating](#preview-a-note-from-the-terminal),
@@ -173,6 +173,113 @@ configuration file.
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
 [independent group child-note preview example](examples/groups/groups_test.mbt).
+
+## Create a bibliographic item
+
+Use `item create` to write a single new bibliography record, not to patch,
+import, or look for duplicates. Preview first:
+
+```sh
+zotctl item create --type journalArticle --title Example --set volume=12 --dry-run --json
+zotctl item create --type journalArticle --title Example --set volume=12
+zotctl item get RETURNED_KEY
+```
+
+Use the **same** `--library` for creation and read-back. `--library personal`
+or `--library group:<id>` takes precedence over `ZOTCTL_LIBRARY` and config.
+An explicit group is never replaced with personal. Group writes may be shared
+and synchronized. Options include `--title`, `--date`, `--doi`, `--url`,
+`--abstract`, repeatable `--set FIELD=VALUE`, `--tag TAG` and `--collection KEY`.
+`--set` splits at the first equals sign; it cannot override other options or
+set a list. Alternatively pass `--stdin` and supply exactly one UTF-8 JSON
+object of item data, with unique keys (including nested keys), for example:
+
+```json
+{
+  "itemType": "journalArticle",
+  "title": "Example",
+  "volume": "12",
+  "creators": [{ "creatorType": "author", "firstName": "Jo", "lastName": "Smith" }],
+  "tags": [{ "tag": "sample" }]
+}
+```
+
+Do not put sensitive data in command-line arguments. There is no DOI lookup
+or inference. Keys, versions, metadata envelopes, relations and `extra` are
+not creation fields. Types, fields and creator roles are checked against the
+local instance's schema. `accessDate` must be `YYYY-MM-DD` or
+`YYYY-MM-DDTHH:mm:ssZ` with valid Gregorian components. Base names such as
+`title` for `case` are normalized to the type-specific field (`caseName`);
+do not supply both names. The normalized preview may contain sensitive data.
+
+JSON preview has `data.action`, `data.after` and `meta.dry_run`; creation
+returns `data.key`, `data.version` and `meta.library` in the version 1
+output envelope. Dry-run never loads saved credentials, prompts or writes.
+A pipeline or `--non-interactive` without a usable saved grant gets
+`AUTH_REQUIRED` (exit 3) without prompting. A read does not prove write access;
+the service can still return `READ_ONLY` (exit 3) on submission. Diagnostics
+are on stderr. Exit 2 indicates invalid input; exit 4 identifies observed
+instance or collection version conflicts. On `WRITE_UNKNOWN` (exit 5), do
+not submit again blindly: response keys and candidate matches are evidence,
+not proof that this request created an item.
+
+### SDK creation drafts
+
+Use a type-specific `NewItem` constructor with a JSON object of fields
+(without `itemType`) for the 37 fixed bibliography types. Standalone and
+child notes continue to use `NewItem::note` without a bibliography Schema
+read. For a draft that uses fields or creator roles added to a known type
+by the current instance, use `client.schema().new_item(json_text)` instead.
+The runtime constructor consumes the immutable snapshot behind `Schema`;
+changing `schema.raw` does not change its validation. Both constructors
+produce immutable drafts; `to_json()` returns a fresh copy.
+
+```mbt nocheck
+let fixed = @zotctl.NewItem::journal_article({ "title": "Example", "volume": "12" })
+let dynamic = client.schema().new_item("{\"itemType\":\"case\",\"title\":\"Example v. Sample\"}")
+```
+
+`Items::preview_create`, `create`, `create_batch` and `create_many` use the
+selected library with no fallback. The operations accept mixed notes and
+bibliography drafts, keep input order, and dispatch at most 50 drafts per
+physical batch. Preview and submission check the instance and current schema.
+Referenced collections must be live in the same library. Submission compares
+collection keys, actual library IDs and positive versions observed twice;
+the CLI carries the preauthorization observation into that same operation.
+An independent dry-run is not a reservation. The last GET and the POST are
+not atomic with respect to other clients.
+
+Creation sends no keys or versions in the item data. Inspect outcomes after
+cancellation or a transport failure. The SDK does not replay an ambiguous
+submission; it may look for equivalent same-library candidates with read-only
+requests. It compares explicit values, allows date and corresponding UTC
+midnight, default tag type 0, and reordered tags or collection keys. It does
+not guess equivalence for other server changes such as ISBN reformatting or
+Unicode normalization. Check `checked_complete` before interpreting a missing
+candidate.
+
+Run the independent Native example against its own synthetic loopback service
+(no desktop instance or credential store):
+
+```sh
+cd examples/bibliography_create
+moon run --target native --release --deny-warn .
+```
+
+### Reproduce the fixed bibliography constructors
+
+The generator takes an explicit local copy of
+`resource/schema/global/schema.json` extracted from Zotero desktop
+10.0.11 (build `20261216160235`) `app/omni.ja`, Schema 44. It checks
+SHA-256 `22710775c552f02bc669e3ad133927f266f5a452ecbf2f4691f52709356146dd`
+before writing and does not fetch the schema or inspect user configuration.
+Only the required bibliography protocol names, aliases, roles and original
+MoonBit definitions are published. From the repository root:
+
+```sh
+moon run --target native --deny-warn tools/generate_bibliography.mbtx -- /absolute/path/to/schema.json bibliography_fixed.mbt
+ZOTCTL_FIXED_SCHEMA=/absolute/path/to/schema.json moon test tests/bibliography_generation.mbtx --target native --deny-warn
+```
 
 ## Preview replacing an existing note from the SDK
 

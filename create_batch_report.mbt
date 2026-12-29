@@ -12,7 +12,7 @@ fn has_valid_batch_indices(values : Map[String, Json], length : Int32) -> Bool {
 fn CreateBatchOperation::decode_batch(
   self : CreateBatchOperation,
   id : ServerId,
-  parents : Map[String, ObjectVersion],
+  plan : CreateBatchPlan,
   reply : Reply,
   allowed : (String) -> Bool,
 ) -> Array[CreateOutcome] {
@@ -22,7 +22,7 @@ fn CreateBatchOperation::decode_batch(
     status=200,
   )
   let library = self.items.library.target_id()
-  let results = self.unconfirmed(id, parents, invalid)
+  let results = self.unconfirmed(id, plan.parents, invalid)
   let doc = parse_creation_report(reply.body) catch { _ => return results }
   let owners : Map[String, Int32] = Map([])
   let shared : Set[String] = Set([])
@@ -62,6 +62,9 @@ fn CreateBatchOperation::decode_batch(
     has_valid_batch_indices(same, count) else {
     return results
   }
+  let require_positive_version = self.drafts
+    .iter()
+    .any(NewItem::is_bibliography)
   for index, draft in self.drafts {
     let pos = index.to_string()
     guard !same.contains(pos) else { continue }
@@ -70,7 +73,8 @@ fn CreateBatchOperation::decode_batch(
         !ids.contains(pos) &&
         error is { "key": "", "message": String(_), "code": code, .. } &&
         decimal(code.stringify()) is Some(n) &&
-        n is (400..<600) {
+        n is (400..<600) &&
+        (!draft.is_bibliography() || !bibliography_failure_is_uncertain(n)) {
         results[index] = Failed(n)
       }
     } else if objects.get(pos) is Some(obj) &&
@@ -78,7 +82,10 @@ fn CreateBatchOperation::decode_batch(
       !shared.contains(key) &&
       allowed(key) {
       let item = decode_item(obj, id, library~) catch { _ => continue }
-      if item.key.0 == key && matches_note(item, draft.parent) {
+      if item.key.0 == key &&
+        (!require_positive_version || item.version.0 > 0L) &&
+        item.matches_create_source(plan.library_id) &&
+        draft.matches_creation_receipt(item, plan.rows[index]) {
         results[index] = Created(item.key, item.version)
       }
     }

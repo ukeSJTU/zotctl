@@ -69,11 +69,42 @@ async fn submit_note(
   draft : @sdk.NewItem,
   options : @clap.ArgMatches,
 ) -> Unit {
+  submit_create_operation(
+    client,
+    items.create(draft),
+    plan,
+    options,
+    bibliography=false,
+  )
+}
+
+///|
+async fn submit_create_operation(
+  client : @sdk.Client,
+  op : @sdk.CreateOperation,
+  plan : @sdk.CreatePreview,
+  options : @clap.ArgMatches,
+  bibliography~ : Bool,
+) -> Unit {
   let json = options.get_flag("json")
   let (grant, storage) = note_authorization(client, options)
   let library = note_library_name(plan.library)
-  let op = items.create(draft)
+  let kind = if bibliography { "Bibliographic item" } else { "Note" }
   let result = op.submit(grant) catch {
+    @sdk.ClientError(f) if bibliography &&
+      f.operation == "items.create.collection" &&
+      f.reason is HttpError &&
+      f.http_status == Some(412) =>
+      return report(
+        json,
+        "VERSION_CONFLICT",
+        "Collection changed before item creation",
+        4,
+        status=412,
+        storage~,
+      )
+    @sdk.ClientError(f) if bibliography =>
+      return report_item_create_input(json, f, library, storage~)
     @sdk.ClientError(f) => return report_failure(json, f, library~, storage~)
     e => raise e
   }
@@ -90,7 +121,7 @@ async fn submit_note(
       return report(
         json,
         code,
-        "Note creation reported failure (\{n}); check before retrying",
+        "\{kind} creation reported failure (\{n}); check before retrying",
         exit,
         status=200,
         details={ "index": 0, "item_code": Json::number(n.to_double()) },
@@ -138,6 +169,11 @@ async fn submit_note(
     }
   }
   if !json {
+    if bibliography {
+      return @stdio.stdout.text.write(
+        "Created item \{key.0} version \{version.0}; library: \{library}; credential: \{storage}\n",
+      )
+    }
     let target = match plan.parent {
       None => "standalone"
       Some(k) => "parent " + k.0
@@ -155,12 +191,16 @@ async fn submit_note(
     None => null
     Some(k) => Json::string(k.0)
   }
+  let data : Map[String, Json] = { "key": key.0 }
+  if !bibliography {
+    data["parent"] = parent
+  }
+  data["version"] = Json::number(
+    version.0.to_double(),
+    repr=version.0.to_string(),
+  )
   let doc : Json = {
-    "data": {
-      "key": key.0,
-      "parent": parent,
-      "version": Json::number(version.0.to_double(), repr=version.0.to_string()),
-    },
+    "data": Json::object(data),
     "meta": {
       "schema_version": 1,
       "library": library,

@@ -1,5 +1,5 @@
 ///|
-/// Evidence for a possibly dispatched note, tied to the requested library.
+/// Evidence for a possibly dispatched item, tied to the requested library.
 /// Response keys are hints, even if a receipt identified another library.
 /// Candidates come from a read-only check of the requested library only.
 /// Neither set of keys proves success.
@@ -95,7 +95,21 @@ fn creation_report_maps(doc : Json, reply : Reply) -> CreationReportMaps? {
 }
 
 ///|
+fn NewItem::matches_creation_receipt(
+  self : NewItem,
+  item : Item,
+  submitted : Json,
+) -> Bool {
+  if self.is_bibliography() {
+    matches_bibliography(item, submitted)
+  } else {
+    matches_note(item, self.parent)
+  }
+}
+
+///|
 fn decode_creation(
+  draft : NewItem,
   plan : CreatePreview,
   grant : Authorization,
   token : String,
@@ -139,7 +153,11 @@ fn decode_creation(
     decimal(code.stringify()) is Some(n) &&
     n >= 400 &&
     n < 600 {
-    return Failed(n)
+    return if !draft.is_bibliography() || !bibliography_failure_is_uncertain(n) {
+      Failed(n)
+    } else {
+      uncertain(plan, invalid, keys~)
+    }
   }
   guard errors.is_empty() &&
     objects.length() == 1 &&
@@ -152,10 +170,17 @@ fn decode_creation(
   let item = decode_item(obj, plan.server_id, library=plan.library) catch {
     _ => return uncertain(plan, invalid, keys~)
   }
-  guard item.key.0 == key && matches_note(item, plan.parent) else {
+  guard item.key.0 == key &&
+    item.matches_create_source(plan.actual_library_id) &&
+    draft.matches_creation_receipt(item, plan.after) else {
     return uncertain(plan, invalid, keys~)
   }
   Created(item.key, item.version)
+}
+
+///|
+fn bibliography_failure_is_uncertain(code : Int32) -> Bool {
+  code is (400 | 412 | 500..<600)
 }
 
 ///|
@@ -217,7 +242,9 @@ fn CreateOperation::classify(
       "items.create",
     ) {
     CreationReport =>
-      self.result = Some(decode_creation(plan, grant, self.token, reply))
+      self.result = Some(
+        decode_creation(self.draft, plan, grant, self.token, reply),
+      )
     UnconfirmedRequest(f) => self.result = Some(uncertain(plan, f))
     RejectedRequest(f) => {
       self.result = Some(Rejected(f))

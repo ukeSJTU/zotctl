@@ -96,8 +96,9 @@ fn command() -> @clap.Command {
   )
   .subcommand(
     @clap.Command::new("item")
-    .about("Inspect items in a Zotero library")
+    .about("Inspect or create items in a Zotero library")
     .subcommand_required(true)
+    .subcommand(item_create_command())
     .subcommand(list_command())
     .subcommand(children_command())
     .subcommand(
@@ -371,6 +372,16 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
+        if parsing_item_create(args) {
+          let json = args
+            .iter()
+            .take_while(arg => arg != "--")
+            .any(arg => arg == "--json")
+          return report(
+            json, "INVALID_INPUT", "Invalid item create options; see zotctl item create --help",
+            2,
+          )
+        }
         @stdio.stderr.text.write(
           attachment_usage(args).unwrap_or(
             note_usage(args).unwrap_or(
@@ -524,6 +535,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     Some(("export", options)) => run_export(options)
     Some(("item", item)) => {
       let (action, options) = item.subcommand().unwrap()
+      if action == "create" {
+        return run_item_create(options)
+      }
       if action == "list" {
         return run_list(options)
       }

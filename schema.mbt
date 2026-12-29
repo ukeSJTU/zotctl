@@ -11,6 +11,7 @@ pub struct Schema {
   server_id : ServerId
   zotero_schema_version : Int32
   raw : Json
+  priv text : String
 }
 
 ///|
@@ -35,16 +36,24 @@ fn schema_http_failure(status : Int32) -> Reason {
 /// }
 /// ```
 pub async fn Client::schema(self : Client) -> Schema {
-  let info = self.server_info()
+  self.schema_at(self.server_info())
+}
+
+///|
+async fn Client::schema_at(self : Client, info : ServerInfo) -> Schema {
   let id = info.server_id
+  guard valid_record_instance(id.0) && !id.0.iter().any(catalog_control) else {
+    raise diagnostic(InvalidResponse, operation="schema", status=200)
+  }
   let version = info.zotero_schema_version
-  if self.schema_snapshot is Some(cached) &&
+  if self.schema_snapshot.val is Some(cached) &&
     cached.id.0 == id.0 &&
     cached.version == version {
     return {
       server_id: id,
       zotero_schema_version: version,
       raw: @json.parse(cached.text, preserve_number_repr=true),
+      text: cached.text,
     }
   }
   let (_, headers) = self.bound_headers()
@@ -99,10 +108,11 @@ pub async fn Client::schema(self : Client) -> Schema {
     }
     seen.insert(name)
   }
-  self.schema_snapshot = Some({ id, version, text, })
+  self.schema_snapshot.val = Some({ id, version, text, })
   {
     server_id: info.server_id,
     zotero_schema_version: info.zotero_schema_version,
     raw,
+    text,
   }
 }

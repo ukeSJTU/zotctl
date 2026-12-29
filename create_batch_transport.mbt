@@ -2,11 +2,12 @@
 async fn CreateBatchOperation::send_batch(
   self : CreateBatchOperation,
   grant : Authorization,
-  parents : Map[String, ObjectVersion],
+  plan : CreateBatchPlan,
   request : Request,
   payload : Bytes,
   allowed : (String) -> Bool,
 ) -> Unit {
+  let parents = plan.parents
   let client = self.items.library.client
   let id = grant.server_id
   let mut status = None
@@ -68,7 +69,7 @@ async fn CreateBatchOperation::send_batch(
   if response is Some(reply) {
     match client.classify_creation_reply(id, reply, CREATE_BATCH) {
       CreationReport =>
-        self.result = Some(self.decode_batch(id, parents, reply, allowed))
+        self.result = Some(self.decode_batch(id, plan, reply, allowed))
       UnconfirmedRequest(f) =>
         self.result = Some(self.unconfirmed(id, parents, f))
       RejectedRequest(f) => {

@@ -6,10 +6,21 @@ pub(all) enum NoteBody {
 }
 
 ///|
+priv enum NewItemContent {
+  NoteDraft(String)
+  BibliographyDraft(String)
+}
+
+///|
 /// An immutable creation draft, not a library object.
 struct NewItem {
-  html : String
+  content : NewItemContent
   parent : ItemKey?
+}
+
+///|
+fn NewItem::is_bibliography(self : NewItem) -> Bool {
+  self.content is BibliographyDraft(_)
 }
 
 ///|
@@ -27,7 +38,7 @@ pub fn NewItem::note(
   body : NoteBody,
   parent? : ItemKey,
 ) -> NewItem raise ClientError {
-  { html: body.to_html("new_note"), parent, }
+  { content: NoteDraft(body.to_html("new_note")), parent, }
 }
 
 ///|
@@ -66,9 +77,14 @@ fn NoteBody::to_html(
 /// }
 /// ```
 pub fn NewItem::to_json(self : NewItem) -> Json {
-  let fields : Map[String, Json] = { "itemType": "note", "note": self.html }
-  if self.parent is Some(key) {
-    fields["parentItem"] = Json::string(key.0)
+  match self.content {
+    BibliographyDraft(data) => @json.parse(data) catch { _ => panic() }
+    NoteDraft(html) => {
+      let fields : Map[String, Json] = { "itemType": "note", "note": html }
+      if self.parent is Some(key) {
+        fields["parentItem"] = Json::string(key.0)
+      }
+      Json::object(fields)
+    }
   }
-  Json::object(fields)
 }

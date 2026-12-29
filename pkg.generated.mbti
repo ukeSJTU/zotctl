@@ -212,6 +212,7 @@ pub struct CreatePreview {
   parent : ItemKey?
   parent_version : ObjectVersion?
   after : @json.Json
+  // private fields
 }
 
 pub enum Creator {
@@ -484,8 +485,45 @@ pub enum LookupResult {
 }
 
 type NewItem
+pub fn NewItem::artwork(@json.Json) -> Self raise ClientError
+pub fn NewItem::audio_recording(@json.Json) -> Self raise ClientError
+pub fn NewItem::bill(@json.Json) -> Self raise ClientError
+pub fn NewItem::blog_post(@json.Json) -> Self raise ClientError
+pub fn NewItem::book(@json.Json) -> Self raise ClientError
+pub fn NewItem::book_section(@json.Json) -> Self raise ClientError
+pub fn NewItem::case(@json.Json) -> Self raise ClientError
+pub fn NewItem::computer_program(@json.Json) -> Self raise ClientError
+pub fn NewItem::conference_paper(@json.Json) -> Self raise ClientError
+pub fn NewItem::dataset(@json.Json) -> Self raise ClientError
+pub fn NewItem::dictionary_entry(@json.Json) -> Self raise ClientError
+pub fn NewItem::document(@json.Json) -> Self raise ClientError
+pub fn NewItem::email(@json.Json) -> Self raise ClientError
+pub fn NewItem::encyclopedia_article(@json.Json) -> Self raise ClientError
+pub fn NewItem::film(@json.Json) -> Self raise ClientError
+pub fn NewItem::forum_post(@json.Json) -> Self raise ClientError
+pub fn NewItem::hearing(@json.Json) -> Self raise ClientError
+pub fn NewItem::instant_message(@json.Json) -> Self raise ClientError
+pub fn NewItem::interview(@json.Json) -> Self raise ClientError
+pub fn NewItem::journal_article(@json.Json) -> Self raise ClientError
+pub fn NewItem::letter(@json.Json) -> Self raise ClientError
+pub fn NewItem::magazine_article(@json.Json) -> Self raise ClientError
+pub fn NewItem::manuscript(@json.Json) -> Self raise ClientError
+pub fn NewItem::map(@json.Json) -> Self raise ClientError
+pub fn NewItem::newspaper_article(@json.Json) -> Self raise ClientError
 pub fn NewItem::note(NoteBody, parent? : ItemKey) -> Self raise ClientError
+pub fn NewItem::patent(@json.Json) -> Self raise ClientError
+pub fn NewItem::podcast(@json.Json) -> Self raise ClientError
+pub fn NewItem::preprint(@json.Json) -> Self raise ClientError
+pub fn NewItem::presentation(@json.Json) -> Self raise ClientError
+pub fn NewItem::radio_broadcast(@json.Json) -> Self raise ClientError
+pub fn NewItem::report(@json.Json) -> Self raise ClientError
+pub fn NewItem::standard(@json.Json) -> Self raise ClientError
+pub fn NewItem::statute(@json.Json) -> Self raise ClientError
+pub fn NewItem::thesis(@json.Json) -> Self raise ClientError
 pub fn NewItem::to_json(Self) -> @json.Json
+pub fn NewItem::tv_broadcast(@json.Json) -> Self raise ClientError
+pub fn NewItem::video_recording(@json.Json) -> Self raise ClientError
+pub fn NewItem::webpage(@json.Json) -> Self raise ClientError
 
 pub(all) enum NoteBody {
   Text(String)
@@ -589,7 +627,9 @@ pub struct Schema {
   server_id : ServerId
   zotero_schema_version : Int32
   raw : @json.Json
+  // private fields
 }
+pub fn Schema::new_item(Self, String) -> NewItem raise ClientError
 
 type SchemaCatalog
 pub async fn SchemaCatalog::creator_fields(Self) -> SchemaCatalogResult

@@ -14,8 +14,8 @@ struct CreateBatchOperation {
 }
 
 ///|
-/// Prepare one ordered batch of 1–50 standalone or child notes in the selected
-/// personal or group library without contacting Zotero. The operation keeps
+/// Prepare one ordered batch of 1–50 bibliography items and/or notes in the
+/// selected personal or group library without contacting Zotero. The operation keeps
 /// its own copy of the draft array, including duplicates.
 ///
 /// ```mbt check
@@ -79,16 +79,17 @@ pub fn CreateBatchOperation::outcomes(
 }
 
 ///|
-/// Recheck the instance and every distinct parent in the selected library,
-/// then submit once with a grant from `Client::authorize`. Before any request,
-/// reject exact credential or write-token collisions with the instance ID,
-/// canonical group ID, or parent keys without spending the grant.
+/// Recheck the instance, applicable bibliography schema and every distinct
+/// collection and note parent in the selected library, then submit once with
+/// a grant from `Client::authorize`. Before any request, reject exact credential
+/// or write-token collisions with the instance ID, canonical group ID, parent
+/// or collection keys without spending the grant.
 /// Results match input positions. `Failed` does not guarantee rollback, and
 /// `Unknown` may contain read-only evidence from the requested library, not
 /// proof of creation. Never replay a dispatched batch; retry the same
 /// operation only if the previous call ended with `outcomes()` still `None`.
-/// A parent read that succeeds after a wait restarts preflight once; a second
-/// such success raises InputError so the caller can try fresh preflight.
+/// A preflight read that succeeds after a wait restarts preflight once; a
+/// second such success raises InputError so the caller can try fresh preflight.
 ///
 /// ```mbt check
 /// test {
@@ -134,9 +135,6 @@ async fn CreateBatchOperation::submit_batch(
   guard !grant.used.val else {
     raise diagnostic(AuthRequired, operation=CREATE_BATCH)
   }
-  let payload = @utf8.encode(
-    Json::array(self.drafts.map(d => d.to_json())).stringify(),
-  )
   let request : Request = {
     url: client.item_write_url(library.target_id()),
     operation: CREATE_BATCH,
@@ -145,7 +143,6 @@ async fn CreateBatchOperation::submit_batch(
       "Zotero-Server-ID": grant.server_id.0,
       "Zotero-API-Version": "3",
       "Content-Type": "application/json",
-      "Content-Length": payload.length().to_string(),
       "Zotero-API-Key": grant.key,
       "Zotero-Write-Token": self.token,
     },
@@ -157,23 +154,33 @@ async fn CreateBatchOperation::submit_batch(
     }
   }
   let mut restarted = false
+  let initial_collections : Ref[Map[String, (Int64, Int64)]?] = Ref(None)
+  let mut dispatched_plan = None
   client.dispatch(request, None, before~, () => {
-    guard self.preflight(grant) is Some(parents) else {
-      // Cooldown or backoff during a parent read invalidates the whole round.
-      guard !restarted else {
-        raise diagnostic(InputError, operation=CREATE_BATCH)
+    with_submission_gate(grant.server_id, gate => {
+      gate.lock.acquire()
+      let revision = gate.revision
+      gate.lock.release()
+      guard self.preflight(grant, initial_collections) is Some(plan) else {
+        // A read that waited invalidates the whole round.
+        guard !restarted else {
+          raise diagnostic(InputError, operation=CREATE_BATCH)
+        }
+        restarted = true
+        return None
       }
-      restarted = true
-      return None
-    }
-    if submission_in_progress(grant.server_id) || client.remaining() > 0 {
-      return None
-    }
-    serialize_submission(grant.server_id, () => {
+      gate.lock.acquire()
+      defer gate.lock.release()
+      if gate.revision != revision || client.remaining() > 0 {
+        return None
+      }
       guard !grant.used.val else {
         raise diagnostic(AuthRequired, operation=CREATE_BATCH)
       }
-      self.send_batch(grant, parents, request, payload, allowed)
+      let payload = @utf8.encode(Json::array(plan.rows).stringify())
+      request.headers["Content-Length"] = payload.length().to_string()
+      dispatched_plan = Some(plan)
+      self.send_batch(grant, plan, request, payload, allowed)
       if self.result is None {
         None
       } else {
@@ -185,17 +192,31 @@ async fn CreateBatchOperation::submit_batch(
   if results
     .iter()
     .any(result => result is Unknown(u) && u.failure.reason != InstanceChanged) {
-    self.reconcile_batch(grant, results, prior_created, allowed) catch {
+    self.reconcile_batch(
+      grant,
+      results,
+      dispatched_plan.unwrap(),
+      prior_created,
+      allowed,
+    ) catch {
       e => if @async.is_being_cancelled() { raise e }
     }
   }
 }
 
 ///|
+priv struct CreateBatchPlan {
+  parents : Map[String, ObjectVersion]
+  rows : Array[Json]
+  library_id : Int64?
+}
+
+///|
 async fn CreateBatchOperation::preflight(
   self : CreateBatchOperation,
   grant : Authorization,
-) -> Map[String, ObjectVersion]? {
+  initial_collections : Ref[Map[String, (Int64, Int64)]?],
+) -> CreateBatchPlan? {
   let client = self.items.library.client
   let info = client.server_info()
   guard info.server_id.0 == grant.server_id.0 else {
@@ -212,6 +233,23 @@ async fn CreateBatchOperation::preflight(
   let target = { ..self.items.library, client: observed, }
   let items = target.items()
   let parents : Map[String, ObjectVersion] = Map([])
+  let schema = if self.drafts.iter().any(NewItem::is_bibliography) {
+    Some(observed.schema_at(info))
+  } else {
+    None
+  }
+  let rows = self.drafts.map(draft => {
+    let data = draft.to_json()
+    match schema {
+      Some(schema) if draft.is_bibliography() =>
+        schema.validate_bibliography(data).to_json()
+      _ => data
+    }
+  })
+  if waited {
+    return None
+  }
+  let parent_ids : Array[Int64] = []
   for draft in self.drafts {
     if draft.parent is Some(key) && !parents.contains(key.0) {
       let item = items.get(key)
@@ -219,9 +257,37 @@ async fn CreateBatchOperation::preflight(
         return None
       }
       parents[key.0] = item.note_parent_version()
+      if schema is Some(_) && items.library.target_id() is Personal {
+        parent_ids.push(@string.parse_int64(item.record_library_id(), radix=10))
+      }
     }
   }
-  Some(parents)
+  let library_id = if schema is Some(_) {
+    let collections = items.create_collections(
+      info.server_id,
+      rows,
+      expected?=initial_collections.val,
+    )
+    let anchor = create_collection_library_id(
+      items.library.target_id(),
+      collections,
+      parent_ids,
+      CREATE_BATCH,
+    )
+    if initial_collections.val is None && !collections.is_empty() {
+      initial_collections.val = Some(collections)
+      ignore(
+        items.create_collections(info.server_id, rows, expected=collections),
+      )
+    }
+    if waited {
+      return None
+    }
+    anchor
+  } else {
+    None
+  }
+  Some({ parents, rows, library_id, })
 }
 
 ///|
@@ -270,9 +336,10 @@ fn CreateBatchOperation::valid_identifiers(
   self.drafts
   .iter()
   .all(draft => {
-    match draft.parent {
+    (match draft.parent {
       None => true
       Some(key) => allowed(key.0)
-    }
+    }) &&
+    (!draft.is_bibliography() || draft.collection_identifiers_allowed(allowed))
   })
 }

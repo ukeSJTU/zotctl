@@ -6,6 +6,9 @@ pub struct CreatePreview {
   parent : ItemKey?
   parent_version : ObjectVersion?
   after : Json
+  priv collection_versions : Map[String, (Int64, Int64)]
+  priv actual_library_id : Int64?
+  priv service : String
 }
 
 ///|
@@ -29,10 +32,11 @@ fn Item::note_parent_version(
 }
 
 ///|
-/// Preview a standalone or child note in the selected personal or group
-/// library without requesting permission or writing. Each call checks the
-/// service and reads only the specified parent, if any, from that library.
-/// Only a live, top-level bibliographic item can be a parent.
+/// Preview a bibliography item or standalone or child note in the selected
+/// library without requesting permission or writing. Bibliography drafts are
+/// checked against the current schema and read only the collections they reference.
+/// Notes read only the specified parent, if any; only a live, top-level
+/// bibliographic item can be a parent.
 /// Discovery does not establish that a group exists or that a write is allowed.
 /// Like `Items::get`, a parent read accepts a missing response instance header;
 /// its absence is not proof of origin. A preview is not a reservation or a
@@ -65,7 +69,27 @@ async fn Items::preview_target(
   self : Items,
   draft : NewItem,
   info : ServerInfo,
+  expected_collections? : Map[String, (Int64, Int64)],
 ) -> CreatePreview {
+  let after = if draft.is_bibliography() {
+    self.library.client
+    .schema_at(info)
+    .validate_bibliography(draft.to_json())
+    .to_json()
+  } else {
+    draft.to_json()
+  }
+  let collection_versions = self.create_collections(
+    info.server_id,
+    [after],
+    expected?=expected_collections,
+  )
+  let actual_library_id = create_collection_library_id(
+    self.library.target_id(),
+    collection_versions,
+    [],
+    "items.preview_create",
+  )
   let parent_version = match draft.parent {
     Some(key) => Some(self.get(key).note_parent_version())
     None => None
@@ -75,6 +99,9 @@ async fn Items::preview_target(
     library: self.library.target_id(),
     parent: draft.parent,
     parent_version,
-    after: draft.to_json(),
+    after,
+    collection_versions,
+    actual_library_id,
+    service: self.library.client.service,
   }
 }

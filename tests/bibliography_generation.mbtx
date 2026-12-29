@@ -1,0 +1,70 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async test "fixed schema regenerates the 37 dedicated bibliography constructors" {
+  guard @env.get_env_var("ZOTCTL_FIXED_SCHEMA") is Some(input) else {
+    fail("set ZOTCTL_FIXED_SCHEMA to the absolute path of the pinned schema")
+  }
+  let work = @fs.tmpdir(prefix="zotctl-generation-")
+  defer @fs.remove(work, recursive=true)
+  let output = work + "/bibliography_fixed.mbt"
+  let result = @process.Cmd(
+    "moon",
+    [
+      "run", "--target", "native", "../tools/generate_bibliography.mbtx", "--", input,
+      output,
+    ],
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(result.exit_code, 0, msg=result.stderr_text())
+  let code = @fs.read_text(output)
+  let names = [
+    "artwork", "audio_recording", "bill", "blog_post", "book", "book_section", "case",
+    "computer_program", "conference_paper", "dataset", "dictionary_entry", "document",
+    "email", "encyclopedia_article", "film", "forum_post", "hearing", "instant_message",
+    "interview", "journal_article", "letter", "magazine_article", "manuscript", "map",
+    "newspaper_article", "patent", "podcast", "preprint", "presentation", "radio_broadcast",
+    "report", "standard", "statute", "thesis", "tv_broadcast", "video_recording",
+    "webpage",
+  ]
+  for name in names {
+    assert_true(code.contains("pub fn NewItem::\{name}("))
+  }
+  assert_eq(code.split("pub fn NewItem::").iter().count(), 38)
+  assert_eq(code, @fs.read_text("../bibliography_fixed.mbt"))
+}
+
+///|
+async test "fixed schema generator refuses different input without overwriting output" {
+  let work = @fs.tmpdir(prefix="zotctl-generation-")
+  defer @fs.remove(work, recursive=true)
+  let input = work + "/fake.json"
+  let output = work + "/bibliography_fixed.mbt"
+  @fs.write_text(input, "{\"version\":44,\"itemTypes\":[]}")
+  @fs.write_text(output, "keep previous output")
+  let result = @process.Cmd(
+    "moon",
+    [
+      "run", "--target", "native", "../tools/generate_bibliography.mbtx", "--", input,
+      output,
+    ],
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_true(
+    result.exit_code != 0 &&
+    result.stderr_text().contains("pinned desktop schema SHA-256"),
+  )
+  assert_eq(@fs.read_text(output), "keep previous output")
+}

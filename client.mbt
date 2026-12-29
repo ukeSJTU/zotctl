@@ -27,7 +27,7 @@ priv struct Request {
 ///|
 struct Client {
   mut instance : ServerId?
-  mut schema_snapshot : SchemaSnapshot?
+  schema_snapshot : Ref[SchemaSnapshot?]
   url : String
   timeout : Int32
   service : String
@@ -277,7 +277,7 @@ pub fn Client::new(
   {
     url,
     instance: None,
-    schema_snapshot: None,
+    schema_snapshot: Ref(None),
     timeout: timeout_ms,
     send: (req, timeout) => get(req, timeout),
     send_auth: post_authorization,

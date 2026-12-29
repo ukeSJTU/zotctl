@@ -4,14 +4,19 @@ async fn CreateOperation::reconcile(
   self : CreateOperation,
   info : UnconfirmedCreate,
   grant : Authorization,
+  plan : CreatePreview,
 ) -> Unit {
   let client = self.items.library.client
   let id = client.server_info().server_id
+  guard id.0 == grant.server_id.0 else { return }
   let (_, headers) = client.bound_headers()
   let library = info.library
 
   let query = ItemQuery::new()
   let seen : Set[String] = Set([])
+  let matched : Set[String] = Set([])
+  let mut repeated = false
+  let bibliography = self.draft.is_bibliography()
   for start = 0, bounds = None {
     let path = query.page_path(LibraryItems, start, 100, None)
     let operation = "items.create.check"
@@ -25,12 +30,17 @@ async fn CreateOperation::reconcile(
     let page = decode_page(path, library, reply, id, start, 100, operation)
     for item in page.entries {
       let key = item.key.0
-      if is_not_write_secret(key, grant, self.token) &&
-        !seen.contains(key) &&
-        matches_note(item, info.parent) &&
-        item.raw is { "data": { "note": String(html), .. }, .. } &&
-        html == self.draft.html {
-        seen.insert(key)
+      if !item.matches_create_source(plan.actual_library_id) {
+        repeated = true
+        continue
+      }
+      repeated = repeated || seen.contains(key)
+      seen.insert(key)
+      let matches = self.draft.matches_create_candidate(item, plan.after)
+      if matches &&
+        is_not_write_secret(key, grant, self.token) &&
+        !matched.contains(key) {
+        matched.insert(key)
         info.candidates.push(item.key)
       }
     }
@@ -39,9 +49,26 @@ async fn CreateOperation::reconcile(
       break
     }
     guard page.next_start is Some(next) else {
-      self.result = Some(Unknown({ ..info, checked_complete: true, }))
+      if !bibliography || (!repeated && seen.length() == page.total) {
+        self.result = Some(Unknown({ ..info, checked_complete: true, }))
+      }
       break
     }
     continue next, Some(current)
+  }
+}
+
+///|
+fn NewItem::matches_create_candidate(
+  self : NewItem,
+  item : Item,
+  submitted : Json,
+) -> Bool {
+  match self.content {
+    BibliographyDraft(_) => matches_bibliography(item, submitted)
+    NoteDraft(expected) =>
+      matches_note(item, self.parent) &&
+      item.raw is { "data": { "note": String(html), .. }, .. } &&
+      html == expected
   }
 }
