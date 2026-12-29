@@ -43,10 +43,33 @@ pub struct CollectionTree {
 /// }
 /// ```
 pub async fn Collections::tree(self : Collections) -> CollectionTree {
+  self.read_collection_tree(None)
+}
+
+///|
+async fn Collections::read_collection_tree(
+  self : Collections,
+  actual : Int64?,
+) -> CollectionTree {
   let operation = "collections.tree"
+  async fn read(start : Int32, limit : Int32) -> Page[Collection] {
+    match
+      self.read_collection_list(
+        start,
+        limit,
+        false,
+        None,
+        None,
+        "collections.list",
+        write_library?=actual,
+      ) {
+      Modified(page) => page
+      NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
+    }
+  }
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let records : Map[String, Collection] = Map([])
-  let first = self.list(limit=100)
+  let first = read(0, 100)
   let mut actual = None
   for page = first {
     guard page.version.0 == first.version.0 else {
@@ -62,7 +85,7 @@ pub async fn Collections::tree(self : Collections) -> CollectionTree {
       records[row.key.0] = row
     }
     guard page.next_start is Some(start) else { break }
-    continue self.list(start~, limit=(page.total - start).min(100))
+    continue read(start, (page.total - start).min(100))
   }
   guard records.length() == first.total else { raise invalid }
   let children : Map[String, Array[Collection]] = Map([])

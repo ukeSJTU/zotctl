@@ -1398,6 +1398,63 @@ path and reads its members using only a temporary loopback service:
 moon test tests/collections.mbtx --target native --deny-warn
 ```
 
+## Create, rename and move collections
+
+```sh
+zotctl collection create Papers --dry-run --json
+zotctl collection create Transformer --parent 'Research/Papers' --library group:7
+zotctl collection update 'key:CHLD2345' --name 'Reading queue' --dry-run
+zotctl collection move 'Research/Papers' --parent 'name:Archive' --dry-run
+zotctl collection move 'key:CHLD2345' --root --library group:7
+```
+
+These use the same selectors, configuration and `--library` as collection
+reads. `--dry-run` only reads and shows the original target and proposed
+name and parent. A dry run or a rename/move with no change does not load a
+credential or prompt for permission. Names are trimmed, must be nonempty and
+cannot contain newlines or terminal control characters. A name need not be
+unique: after creation, use its assigned key to select it unambiguously.
+A collection cannot move under itself or a descendant.
+
+The CLI prepares one preview before asking for permission, then revalidates
+it and sends a single-element POST array. Strict updates carry the original
+object's key and version and only submit fields that changed: they never
+create a replacement key or overwrite unspecified relations. An identified
+personal user is pinned to the numeric route; an empty library or anonymous
+user uses the local personal route. Separate requests are not atomic: there
+is no server-side comparison of the parent chain, and the account behind the
+anonymous route may change after the last read.
+
+With `--non-interactive`, missing permission exits 3. Instance changes and
+version conflicts exit 4. Exit 5 (`WRITE_UNKNOWN`) means Zotero may already
+have saved the change: check the reported candidates or current key in the
+same library and do not retry blindly. Even one candidate does not prove
+that this command created it. Errors print diagnostics on stderr, leaving
+stdout empty. Success reports the key and applicable versions.
+
+In the SDK, `preview_create`, `preview_update`, `preview_create_many` and
+`preview_update_many` return a bound preview. Call `operation()` before
+submitting, and retain the operation to query `report()` after cancellation.
+Physical batches contain 1–50 entries in one library, preserve input order
+in the report, and are not transactions. A move cannot depend on another
+move in the same batch; split dependent moves and preview each separately.
+No batch or unknown write is automatically replayed.
+
+Separately, SDK-only `put_or_create` and `patch_or_create` require explicit
+`AllowCollectionCreation` when preparing the preview. PUT replaces the name
+and parent and can clear existing relations; PATCH changes only supplied
+fields. A missing key requires a name, and Zotero may still create a key
+that vanishes between the final read and save. A validated 204 acknowledges
+that route and library version, not whether the key was created or updated;
+read the key back to inspect it. These two methods are not used by the CLI.
+
+The [standalone SDK example](examples/collection_writes/main.mbt) writes and
+reads back a collection on its own temporary loopback fixture:
+
+```sh
+(cd examples/collection_writes && moon run . --target native --deny-warn)
+```
+
 ## Read direct item children
 
 `zotctl item children KEY` takes one parent key and uses the

@@ -26,7 +26,7 @@ pub fn CollectionKey::parse(value : String) -> CollectionKey raise ClientError {
 }
 
 ///|
-/// Read-only requests for the selected library.
+/// Browse and prepare collection writes in the selected library.
 ///
 /// ```mbt check
 /// test {
@@ -131,12 +131,17 @@ async fn Collections::read_collection_detail(
   key : CollectionKey,
   cached : Collection?,
   operation : String,
+  write_library? : Int64,
 ) -> ConditionalRead[Collection] {
+  let actual_library = match write_library {
+    Some(_) => write_library
+    None => cached.map(c => c.library_id)
+  }
   let (id, reply) = self.collection_read(
     "collections/\{key.0}",
     operation,
     conditional=cached.map(c => (c.server_id, c.version.0)),
-    actual_library?=cached.map(c => c.library_id),
+    actual_library?,
   )
   if reply.status == 304 && cached is Some(previous) {
     validate_collection_not_modified(reply, previous.version.0, operation)
@@ -162,7 +167,7 @@ async fn Collections::read_collection_detail(
     collection_version(reply, operation) == collection.version.0 else {
     raise invalid
   }
-  guard cached is None || cached.unwrap().library_id == collection.library_id else {
+  if actual_library is Some(id) && id != collection.library_id {
     raise diagnostic(LibraryMismatch, operation~, status=200)
   }
   Modified(collection)
@@ -178,13 +183,11 @@ async fn Collections::collection_read(
 ) -> (ServerId, Reply) {
   let client = self.library.client
   let (id, headers) = client.bound_headers(strict_instance=true)
+  let library = self.library.target_id()
+  let library_path = library.collection_api_path(actual_library)
   // `/users/0` follows the current account; an empty 304 cannot prove it.
-  let (library_path, anchored) = match
-    (self.library.target_id(), actual_library) {
-    (Personal, Some(user)) if user > 0L => ("users/\{user}", true)
-    (Personal, _) => ("users/0", false)
-    (Group(_) as library, _) => (library.api_path(), true)
-  }
+  let anchored = library is Group(_) ||
+    (actual_library is Some(user) && user > 0L)
   if conditional is Some((cached_id, version)) {
     guard cached_id.0 == id.0 else {
       raise diagnostic(InstanceChanged, operation~)
@@ -207,6 +210,17 @@ async fn Collections::collection_read(
     raise diagnostic(InvalidResponse, operation~, status=reply.status)
   }
   (id, reply)
+}
+
+///|
+fn LibraryId::collection_api_path(
+  self : LibraryId,
+  actual_library : Int64?,
+) -> String {
+  match (self, actual_library) {
+    (Personal, Some(user)) if user > 0L => "users/\{user}"
+    _ => self.api_path()
+  }
 }
 
 ///|
@@ -414,6 +428,7 @@ async fn Collections::read_collection_list(
   since : Int64?,
   cached : Page[Collection]?,
   operation : String,
+  write_library? : Int64,
 ) -> ConditionalRead[Page[Collection]] {
   let route = if top { "collections/top" } else { "collections" }
   let query_path = collection_page_path(route, start, limit, since, operation)
@@ -429,7 +444,7 @@ async fn Collections::read_collection_list(
     }
     origin.actual_library
   } else {
-    None
+    write_library
   }
   let (id, reply) = self.collection_read(
     query_path,

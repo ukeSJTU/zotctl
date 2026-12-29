@@ -26,9 +26,12 @@ fn collection_selector_arg() -> @clap.Arg {
 fn collection_command() -> @clap.Command {
   @clap.Command::new("collection")
   .about(
-    "Browse live collections by key, exact name, or full path. Use name:NAME or key:KEY to disambiguate.",
+    "Browse and write live collections by key, exact name, or full path. Use name:NAME or key:KEY to disambiguate.",
   )
   .subcommand_required(true)
+  .subcommand(collection_create_command())
+  .subcommand(collection_update_command())
+  .subcommand(collection_move_command())
   .subcommand(
     collection_bounds(
       collection_scope(

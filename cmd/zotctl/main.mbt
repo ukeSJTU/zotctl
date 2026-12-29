@@ -532,6 +532,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
         "list" => run_collection_list(options)
         "get" => run_collection_get(options)
         "tree" => run_collection_tree(options)
+        "create" => run_collection_create(options)
+        "update" => run_collection_update(options, moving=false)
+        "move" => run_collection_update(options, moving=true)
         _ => run_collection_items(options)
       }
     }

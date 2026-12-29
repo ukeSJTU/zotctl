@@ -194,6 +194,15 @@ pub struct Collection {
   // private fields
 }
 
+pub(all) struct CollectionCreate {
+  name : String
+  parent : CollectionSelector?
+}
+
+pub(all) enum CollectionCreationConsent {
+  AllowCollectionCreation
+}
+
 pub struct CollectionKey(String)
 pub fn CollectionKey::parse(String) -> Self raise ClientError
 
@@ -201,6 +210,12 @@ pub struct CollectionNode {
   collection : Collection
   depth : Int32
   path : Array[String]
+}
+
+pub(all) enum CollectionParentChange {
+  KeepParent
+  SetParent(CollectionSelector)
+  RootParent
 }
 
 pub(all) enum CollectionSelector {
@@ -223,6 +238,66 @@ pub struct CollectionTree {
   // private fields
 }
 
+pub(all) struct CollectionUpdate {
+  selector : CollectionSelector
+  name : String?
+  parent : CollectionParentChange
+}
+
+pub struct CollectionWriteChange {
+  key : CollectionKey?
+  before : Collection?
+  name : String
+  parent : CollectionKey?
+  clears_relations : Bool
+}
+
+pub enum CollectionWriteCheck {
+  NoCollectionCheck
+  CollectionCandidates(ReadOnlyArray[CollectionKey], Bool)
+  CurrentCollection(CollectionWriteObservation)
+  CollectionKeyAbsent
+}
+
+pub struct CollectionWriteObservation {
+  key : CollectionKey
+  name : String
+  parent : CollectionKey?
+  version : ObjectVersion
+  matches : Bool
+}
+
+type CollectionWriteOperation
+pub fn CollectionWriteOperation::report(Self) -> CollectionWriteReport?
+pub async fn CollectionWriteOperation::submit(Self, grant? : Authorization) -> CollectionWriteReport
+
+pub enum CollectionWriteOutcome {
+  CollectionSaved(CollectionKey, ObjectVersion?)
+  NoCollectionChange
+  CollectionRejected(Failure)
+  CollectionConflict(Failure)
+  Unknown(Failure)
+}
+
+pub struct CollectionWritePreview {
+  server_id : ServerId
+  library : LibraryId
+  entries : ReadOnlyArray[CollectionWriteChange]
+  // private fields
+}
+pub fn CollectionWritePreview::needs_write(Self) -> Bool
+pub fn CollectionWritePreview::operation(Self) -> CollectionWriteOperation
+
+pub struct CollectionWriteReport {
+  library_version : LibraryVersion?
+  entries : ReadOnlyArray[CollectionWriteResult]
+}
+
+pub struct CollectionWriteResult {
+  outcome : CollectionWriteOutcome
+  check : CollectionWriteCheck
+}
+
 type Collections
 pub async fn Collections::children(Self, CollectionSelector, start? : Int32, limit? : Int32, all? : Bool) -> Page[Collection]
 pub async fn Collections::get(Self, CollectionKey) -> Collection
@@ -230,6 +305,12 @@ pub async fn Collections::get_if_modified(Self, CollectionKey, Collection) -> Co
 pub async fn Collections::items(Self, CollectionSelector, start? : Int32, limit? : Int32, top? : Bool, recursive? : Bool, all? : Bool) -> Page[Item]
 pub async fn Collections::list(Self, start? : Int32, limit? : Int32, top? : Bool, all? : Bool, since? : Int64) -> Page[Collection]
 pub async fn Collections::list_if_modified(Self, Page[Collection], start? : Int32, limit? : Int32, top? : Bool, since? : Int64) -> ConditionalRead[Page[Collection]]
+pub async fn Collections::patch_or_create(Self, CollectionKey, CollectionCreationConsent, name? : String, parent? : CollectionParentChange) -> CollectionWritePreview
+pub async fn Collections::preview_create(Self, String, parent? : CollectionSelector) -> CollectionWritePreview
+pub async fn Collections::preview_create_many(Self, Array[CollectionCreate]) -> CollectionWritePreview
+pub async fn Collections::preview_update(Self, CollectionSelector, name? : String, parent? : CollectionParentChange) -> CollectionWritePreview
+pub async fn Collections::preview_update_many(Self, Array[CollectionUpdate]) -> CollectionWritePreview
+pub async fn Collections::put_or_create(Self, CollectionKey, CollectionCreationConsent, String, parent? : CollectionSelector) -> CollectionWritePreview
 pub async fn Collections::resolve(Self, CollectionSelector) -> Collection
 pub async fn Collections::tags(Self, CollectionSelector, start? : Int32, limit? : Int32, top? : Bool) -> Page[CollectionTag]
 pub async fn Collections::tree(Self) -> CollectionTree
