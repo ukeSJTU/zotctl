@@ -384,3 +384,99 @@ async test "group CreateOperation rejects exactly a group ID equal to a grant ke
     write_paths=[path],
   )
 }
+
+///|
+priv enum GroupCreateGrantCollision {
+  ParentKey
+  InstanceId
+}
+
+///|
+async test "group CreateOperation rejects exact parent and instance grant collisions before preflight" {
+  for
+    (kind, id, key, target) in [
+      (ParentKey, "writer", "ABCD2345", "7"),
+      (InstanceId, "InstanceGrantMarker", "InstanceGrantMarker", "personal"),
+    ] {
+    let colliding_parent = kind is ParentKey
+    let path = if colliding_parent {
+      "/api/groups/7/items"
+    } else {
+      "/api/users/0/items"
+    }
+    create_service(
+      conn => {
+        conn.send_response(200, "Created", extra_headers={
+          "Zotero-Server-ID": id,
+          "Last-Modified-Version": "12",
+        })
+        conn.text.write(
+          group_write_report(
+            target,
+            if colliding_parent {
+              Some("BBBB2345")
+            } else {
+              None
+            },
+          ).stringify(),
+        )
+      },
+      (client, paths, tokens, _) => {
+        let grant = client.authorize("Synthetic collision writer")
+        let items = client.group_library(@zotctl.GroupId::parse("7")).items()
+        let draft = @zotctl.NewItem::note(
+          Text("DraftBodySentinel"),
+          parent=@zotctl.ItemKey::parse("ABCD2345"),
+        )
+        let collision = items.create(draft)
+        paths.clear()
+        let failure = refused(collision, grant)
+        assert_true(
+          failure.reason is InputError &&
+          failure.http_status is None &&
+          failure.item_key is None &&
+          failure.retry_after_seconds is None,
+        )
+        assert_eq(failure.operation, "items.create")
+        assert_false(@debug.to_string(failure).contains(key))
+        assert_true(
+          collision.outcome() is None && paths.is_empty() && tokens.is_empty(),
+        )
+        let other = if colliding_parent {
+          items.create(
+            @zotctl.NewItem::note(
+              Text("DraftBodySentinel"),
+              parent=@zotctl.ItemKey::parse("BBBB2345"),
+            ),
+          )
+        } else {
+          client
+          .personal_library()
+          .items()
+          .create(@zotctl.NewItem::note(Text("DraftBodySentinel")))
+        }
+        assert_true(other.submit(grant) is Created(_, _))
+        assert_eq(
+          paths,
+          if colliding_parent {
+            ["/api/", path + "/BBBB2345", path]
+          } else {
+            ["/api/", path]
+          },
+        )
+        assert_eq(tokens.length(), 1)
+        paths.clear()
+        assert_true(refused(collision, grant).reason is AuthRequired)
+        assert_true(collision.outcome() is None && paths.is_empty())
+      },
+      id~,
+      key~,
+      remember=false,
+      write_paths=[path],
+      get=(req, conn) => {
+        assert_eq(req.path, path + "/BBBB2345")
+        group_write_parent(conn, "7", "9", key="BBBB2345")
+      },
+    )
+  }
+}

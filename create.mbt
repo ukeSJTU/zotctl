@@ -64,9 +64,9 @@ pub fn CreateOperation::outcome(self : CreateOperation) -> CreateOutcome? {
 /// the selected library before submitting once. There is no separate check
 /// that a group exists. The explicit grant must match the service and instance;
 /// it does not establish group edit permission. A single-use grant is spent at
-/// possible dispatch and cannot then be used in another library. A group ID whose
-/// canonical decimal spelling exactly equals the grant key is rejected before
-/// preflight, without spending the grant.
+/// possible dispatch and cannot then be used in another library. A group write
+/// is rejected before preflight, without spending the grant, if the canonical
+/// group ID, parent key, or instance ID exactly equals the grant key.
 /// Inspect outcome after cancellation. An unknown write is not replayed;
 /// its read-only check is limited to the selected library and even a unique
 /// match is not proof of creation. Do not recreate an unknown write.
@@ -100,7 +100,12 @@ pub async fn CreateOperation::submit(
     raise diagnostic(AuthRequired, operation="items.create")
   }
   let target_id = library.target_id()
-  if target_id is Group(group) && group.0.to_string() == grant.key {
+  if target_id is Group(group) &&
+    (
+      group.0.to_string() == grant.key ||
+      grant.server_id.0 == grant.key ||
+      self.draft.parent.map(k => k.0) == Some(grant.key)
+    ) {
     raise diagnostic(InputError, operation="items.create")
   }
   let headers : Map[@http.CaseInsensitiveString, String] = {

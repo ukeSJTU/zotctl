@@ -82,10 +82,12 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`
-and `export` accept a group target. `note create` accepts a group target only
-with `--dry-run`; it does not fall back to the personal library. CLI export
-supports BibTeX only. Use `--all` to ignore the configured page size, not an
-explicit `--limit`.
+and `export` accept a group target. Without `--dry-run`, `note create`
+attempts to write to the effective library without confirmation, including a
+group selected by the environment or configuration file. It does not fall
+back to the personal library. See the [note creation warning](#preview-a-note-from-the-terminal).
+CLI export supports BibTeX only. Use `--all` to ignore the configured page
+size, not an explicit `--limit`.
 
 ### Apply settings to local requests
 
@@ -160,8 +162,9 @@ of origin. Preview does not request permission, write, reserve the target, or
 guarantee that a subsequent write will succeed. The SDK can create group
 notes individually or in successive batches. It can also preview and strictly
 replace existing notes in the same group with explicit authorization.
-CLI `note create --dry-run` also supports both kinds of library; CLI
-submission supports only the personal library.
+CLI `note create` also supports both kinds of library. Without `--dry-run`,
+it attempts to write to the effective library, including a group selected
+by the environment or configuration file. See the [note creation warning](#preview-a-note-from-the-terminal).
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -341,12 +344,15 @@ permission, or write. JSON reports `meta.dry_run`, the canonical target in
 `meta.library`, the instance in `meta.server_id`, the intended `data.after`,
 and the observed `data.parent_version` (null for standalone notes).
 
-**Omitting `--dry-run` can write to the personal library without confirmation.**
-This includes `--library personal` overriding a valid group setting. If the
-effective target is a group, omitting `--dry-run` fails before contacting the
-service or accessing credentials. Use only a trusted local endpoint: an
-instance ID selects a saved grant, not an authenticated server. The command
-rechecks the target before sending one note.
+**Omitting `--dry-run` attempts to write to the selected library without confirmation.**
+A group selected by the environment or configuration file is a write target
+even without `--library`. An explicit `--library personal` overrides either.
+Group notes are shared with group members and may sync beyond this device.
+Permission is tied to the instance, not the library, and does not prove the
+group is writable. Use only a trusted local endpoint: an instance ID selects
+a saved grant, not an authenticated server. Before sending one note, the
+command rechecks the instance and any parent in the same library. The
+recheck cannot rule out a change before dispatch.
 
 - A usable saved grant takes priority (`restored`). Otherwise Zotctl can
   request permission only with terminal stdin and stderr and without
@@ -355,12 +361,13 @@ rechecks the target before sending one note.
   Automatic saving requires an explicitly absent entry on both checks;
   a concurrent change between the last check and save is not excluded.
   Use `auth request` explicitly to replace a stale grant.
-- Success returns the new key, object version, parent (or null) and
-  `meta.storage`. This is a submission report, not an independent read-back.
-  For example, inspect the new key with `zotctl item get ABCD2345`.
-- No write is retried. On `WRITE_UNKNOWN` (exit 5), inspect the response
-  keys, candidates and scan completeness in `error.details`. Check Zotero
-  before trying again, even after an individual item failure.
+- Success returns the new key, object version, parent (or null), and the
+  canonical `meta.library` and `meta.storage`. This is a submission report,
+  not an independent read-back. Inspect the new key in the same library.
+- No write is retried. On `WRITE_UNKNOWN` (exit 5), inspect the original
+  library and instance, response keys, candidates and scan completeness in
+  `error.details`. A matching candidate does not establish success. Check
+  Zotero before trying again, even after an individual item failure.
 
 ## Read back the new child
 
@@ -402,8 +409,9 @@ between discovery and delivery.
 
 A grant is scoped to its service and instance. A single-use grant is consumed
 at possible dispatch and cannot then be used in any library. Preflight failure
-does not consume it. A group ID whose canonical decimal text exactly equals
-the grant key is refused before preflight without consuming the grant.
+does not consume it. A group write is refused before preflight, without
+consuming the grant, if its canonical group ID, parent key, or instance ID
+exactly equals the grant key.
 
 - `Created(key, version)` reports the new object's identity, not a read-back.
 - `Failed(code)` is the service's per-item failure, not proof of rollback.
@@ -821,10 +829,11 @@ nonpositive version returns `InputError`. A different library then returns
 last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
 the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 `Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
-is `LIBRARY_MISMATCH` (exit 2). The CLI accepts a group target for
+is `LIBRARY_MISMATCH` (exit 2). For reads and exports, the CLI accepts a group target for
 [`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
 [`item children`](#read-direct-item-children), [`search`](#search-across-pages)
-and [`export`](#export-selected-books-and-articles).
+and [`export`](#export-selected-books-and-articles). For writes, see the
+[warning for `note create`](#preview-a-note-from-the-terminal).
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -948,8 +957,8 @@ and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
 Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-from-the-sdk)
 or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
 [submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
-authorization. The CLI supports [group creation previews](#preview-a-note-from-the-terminal)
-with `note create --dry-run`, not group submission.
+authorization. The CLI supports [previewing and submitting a single note](#preview-a-note-from-the-terminal)
+in the selected library. Use `--dry-run` to preview without attempting a write.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group

@@ -20,6 +20,7 @@ fn stored_payload(raw : Bytes) -> Bytes {
 ///|
 async fn submit_note(
   client : @sdk.Client,
+  items : @sdk.Items,
   plan : @sdk.CreatePreview,
   draft : @sdk.NewItem,
   options : @clap.ArgMatches,
@@ -61,9 +62,10 @@ async fn submit_note(
       (g, state)
     }
   }
-  let op = client.personal_library().items().create(draft)
+  let library = note_library_name(plan.library)
+  let op = items.create(draft)
   let result = op.submit(grant) catch {
-    @sdk.ClientError(f) => return report_failure(json, f, storage~)
+    @sdk.ClientError(f) => return report_failure(json, f, library~, storage~)
     e => raise e
   }
   let (key, version) = match result {
@@ -86,13 +88,13 @@ async fn submit_note(
         storage~,
       )
     }
-    Rejected(f) => return report_failure(json, f, storage~)
+    Rejected(f) => return report_failure(json, f, library~, storage~)
     Unknown(u) => {
       let (reason, _, _) = failure_label(u.failure)
       let details : Map[String, Json] = {
         "operation": Json::string(u.failure.operation),
         "index": 0,
-        "library": "personal",
+        "library": note_library_name(u.library),
         "server_id": Json::string(u.server_id.0),
         "parent": match u.parent {
           None => null
@@ -131,8 +133,13 @@ async fn submit_note(
       None => "standalone"
       Some(k) => "parent " + k.0
     }
+    let library_suffix = if plan.library is Group(_) {
+      "; library: " + library
+    } else {
+      ""
+    }
     return @stdio.stdout.text.write(
-      "Created note \{key.0} version \{version.0} (\{target}); credential: \{storage}\n",
+      "Created note \{key.0} version \{version.0} (\{target})\{library_suffix}; credential: \{storage}\n",
     )
   }
   let parent : Json = match plan.parent {
@@ -147,7 +154,7 @@ async fn submit_note(
     },
     "meta": {
       "schema_version": 1,
-      "library": "personal",
+      "library": library,
       "server_id": plan.server_id.0,
       "storage": storage,
     },

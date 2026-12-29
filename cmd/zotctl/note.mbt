@@ -27,7 +27,7 @@ fn note_command() -> @clap.Command {
   .subcommand(
     local_options(
       @clap.Command::new("create").about(
-        "Group targets require --dry-run. For personal targets, omitting --dry-run writes without confirmation. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
+        "Omitting --dry-run writes without confirmation to the selected library, including a group selected by environment or config. Permission does not prove the library is writable. Group notes are shared and may sync. On WRITE_UNKNOWN, do not retry blindly. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
       ),
     )
     .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
@@ -119,12 +119,6 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
   let values = request_item_settings(options)
   let client = request_client(values)
   let (items, library) = item_target(values, client~)
-  if !dry_run && library != "personal" {
-    return report(
-      json, "INVALID_CONFIG", "INVALID_CONFIG: group libraries require --dry-run",
-      2,
-    )
-  }
   let plan = items.preview_create(draft) catch {
     @sdk.ClientError(f) if f.reason is InputError =>
       return report(
@@ -138,7 +132,7 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
     e => raise e
   }
   if !dry_run {
-    return submit_note(client, plan, draft, options)
+    return submit_note(client, items, plan, draft, options)
   }
   print_preview(plan, json)
 }
@@ -178,10 +172,7 @@ async fn print_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
       "schema_version": 1,
       "dry_run": true,
       "server_id": plan.server_id.0,
-      "library": match plan.library {
-        Personal => "personal"
-        Group(id) => format_group_target(id)
-      },
+      "library": note_library_name(plan.library),
     },
   }
   let kind = if plan.parent is None { "standalone" } else { "child" }
@@ -191,4 +182,12 @@ async fn print_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
     "Dry run: create " + kind + " note " + terminal_json(result)
   }
   @stdio.stdout.text.write(output + "\n")
+}
+
+///|
+fn note_library_name(library : @sdk.LibraryId) -> String {
+  match library {
+    Personal => "personal"
+    Group(id) => format_group_target(id)
+  }
 }
