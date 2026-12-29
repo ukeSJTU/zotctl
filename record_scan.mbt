@@ -8,7 +8,8 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   | FULLTEXT_CHANGES
   | FULLTEXT_ATTACHMENT
   | FULLTEXT_GET) ||
-  is_reading_record_operation(self.operation)
+  is_reading_record_operation(self.operation) ||
+  self.operation.has_prefix("collections.")
 }
 
 ///|

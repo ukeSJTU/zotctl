@@ -1,7 +1,4 @@
 ///|
-pub struct CollectionKey(String)
-
-///|
 pub enum Creator {
   Person(String, String, String)
   Institution(String, String)
@@ -114,7 +111,7 @@ fn bibliography(fields : Map[String, Json]) -> BibliographicData raise {
   })
   let collections = entries("collections").map(value => {
     guard value is String(key) else { fail("invalid collection") }
-    CollectionKey(ItemKey::parse(key).0)
+    CollectionKey::parse(key)
   })
   let doi = text("DOI")
   {

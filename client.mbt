@@ -102,10 +102,15 @@ async fn get(req : Request, timeout : Int32, catalog_version? : Int32) -> Reply 
         header.code == 200 &&
         (req.requires_record_instance() || catalog_version is Some(_))
       ) ||
+      (header.code == 304 && req.operation.has_prefix("collections.")) ||
       (
         header.code == 404 &&
         req.operation
-        is (FULLTEXT_ATTACHMENT | FULLTEXT_GET | ATTACHMENT_UPLOAD)
+        is (FULLTEXT_ATTACHMENT
+        | FULLTEXT_GET
+        | ATTACHMENT_UPLOAD
+        | "collections.get"
+        | "collections.get_if_modified")
       ) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
@@ -165,6 +170,17 @@ async fn get(req : Request, timeout : Int32, catalog_version? : Int32) -> Reply 
 }
 
 ///|
+/// Structured failure reasons. `VersionConflict` includes an inconsistent
+/// collection scan or a collection that changed after its initial proof.
+///
+/// ```mbt check
+/// test {
+///   let is_conflict : (@zotctl.Reason) -> Bool = reason => {
+///     reason is VersionConflict
+///   }
+///   ignore(is_conflict)
+/// }
+/// ```
 #derive(Eq, Debug)
 pub enum Reason {
   InputError
@@ -177,6 +193,7 @@ pub enum Reason {
   InvalidResponse
   UnsupportedVersion
   InstanceChanged
+  VersionConflict
   LibraryMismatch
   Connection
   Timeout

@@ -81,13 +81,17 @@ fn raw_title(item : @sdk.Item) -> String {
 }
 
 ///|
-fn list_table(entries : Array[@sdk.Item], library : String) -> String {
+fn list_table(
+  entries : Array[@sdk.Item],
+  library : String,
+  format~ : (String) -> String = cell,
+) -> String {
   let rows = [["Library", "Key", "Type", "Version", "Title"]]
   for item in entries {
     let title = raw_title(item)
     rows.push(
       [library, item.key.0, item.item_type, item.version.0.to_string(), title].map(
-        cell,
+        format,
       ),
     )
   }

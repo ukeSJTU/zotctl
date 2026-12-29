@@ -1329,6 +1329,75 @@ pass a single page from `items.list(top=true)` to
 The cached library version must be positive. Only a 304 means `NotModified`;
 a 200 returns `Modified(page)`, even for an empty page.
 
+## Browse collections
+
+Collection browsing is read-only and does not load credentials. Use `--library
+personal` (the default) or `--library group:<id>` with the usual environment
+and config settings. The commands below require a local Zotero service:
+
+```sh
+zotctl collection list --top --library group:7
+zotctl collection list --parent 'Research/Transformer' --all
+zotctl collection get 'name:ABCD2345' --json
+zotctl collection tree --json
+zotctl collection items 'Research/Transformer' --recursive --top --start 0 --limit 10 --refs
+```
+
+A selector that looks like a valid Zotero key is treated as a key; use
+`key:ABCD2345` to require a key or `name:ABCD2345` to match that exact name.
+Unprefixed selectors with `/` are complete paths from a root. Matching is
+case-sensitive, with no prefix matching and no empty path segments. For a
+literal name containing `/`, use `name:A/B` or the collection's key. If a
+name or path matches multiple collections, stderr lists every candidate key
+and its path; choose a key to disambiguate. `tree --json` returns a stable
+preorder with zero-based `depth`, a component array `path`, and each raw
+`collection` object.
+
+`list` browses all collections by default. Use `--top` for roots, or `--parent`
+for one parent's direct children. `items` includes eligible child items by
+default; `--top` restricts the member list to top-level items. `--recursive`
+scans only the selected subtree and removes duplicates before applying page
+bounds. `list` and `items` accept `--start`, `--limit`, or `--all` without
+explicit bounds. `items --keys` and `--refs` emit only item keys from the
+requested page and cannot be combined with each other or with `--json`.
+Ordinary multi-page browsing may report `LIBRARY_CHANGED`. Trees, name/path
+resolution, and recursive member scans reject inconsistent snapshots instead
+of emitting partial results. An absent collection exits 1, ambiguity exits 2,
+and a changed instance or conflicting version exits 4.
+
+The SDK exposes `Library::collections()` for either library type. `get` takes
+a `CollectionKey`; `resolve`, `children`, `items`, and `tags` accept `Key(key)`,
+`Name(name)`, or `Path([root, child, ...])`. The SDK path components may contain
+literal slashes. `list` and scoped queries return `Page` values. `tags` covers
+one collection (optionally its top-level members) and reports the service's
+library-wide count for each tag/type pair, not a count within the collection.
+`get_if_modified` uses the cached object's version, and `list_if_modified`
+uses the cached single page's library version with the original query bounds,
+`top`, and `since`. Cached versions used for revalidation must be positive. A
+known positive personal user ID is pinned to `/users/<id>`; failures never
+fall back to `/users/0`. For anonymous personal records (ID 0), or pages that
+have never proved a positive personal ID, revalidation fetches and validates a
+fresh response without a conditional header. Empty pages do not establish an
+ID, and an unsolicited 304 cannot reuse a cache entry. An accepted 304 must
+carry the same instance and a version no greater than the requested version;
+a list 304 must also report the cached total. A `Modified` empty increment
+is not `NotModified`.
+
+Scoped reads check the live collection before and after the range query to
+avoid accepting an unscoped result from Zotero for a missing collection.
+Member rows are also checked for membership, using parent items for child
+rows. These checks do not turn separate HTTP requests into an atomic server
+snapshot. A 404 only proves a collection is absent if it comes from the bound
+instance.
+
+The [standalone SDK example](examples/collection_browse/main.mbt) resolves a
+path and reads its members using only a temporary loopback service:
+
+```sh
+(cd examples/collection_browse && moon run . --target native --deny-warn)
+moon test tests/collections.mbtx --target native --deny-warn
+```
+
 ## Read direct item children
 
 `zotctl item children KEY` takes one parent key and uses the
@@ -2049,6 +2118,7 @@ moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn
 moon test tests/library.mbtx --deny-warn  # library discovery and details against a synthetic service
+moon test tests/collections.mbtx --deny-warn  # isolated Release CLI with loopback and credential substitutes
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 moon test tests/schema.mbtx --target native --deny-warn  # global schema directories and snapshot output
 ```

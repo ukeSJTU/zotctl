@@ -16,10 +16,11 @@ fn Reply::require_collection_success(
 }
 
 ///|
-priv struct ItemPageIdentity {
+priv struct PageIdentity {
   // Keep the normalized, library-relative path separate to check options first.
   query_path : String
   library : LibraryId
+  actual_library : Int64?
 }
 
 ///|
@@ -89,7 +90,7 @@ fn decode_page(
     identity: if scope is DirectChildren(_) {
       None
     } else {
-      Some({ query_path, library, })
+      Some({ query_path, library, actual_library: None, })
     },
     entries: values,
     total,

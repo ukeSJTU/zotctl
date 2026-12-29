@@ -52,6 +52,7 @@ fn command() -> @clap.Command {
   )
   .subcommand(config_command())
   .subcommand(library_command())
+  .subcommand(collection_command())
   .subcommand(note_command())
   .subcommand(annotation_command())
   .subcommand(attachment_command())
@@ -261,6 +262,8 @@ fn failure_label(f : @sdk.Failure) -> (String, String, Int32) {
     LibraryMismatch =>
       ("LIBRARY_MISMATCH", "Cached item belongs to a different library", 2)
     InstanceChanged => ("INSTANCE_CHANGED", "Zotero instance changed", 4)
+    VersionConflict =>
+      ("VERSION_CONFLICT", "Zotero version changed during the read", 4)
     NotFound => ("ITEM_NOT_FOUND", "Item not found", 1)
     Connection => ("CONNECTION_FAILED", "Could not connect to Zotero", 1)
     Timeout => ("TIMEOUT", "Zotero request timed out", 1)
@@ -523,6 +526,15 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
+    Some(("collection", collection)) => {
+      let (action, options) = collection.subcommand().unwrap()
+      match action {
+        "list" => run_collection_list(options)
+        "get" => run_collection_get(options)
+        "tree" => run_collection_tree(options)
+        _ => run_collection_items(options)
+      }
+    }
     Some(("library", library)) => {
       let (action, options) = library.subcommand().unwrap()
       if action == "get" {

@@ -11,6 +11,10 @@ import {
 pub const VERSION : String = "0.1.0"
 
 // Errors
+pub suberror AmbiguousCollections {
+  AmbiguousCollections(Array[CollectionNode])
+}
+
 #derive(@debug.Debug)
 pub suberror ClientError {
   ClientError(Failure)
@@ -179,7 +183,56 @@ pub async fn Client::schema(Self) -> Schema
 pub fn Client::schema_catalog(Self) -> SchemaCatalog
 pub async fn Client::server_info(Self) -> ServerInfo
 
+pub struct Collection {
+  key : CollectionKey
+  name : String
+  parent : CollectionKey?
+  version : ObjectVersion
+  library : LibraryId
+  server_id : ServerId
+  raw : @json.Json
+  // private fields
+}
+
 pub struct CollectionKey(String)
+pub fn CollectionKey::parse(String) -> Self raise ClientError
+
+pub struct CollectionNode {
+  collection : Collection
+  depth : Int32
+  path : Array[String]
+}
+
+pub(all) enum CollectionSelector {
+  Key(CollectionKey)
+  Name(String)
+  Path(Array[String])
+}
+
+pub struct CollectionTag {
+  tag : String
+  tag_type : Int64
+  num_items : Int64
+  raw : @json.Json
+}
+
+pub struct CollectionTree {
+  entries : Array[CollectionNode]
+  version : LibraryVersion
+  server_id : ServerId
+  // private fields
+}
+
+type Collections
+pub async fn Collections::children(Self, CollectionSelector, start? : Int32, limit? : Int32, all? : Bool) -> Page[Collection]
+pub async fn Collections::get(Self, CollectionKey) -> Collection
+pub async fn Collections::get_if_modified(Self, CollectionKey, Collection) -> ConditionalRead[Collection]
+pub async fn Collections::items(Self, CollectionSelector, start? : Int32, limit? : Int32, top? : Bool, recursive? : Bool, all? : Bool) -> Page[Item]
+pub async fn Collections::list(Self, start? : Int32, limit? : Int32, top? : Bool, all? : Bool, since? : Int64) -> Page[Collection]
+pub async fn Collections::list_if_modified(Self, Page[Collection], start? : Int32, limit? : Int32, top? : Bool, since? : Int64) -> ConditionalRead[Page[Collection]]
+pub async fn Collections::resolve(Self, CollectionSelector) -> Collection
+pub async fn Collections::tags(Self, CollectionSelector, start? : Int32, limit? : Int32, top? : Bool) -> Page[CollectionTag]
+pub async fn Collections::tree(Self) -> CollectionTree
 
 pub enum ConditionalRead[T] {
   Modified(T)
@@ -438,6 +491,7 @@ pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all?
 type Library
 pub fn Library::annotations(Self) -> Annotations
 pub fn Library::attachments(Self) -> Attachments
+pub fn Library::collections(Self) -> Collections
 pub fn Library::fulltext(Self) -> Fulltext
 pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
@@ -618,6 +672,7 @@ pub enum Reason {
   InvalidResponse
   UnsupportedVersion
   InstanceChanged
+  VersionConflict
   LibraryMismatch
   Connection
   Timeout
