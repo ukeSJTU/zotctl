@@ -421,10 +421,20 @@ async test "single and multi item selections only emit complete results" {
   assert_eq(r.exit_code, 0)
   assert_true(
     @json.parse(r.stdout_text())
-    is { "data": ["ABCD2345"], "meta": { "server_id": "fixture-01", .. }, .. },
+    is {
+      "data": ["ABCD2345"],
+      "meta": { "server_id": "fixture-01", "user_id": 0, .. },
+      ..
+    },
   )
   let (batch, _) = detail(["ABCD2345", "ABCD2345", "--keys"])
   assert_eq(batch.stdout_text(), "ABCD2345\n")
+  let (refs, _) = detail(["ABCD2345", "ABCD2345", "--refs"])
+  assert_eq(refs.exit_code, 0)
+  assert_true(
+    @json.parse(refs.stdout_text())
+    is { "data": ["ABCD2345"], "meta": { "user_id": 0, .. }, .. },
+  )
   let (bad, _) = detail(["ABCD2345", "bad", "EFGH5678", "--refs"])
   assert_eq(bad.exit_code, 5)
   assert_eq(bad.stdout_text(), "")

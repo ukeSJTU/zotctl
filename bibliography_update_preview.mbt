@@ -33,16 +33,22 @@ pub struct ItemUpdatePreview {
   library : LibraryId
   priv items : Items
   priv actual_library : Int64?
-  priv patch : ItemPatch
-  priv rows : Array[BibliographyUpdateRow?]
+  priv kind : ItemUpdateKind
+  priv rows : Array[ItemUpdateRow?]
 }
 
 ///|
-priv struct BibliographyUpdateRow {
+priv enum ItemUpdateKind {
+  BibliographyFields(ItemPatch)
+  DirectMembership(MembershipBinding)
+}
+
+///|
+priv struct ItemUpdateRow {
   item : Item
   explicit : Map[String, Json]
   changed : Map[String, Json]
-  rules : BibliographyRules
+  rules : BibliographyRules?
 }
 
 ///|
@@ -69,13 +75,17 @@ pub async fn Items::preview_update(
 
 ///|
 /// Preview a same-library selection. A repeated key takes its first input index.
+/// An observed personal user ID binds the selection to that account; zero
+/// only verifies that the service still reports anonymous access.
 ///
 /// ```mbt check
 /// test {
 ///   let items = @zotctl.Client::new().personal_library().items()
 ///   let key = @zotctl.ItemKey::parse("ABCD2345")
 ///   let patch = @zotctl.ItemPatch::parse("{\"title\":\"Revision\"}")
-///   let plan = async fn() { items.preview_update_many([key], patch) }
+///   let plan = async fn() {
+///     items.preview_update_many([key], patch, personal_user_id=7L)
+///   }
 ///   ignore(plan)
 /// }
 /// ```
@@ -83,7 +93,15 @@ pub async fn Items::preview_update_many(
   self : Items,
   keys : Array[ItemKey],
   patch : ItemPatch,
+  personal_user_id? : Int64,
 ) -> ItemUpdatePreview {
+  guard personal_user_id is None ||
+    (
+      self.library.target_id() is Personal &&
+      personal_user_id.unwrap_or(0L) >= 0L
+    ) else {
+    raise diagnostic(InputError, operation=ITEM_UPDATE)
+  }
   let keys = keys.copy()
   let client = self.library.client
   let info = client.attachment_write_server()
@@ -91,14 +109,17 @@ pub async fn Items::preview_update_many(
   let seen : Set[String] = Set([])
   let entries = []
   let rows = []
-  let mut actual_library = None
+  let mut actual_library = personal_user_id
   for index, key in keys {
     if seen.contains(key.0) {
       continue
     }
     seen.insert(key.0)
     try {
-      let item = self.read_bibliography_target(key)
+      let item = self.read_bibliography_target(
+        key,
+        actual_library?=personal_user_id,
+      )
       let actual = @string.parse_int64(item.record_library_id(), radix=10)
       guard actual_library is None || actual_library == Some(actual) else {
         raise diagnostic(LibraryMismatch, operation=ITEM_UPDATE)
@@ -130,7 +151,7 @@ pub async fn Items::preview_update_many(
     library: self.library.target_id(),
     items: self,
     actual_library,
-    patch,
+    kind: BibliographyFields(patch),
     rows,
   }
 }
@@ -171,6 +192,8 @@ async fn Items::read_bibliography_target(
       }
       raise diagnostic(NotFound, operation~, status~, item_key=key)
     }
+    400 if library is Personal && actual_library.unwrap_or(0L) > 0L =>
+      raise diagnostic(LibraryMismatch, operation~, status~)
     412 if strict_instance => raise invalid
     412 => raise diagnostic(InstanceChanged, operation~, status~)
     401 => raise diagnostic(AuthRequired, operation~, status~)
@@ -240,7 +263,7 @@ fn preview_bibliography_row(
   item : Item,
   patch : ItemPatch,
   schema : Schema,
-) -> (Json, BibliographyUpdateRow) raise ClientError {
+) -> (Json, ItemUpdateRow) raise ClientError {
   plan_bibliography_fields(item, patch, schema) catch {
     ClientError(f) => {
       let operation = match f.operation.strip_prefix("new_bibliography.") {
@@ -257,7 +280,7 @@ fn plan_bibliography_fields(
   item : Item,
   patch : ItemPatch,
   schema : Schema,
-) -> (Json, BibliographyUpdateRow) raise ClientError {
+) -> (Json, ItemUpdateRow) raise ClientError {
   let key = item.key
   let invalid = diagnostic(InputError, operation=ITEM_UPDATE, item_key=key)
   guard item.version.0 > 0L &&
@@ -302,76 +325,86 @@ fn plan_bibliography_fields(
     }
   }
   if !changes.is_empty() {
-    if !(data.get("extra") is (None | Some(String("")))) {
+    validate_bibliography_replay(data, changed, schema, rules, key)
+  }
+  (Json::object(changes), { item, explicit, changed, rules: Some(rules), })
+}
+
+///|
+fn validate_bibliography_replay(
+  data : Map[String, Json],
+  changed : Map[String, Json],
+  schema : Schema,
+  rules : BibliographyRules,
+  key : ItemKey,
+) -> Unit raise ClientError {
+  if !(data.get("extra") is (None | Some(String("")))) {
+    raise diagnostic(
+      InputError,
+      operation="items.update.unsafe_extra",
+      item_key=key,
+    )
+  }
+  for field, value in data {
+    if changed.contains(field) || reserved_bibliography_field(field) {
+      continue
+    }
+    if rules.fields.get(field) == Some("ISBN") && value != Json::string("") {
+      // Zotero re-hyphenates ISBNs when replaying old data. The schema
+      // cannot establish that a nonempty ISBN is already stable.
       raise diagnostic(
         InputError,
-        operation="items.update.unsafe_extra",
+        operation="items.update.unsafe_isbn",
         item_key=key,
       )
     }
-    for field, value in data {
-      if changed.contains(field) || reserved_bibliography_field(field) {
-        continue
-      }
-      if rules.fields.get(field) == Some("ISBN") && value != Json::string("") {
-        // Zotero re-hyphenates ISBNs when replaying old data. The schema
-        // cannot establish that a nonempty ISBN is already stable.
-        raise diagnostic(
-          InputError,
-          operation="items.update.unsafe_isbn",
-          item_key=key,
-        )
-      }
-      if rules.fields.get(field) is Some(canonical) {
-        guard canonical == field &&
-          safe_retained_bibliography_field(field, value) else {
-          raise diagnostic(
-            InputError,
-            operation="items.update.unsafe_field",
-            item_key=key,
-          )
-        }
-      } else if schema.knows_bibliography_field(field) {
+    if rules.fields.get(field) is Some(canonical) {
+      guard canonical == field && safe_retained_bibliography_field(field, value) else {
         raise diagnostic(
           InputError,
           operation="items.update.unsafe_field",
           item_key=key,
         )
       }
+    } else if schema.knows_bibliography_field(field) {
+      raise diagnostic(
+        InputError,
+        operation="items.update.unsafe_field",
+        item_key=key,
+      )
     }
-    if data.get("collections") is Some(collections) {
-      // Zotero replays retained memberships and deduplicates them when saving.
-      ignore(bibliography_collections(collections)) catch {
-        _ =>
-          raise diagnostic(
-            InputError,
-            operation="items.update.unsafe_collections",
-            item_key=key,
-          )
-      }
+  }
+  if data.get("collections") is Some(collections) {
+    // Zotero replays retained memberships and deduplicates them when saving.
+    ignore(bibliography_collections(collections)) catch {
+      _ =>
+        raise diagnostic(
+          InputError,
+          operation="items.update.unsafe_collections",
+          item_key=key,
+        )
     }
-    if !changed.contains("creators") &&
-      data.get("creators") is Some(Array(creators)) {
-      let normalized = normalize_update_creators(creators, rules.roles) catch {
-        _ =>
-          raise diagnostic(
-            InputError,
-            operation="items.update.unsafe_creators",
-            item_key=key,
-          )
-      }
-      guard equivalent_bibliography_value(
-        "creators",
-        Json::array(normalized),
-        Json::array(creators),
-      ) else {
+  }
+  if !changed.contains("creators") &&
+    data.get("creators") is Some(Array(creators)) {
+    let normalized = normalize_update_creators(creators, rules.roles) catch {
+      _ =>
         raise diagnostic(
           InputError,
           operation="items.update.unsafe_creators",
           item_key=key,
         )
-      }
+    }
+    guard equivalent_bibliography_value(
+      "creators",
+      Json::array(normalized),
+      Json::array(creators),
+    ) else {
+      raise diagnostic(
+        InputError,
+        operation="items.update.unsafe_creators",
+        item_key=key,
+      )
     }
   }
-  (Json::object(changes), { item, explicit, changed, rules, })
 }

@@ -1519,6 +1519,73 @@ path and reads its members using only a temporary loopback service:
 moon test tests/collections.mbtx --target native --deny-warn
 ```
 
+## Add or remove direct collection memberships
+
+```sh
+zotctl collection add 'Research/Reading' ABCD2345 EFGH5678 --dry-run --json
+zotctl collection remove 'key:CHLD2345' ABCD2345 --non-interactive
+zotctl search 'transformer' --library group:7 --all --refs |
+  zotctl collection add 'Research/Reading' --library group:7 --stdin --dry-run
+```
+
+These commands use the same key, exact name and full path selectors as
+`collection items`. `remove` only removes the specified direct relationship:
+it does not delete anything or remove memberships in nested collections.
+`add` appends the collection to the existing list if absent. Repeated keys
+use their first input position; already satisfied items are checked but are
+not written. `--dry-run` shows only collection membership differences; it
+never loads credentials. Omit it to execute a fresh preview with authorization
+rules identical to `item update`. Use positional keys **or** `--stdin`, never
+both. Stdin accepts a complete `--refs` document, not newline-separated keys.
+Use `set -o pipefail` in shells that support it to see upstream query failures:
+zero-byte stdin is a no-op, not evidence that a query succeeded.
+
+Nonempty personal item selections include `meta.user_id` from the original
+query (still schema version 1). This prevents a selection from being applied
+to the same keys under another logged-in account. If this evidence is
+missing, regenerate the selection. The value `0` verifies that the local
+service still reports anonymous access, but does not identify a unique
+account. Neither a matching instance nor a matching numeric route alone
+makes reads and writes atomic. Group selections retain the existing format.
+Export continues to accept its existing structured and bare-key formats.
+
+Eligible targets are live top-level bibliographic items, independent notes,
+and independent `linked_url` attachments whose original data can safely go
+through Zotero's full replay. No child is automatically replaced by its
+parent. Stored and linked-file attachments, including entries with a legacy,
+relative, or absolute path, are not updated: the write could normalize a path,
+and an unchanged filename in a response is not proof it did not. Linked URL
+records must have no path or filename. The current check accepts omitted or
+empty charset values, not names that Zotero may canonicalize. Attachment
+metadata and note bodies must be replay-safe. For attachment titles and URLs,
+the conservative normalization check accepts ASCII and unified Han characters;
+use percent-encoded URLs where appropriate. Nonempty Extra or ISBN can
+make bibliography replay unsafe.
+Invalid or duplicated membership keys are never treated as an empty list.
+
+Writes use only the original item key, positive object version, and complete
+new membership list. Batches carry at most 50 changes. The collection and
+selector are rechecked across authorization and preflight, but a collection
+can still change after the last read and before Zotero saves an item. When an
+outcome is unknown, the SDK reads only the original target keys for current
+state; matching membership does not establish which request caused it. It
+never automatically replays a write. For batch errors (exit 5), inspect the
+per-item report on stdout and diagnostics on stderr before acting again.
+Execution identifies the collection by key; only a preview shows its name.
+A first request explicitly refused for lack of authorization returns exit 3
+and only stderr; a later refusal preserves earlier results.
+
+The SDK exposes `Collections::add_items` and `Collections::remove_items`,
+which return a preview. For keys from a personal item page, pass its
+`Page::personal_user_id()` as `personal_user_id?` to bind the account. Call
+`.operation().submit(authorize=...)` to execute that bound plan. The
+[standalone Native example](examples/collection_membership/main.mbt)
+uses only a temporary loopback service and an in-memory synthetic grant:
+
+```sh
+(cd examples/collection_membership && moon run . --target native --deny-warn)
+```
+
 ## Create, rename and move collections
 
 ```sh

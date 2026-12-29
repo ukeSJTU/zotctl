@@ -51,6 +51,7 @@ fn record_page_bounds(
 
 ///|
 priv struct RecordScan {
+  personal_users : PersonalUsers
   entries : Array[Item]
   server_id : ServerId
   version : LibraryVersion
@@ -69,11 +70,16 @@ async fn Items::scan_records(
   let entries = []
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let mut library_id = anchor.map(item => item.record_library_id())
+  let mut personal_users = match anchor {
+    Some(item) => NoPersonalUser.observe(item)
+    None => NoPersonalUser
+  }
   for start = 0, limit = 100, expected = None {
     let page = self.fetch_page(query, scope, start, limit, None, operation)
     if expected is Some(identity) && identity != (page.total, page.version.0) {
       raise invalid
     }
+    personal_users = personal_users.merge(page.personal_users)
     for item in page.entries {
       validate(item)
       let row_id = item.record_library_id()
@@ -91,7 +97,12 @@ async fn Items::scan_records(
     }
     guard page.next_start is Some(next) else {
       guard records.length() == page.total else { raise invalid }
-      break { entries, server_id: page.server_id, version: page.version, }
+      break {
+        entries,
+        server_id: page.server_id,
+        version: page.version,
+        personal_users,
+      }
     }
     continue next,
       (page.total - next).min(100),
@@ -123,6 +134,7 @@ fn[T] RecordScan::page(
   let next = first + length
   {
     identity: None,
+    personal_users: self.personal_users,
     entries: matches[first:next].to_owned(),
     total,
     next_start: if next < total {

@@ -2,6 +2,7 @@
 priv struct SelectionSource {
   server_id : String
   library : String
+  user_id : Int64?
 }
 
 ///|
@@ -46,7 +47,7 @@ async fn read_selection() -> (Array[String], SelectionSource?) {
       }
       keys.push(key)
     }
-    (keys, Some({ server_id: id, library, }))
+    (keys, Some({ server_id: id, library, user_id: None, }))
   } else {
     let lines = text
       .replace_all(old="\r\n", new="\n")
@@ -119,16 +120,32 @@ fn selecting(options : @clap.ArgMatches) -> Bool {
 }
 
 ///|
+async fn[T] report_refs_account_mismatch() -> T {
+  report(
+    false, "LIBRARY_MISMATCH", "Selection spans different personal accounts", 2,
+  )
+}
+
+///|
 async fn print_selection(
   options : @clap.ArgMatches,
   id : @sdk.ServerId,
   keys : Array[String],
   library~ : String = "personal",
+  user_id? : Int64,
 ) -> Unit {
   if options.get_flag("refs") {
+    let meta : Map[String, Json] = {
+      "server_id": id.0,
+      "schema_version": 1,
+      "library": library,
+    }
+    if !keys.is_empty() && user_id is Some(user) {
+      meta["user_id"] = Json::number(user.to_double(), repr=user.to_string())
+    }
     let doc : Json = {
       "data": Json::array(keys.map(Json::string)),
-      "meta": { "server_id": id.0, "schema_version": 1, "library": library },
+      "meta": Json::object(meta),
     }
     @stdio.stdout.text.write(doc.stringify() + "\n")
   } else if !keys.is_empty() {

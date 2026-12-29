@@ -250,6 +250,23 @@ async test "note list validates the selected parent and accepts simultaneous sta
 }
 
 ///|
+async test "note list refs carries the personal identity through projection" {
+  let note = record("NATA2345", "\"itemType\":\"note\",\"note\":\"fixture\"")
+  let (result, _) = reading_cli(["note", "list", "--refs"], [
+    (200, "1", "1", "[\{note}]"),
+  ])
+  assert_eq(result.exit_code, 0, msg=result.stderr_text())
+  assert_true(
+    @json.parse(result.stdout_text())
+    is {
+      "data": ["NATA2345"],
+      "meta": { "library": "personal", "user_id": 0, .. },
+      ..
+    },
+  )
+}
+
+///|
 async test "annotation list uses full typed scan and returns only attached filtered keys in refs despite configured limit" {
   let attachment = record(
     "ATTA2345",

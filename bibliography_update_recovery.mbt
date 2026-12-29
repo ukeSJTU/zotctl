@@ -21,7 +21,7 @@ pub enum ItemUpdateCheck {
 ///|
 async fn ItemUpdateOperation::check_bibliography_batch(
   self : ItemUpdateOperation,
-  batch : Array[(Int32, BibliographyUpdateRow)],
+  batch : Array[(Int32, ItemUpdateRow)],
 ) -> Unit {
   let plan = self.plan
   for (position, _) in batch {
@@ -34,7 +34,9 @@ async fn ItemUpdateOperation::check_bibliography_batch(
     .any(pair => self.outcomes[pair.0] is (Unknown(_) | Conflict(_))) {
     return
   }
+  self.confirm_membership_before_result()
   ignore(plan.items.library.client.attachment_write_server())
+  let observed : Array[(Int32, ItemUpdateRow, ItemUpdateCheck)] = []
   for (position, row) in batch {
     if !(self.outcomes[position] is (Unknown(_) | Conflict(_))) {
       continue
@@ -46,7 +48,7 @@ async fn ItemUpdateOperation::check_bibliography_batch(
       )
       Current(
         current.version,
-        row.explicit_matches(current),
+        plan.kind.matches_intent(row, current),
         row.retained_matches(current),
       )
     } catch {
@@ -55,11 +57,31 @@ async fn ItemUpdateOperation::check_bibliography_batch(
         CheckFailed(f)
       e => raise e
     }
-    self.checks[position] = check
-    if check is Current(version, true, true) &&
-      version.0 >= row.item.version.0 &&
-      self.unchanged_receipts.contains(position) {
-      self.outcomes[position] = Unchanged
+    if plan.kind is DirectMembership(_) {
+      observed.push((position, row, check))
+    } else {
+      self.apply_item_update_check(position, row, check)
     }
+  }
+  if plan.kind is DirectMembership(_) {
+    self.confirm_membership_before_result()
+    for (position, row, check) in observed {
+      self.apply_item_update_check(position, row, check)
+    }
+  }
+}
+
+///|
+fn ItemUpdateOperation::apply_item_update_check(
+  self : ItemUpdateOperation,
+  position : Int32,
+  row : ItemUpdateRow,
+  check : ItemUpdateCheck,
+) -> Unit {
+  self.checks[position] = check
+  if check is Current(version, true, true) &&
+    version.0 >= row.item.version.0 &&
+    self.unchanged_receipts.contains(position) {
+    self.outcomes[position] = Unchanged
   }
 }

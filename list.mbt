@@ -74,7 +74,9 @@ fn decode_page(
     _ => raise diagnostic(InvalidResponse, operation~, status=200)
   }
 
+  let mut personal_users = NoPersonalUser
   for item in values {
+    personal_users = personal_users.observe(item)
     let link = item.parent_key(operation~)
     if scope is ItemsByType(kind) && item.item_type != kind {
       raise diagnostic(InvalidResponse, operation~, status=200)
@@ -87,6 +89,7 @@ fn decode_page(
   }
   let next = offset + values.length()
   {
+    personal_users,
     identity: if scope is DirectChildren(_) {
       None
     } else {
@@ -217,6 +220,7 @@ fn ItemQuery::check_bounds(
 
 ///|
 priv struct Scan {
+  personal_users : PersonalUsers
   records : Map[String, Item]
   server_id : ServerId
   version : LibraryVersion
@@ -228,6 +232,7 @@ fn Scan::to_page(self : Scan) -> Page[Item] {
   let entries = self.records.values().to_array()
   {
     identity: None,
+    personal_users: self.personal_users,
     entries,
     total: entries.length(),
     start: 0,
@@ -251,6 +256,7 @@ async fn Items::scan_pages(
   let records : Map[String, Item] = Map([])
   let mut version = 0L
   let mut changed = false
+  let mut personal_users = NoPersonalUser
   // Follow offsets, never URLs supplied in Link. Shrink the initial bound
   // after deletions and do not chase concurrent additions indefinitely.
   for offset = 0, size = 100, bound = 2147483647 {
@@ -265,6 +271,7 @@ async fn Items::scan_pages(
     }
     version = library_version
     for item in values {
+      personal_users = personal_users.observe(item)
       if !records.contains(item.key.0) {
         records[item.key.0] = item
       }
@@ -279,6 +286,7 @@ async fn Items::scan_pages(
 
   {
     records,
+    personal_users,
     server_id: self.library.client.instance.unwrap(),
     version: LibraryVersion(version),
     warnings: if changed {

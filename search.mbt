@@ -7,6 +7,7 @@ pub struct LibraryVersion(Int64)
 ///|
 pub struct Page[T] {
   priv identity : PageIdentity?
+  priv personal_users : PersonalUsers
   start : Int32
   limit : Int32?
   entries : Array[T]
@@ -16,6 +17,62 @@ pub struct Page[T] {
   server_id : ServerId
   warnings : Array[String]
   sources : Map[String, Array[String]]
+}
+
+///|
+priv enum PersonalUsers {
+  NoPersonalUser
+  PersonalUser(Int64)
+  ConflictingPersonalUsers
+}
+
+///|
+fn PersonalUsers::observe(self : PersonalUsers, item : Item) -> PersonalUsers {
+  guard item.library is Personal else { return self }
+  let id = @string.parse_int64(item.record_library_id(), radix=10) catch {
+    _ => panic()
+  }
+  self.merge(PersonalUser(id))
+}
+
+///|
+fn PersonalUsers::merge(
+  self : PersonalUsers,
+  other : PersonalUsers,
+) -> PersonalUsers {
+  match (self, other) {
+    (NoPersonalUser, _) => other
+    (_, NoPersonalUser) => self
+    (PersonalUser(a), PersonalUser(b)) if a == b => self
+    _ => ConflictingPersonalUsers
+  }
+}
+
+///|
+/// The actual personal user ID observed in the item's query, not the route's
+/// user ID. Zero denotes anonymous access and does not identify an account.
+/// Conflicting source records raise `LibraryMismatch`.
+///
+/// ```mbt check
+/// test {
+///   let user = (page : @zotctl.Page[@zotctl.Item]) => page.personal_user_id()
+///   ignore(user)
+/// }
+/// ```
+pub fn[T] Page::personal_user_id(self : Page[T]) -> Int64? raise ClientError {
+  self.personal_users.selection_user_id("page.personal_user_id")
+}
+
+///|
+fn PersonalUsers::selection_user_id(
+  self : PersonalUsers,
+  operation : String,
+) -> Int64? raise ClientError {
+  match self {
+    NoPersonalUser => None
+    PersonalUser(id) => Some(id)
+    ConflictingPersonalUsers => raise diagnostic(LibraryMismatch, operation~)
+  }
 }
 
 ///|
@@ -206,6 +263,7 @@ async fn Items::ancestor(
   self : Items,
   records : Map[String, Item],
   key : String,
+  observe : (Item) -> Unit,
 ) -> Item {
   let seen : Map[String, Bool] = Map([])
   for current = records[key] {
@@ -216,7 +274,9 @@ async fn Items::ancestor(
     }
     seen[parent] = true
     if !records.contains(parent) {
-      records[parent] = self.get(parent_key)
+      let item = self.get(parent_key)
+      observe(item)
+      records[parent] = item
     }
     continue records[parent]
   }
@@ -264,8 +324,11 @@ pub async fn Items::search(
   let hits : Array[Item] = []
   let sources : Map[String, Array[String]] = Map([])
   let candidates = records.keys().to_array()
+  let mut personal_users = page.personal_users
   for key in candidates {
-    let target = self.ancestor(records, key)
+    let target = self.ancestor(records, key, item => {
+      personal_users = personal_users.observe(item)
+    })
     if !query.include_children ||
       query.author is Some(_) ||
       query.year is Some(_) {
@@ -297,6 +360,7 @@ pub async fn Items::search(
     start,
     limit,
     identity: None,
+    personal_users,
     entries,
     total,
     next_start: if next < total {

@@ -72,10 +72,27 @@ fn normalize_update_creators(
 }
 
 ///|
-fn BibliographyUpdateRow::explicit_matches(
-  self : BibliographyUpdateRow,
+fn ItemUpdateKind::matches_intent(
+  self : ItemUpdateKind,
+  row : ItemUpdateRow,
   item : Item,
 ) -> Bool {
+  match self {
+    BibliographyFields(_) => row.explicit_matches(item)
+    DirectMembership(_) => {
+      guard item.version.0 > 0L &&
+        item.item_type == row.item.item_type &&
+        item.raw is { "data": { "collections": actual, .. }, .. } &&
+        row.explicit.get("collections") is Some(expected) else {
+        return false
+      }
+      same_membership_keys(expected, actual)
+    }
+  }
+}
+
+///|
+fn ItemUpdateRow::explicit_matches(self : ItemUpdateRow, item : Item) -> Bool {
   guard item.data is Bibliography(_) &&
     item.version.0 > 0L &&
     item.item_type == self.item.item_type &&
@@ -97,8 +114,8 @@ fn BibliographyUpdateRow::explicit_matches(
 }
 
 ///|
-fn BibliographyUpdateRow::retained_matches(
-  self : BibliographyUpdateRow,
+fn ItemUpdateRow::retained_matches(
+  self : ItemUpdateRow,
   item : Item,
   include_explicit~ : Bool = false,
 ) -> Bool {
@@ -118,11 +135,12 @@ fn BibliographyUpdateRow::retained_matches(
     if same_update_json(value, actual) {
       continue
     }
+    guard self.rules is Some(rules) else { return false }
     if field == "creators" && value is Array(before) && actual is Array(after) {
-      let left = normalize_update_creators(before, self.rules.roles) catch {
+      let left = normalize_update_creators(before, rules.roles) catch {
         _ => return false
       }
-      let right = normalize_update_creators(after, self.rules.roles) catch {
+      let right = normalize_update_creators(after, rules.roles) catch {
         _ => return false
       }
       if same_update_json(Json::array(left), Json::array(right)) {
@@ -138,7 +156,7 @@ fn BibliographyUpdateRow::retained_matches(
       continue
     }
     if !reserved_bibliography_field(field) &&
-      self.rules.fields.get(field) == Some(field) &&
+      rules.fields.get(field) == Some(field) &&
       value is String(text) &&
       actual is String(_) {
       let expected = bibliography_text(text, field) catch { _ => return false }

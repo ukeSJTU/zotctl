@@ -542,6 +542,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
         "create" => run_collection_create(options)
         "update" => run_collection_update(options, moving=false)
         "move" => run_collection_update(options, moving=true)
+        "add" => run_collection_membership(options, true)
+        "remove" => run_collection_membership(options, false)
         _ => run_collection_items(options)
       }
     }
@@ -583,11 +585,22 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
         e => raise e
       }
       if selecting(options) {
+        let user_id = if options.get_flag("refs") && library == "personal" {
+          guard value.raw is { "library": { "id": id, .. }, .. } else {
+            panic()
+          }
+          Some(@string.parse_int64(id.stringify(), radix=10)) catch {
+            _ => panic()
+          }
+        } else {
+          None
+        }
         return print_selection(
           options,
           value.server_id,
           [value.key.0],
           library~,
+          user_id?,
         )
       }
       if !json {

@@ -67,11 +67,13 @@ async fn Collections::collection_item_page(
     collection_version(reply, operation) != version.0 {
     raise diagnostic(VersionConflict, operation~, status=200)
   }
+  let mut personal_users = NoPersonalUser
   let page = decode_collection_page(reply, id, start, limit, operation, raw => {
     let item = decode_item(raw, id, library=collection.library) catch {
       _ => raise diagnostic(InvalidResponse, operation~, status=200)
     }
     item.validate_collection_member(collection, operation)
+    personal_users = personal_users.observe(item)
     item
   })
   let parents : Map[String, Item] = Map([])
@@ -93,6 +95,7 @@ async fn Collections::collection_item_page(
           e => raise e
         }
       parent.validate_collection_member(collection, operation)
+      personal_users = personal_users.observe(parent)
       parent.confirm_membership(collection.key, operation)
       parents[parent_key.0] = parent
       read_parent = true
@@ -102,7 +105,7 @@ async fn Collections::collection_item_page(
   if read_parent {
     self.confirm_selection(collection, ancestors, operation)
   }
-  page
+  { ..page, personal_users, }
 }
 
 ///|
@@ -171,6 +174,7 @@ async fn Collections::recursive_collection_items(
   let (root, _) = tree.select_collection(selector, operation)
   let merged : Map[String, Item] = Map([])
   let mut depth = None
+  let mut personal_users = NoPersonalUser
   for node in tree.entries {
     match depth {
       None if node.collection.key.0 != root.key.0 => continue
@@ -179,13 +183,15 @@ async fn Collections::recursive_collection_items(
       _ => ()
     }
     let ancestors = tree.collection_ancestors(node.collection)
-    self.scan_collection_members(
-      node.collection,
-      ancestors,
-      tree.version,
-      top,
-      merged,
-      operation,
+    personal_users = personal_users.merge(
+      self.scan_collection_members(
+        node.collection,
+        ancestors,
+        tree.version,
+        top,
+        merged,
+        operation,
+      ),
     )
   }
   let entries = merged.values().to_array()
@@ -193,6 +199,7 @@ async fn Collections::recursive_collection_items(
     entries,
     server_id: tree.server_id,
     version: tree.version,
+    personal_users,
   }
   scan.page(entries, start, limit, all)
 }
@@ -206,9 +213,10 @@ async fn Collections::scan_collection_members(
   top : Bool,
   merged : Map[String, Item],
   operation : String,
-) -> Unit {
+) -> PersonalUsers {
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let seen : Set[String] = Set([])
+  let mut personal_users = NoPersonalUser
   for start = 0, limit = 100, expected = None {
     self.confirm_selection(collection, ancestors, operation)
     let page = self.collection_item_page(
@@ -223,6 +231,7 @@ async fn Collections::scan_collection_members(
     guard expected is None || expected == Some(page.total) else {
       raise invalid
     }
+    personal_users = personal_users.merge(page.personal_users)
     for item in page.entries {
       guard !seen.contains(item.key.0) else { raise invalid }
       seen.insert(item.key.0)
@@ -238,7 +247,7 @@ async fn Collections::scan_collection_members(
     }
     guard page.next_start is Some(next) else {
       guard seen.length() == page.total else { raise invalid }
-      break
+      break personal_users
     }
     continue next, (page.total - next).min(100), Some(page.total)
   }

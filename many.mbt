@@ -14,10 +14,27 @@ pub struct Lookup {
 
 ///|
 pub struct LookupReport {
+  priv personal_users : PersonalUsers
   entries : Array[Lookup]
   server_id : ServerId?
   version : LibraryVersion?
   warnings : Array[String]
+}
+
+///|
+/// Read the actual personal user ID of the lookup's source records. Zero
+/// means anonymous; differing source users raise `LibraryMismatch`.
+///
+/// ```mbt check
+/// test {
+///   let user = (lookup : @zotctl.LookupReport) => lookup.personal_user_id()
+///   ignore(user)
+/// }
+/// ```
+pub fn LookupReport::personal_user_id(
+  self : LookupReport,
+) -> Int64? raise ClientError {
+  self.personal_users.selection_user_id("lookup.personal_user_id")
 }
 
 ///|
@@ -59,6 +76,7 @@ pub async fn Items::get_many(
   let mut version : LibraryVersion? = None
   let mut server_id = None
   let mut changed = false
+  let mut personal_users = NoPersonalUser
   for start = 0; start < valid.length(); start = start + 50 {
     let end = if valid.length() - start < 50 {
       valid.length()
@@ -72,6 +90,7 @@ pub async fn Items::get_many(
       None,
       "items.get_many",
     )
+    personal_users = personal_users.merge(page.personal_users)
     if !page.warnings.is_empty() ||
       (version is Some(v) && v.0 != page.version.0) {
       changed = true
@@ -91,6 +110,7 @@ pub async fn Items::get_many(
     entries.push({ key, index, result: results.get(key).unwrap_or(InvalidKey), })
   }
   {
+    personal_users,
     entries,
     server_id,
     version,

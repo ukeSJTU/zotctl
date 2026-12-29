@@ -152,6 +152,50 @@ async fn update_cli_schema(conn : @http.ServerConnection) -> Unit {
 }
 
 ///|
+async test "item update does not ignore a personal selection's known account" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      assert_true(req.headers.get("Zotero-API-Key") is None)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/7/items/ABCD2345" =>
+          conn.send_response(400, "Other account", extra_headers={
+            "Zotero-Server-ID": "A:1",
+          })
+        "/api/users/0/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":8},"data":{"itemType":"journalArticle","title":"Other account"}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, paths) => {
+      let selection =
+        #|{"data":["ABCD2345"],"meta":{"schema_version":1,"server_id":"A:1","library":"personal","user_id":7}}
+      let input = home + "/selection"
+      @fs.write_text(input, selection)
+      let r = update_process(
+        executable,
+        home,
+        ["--stdin", "--title", "Changed", "--dry-run", "--json"],
+        stdin=FromFile(input),
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("LIBRARY_MISMATCH"))
+      assert_false(paths.contains("/api/users/0/items/ABCD2345"))
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
 async test "item update writes with the isolated remembered credential then reads back the original personal key" {
   let written = Ref(false)
   with_update_process(

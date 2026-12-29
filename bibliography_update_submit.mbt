@@ -195,8 +195,15 @@ pub async fn ItemUpdateOperation::submit(
           self.check_bibliography_batch(batch)
           if self.dispatched {
             self.recheck_skipped_bibliographies()
+            self.confirm_membership_before_result()
           }
           continue
+        }
+        if self.plan.kind is DirectMembership(_) {
+          self.recheck_skipped_bibliographies()
+          self.confirm_membership_before_result()
+          // A proved skip before permission cannot stand in for the post-permission read.
+          self.invalidate_skipped_bibliography_evidence()
         }
         guard authorize is Some(acquire) else {
           raise diagnostic(AuthRequired, operation=ITEM_UPDATE)
@@ -209,6 +216,11 @@ pub async fn ItemUpdateOperation::submit(
     let interrupted = self.submit_bibliography_batch(ready, grant)
     if @async.is_being_cancelled() {
       @async.pause()
+    }
+    if self.plan.kind is DirectMembership(_) &&
+      interrupted is Err(f) &&
+      ready.iter().all(pair => self.outcomes[pair.0] is Rejected(_)) {
+      raise ClientError(f)
     }
     self.check_bibliography_batch(batch)
     if interrupted is Err(f) {
@@ -224,8 +236,19 @@ pub async fn ItemUpdateOperation::submit(
   if !self.dispatched {
     self.invalidate_skipped_bibliography_evidence()
     self.recheck_skipped_bibliographies()
+    self.confirm_membership_before_result()
   }
   self.report()
+}
+
+///|
+async fn ItemUpdateOperation::confirm_membership_before_result(
+  self : ItemUpdateOperation,
+) -> Unit {
+  if self.plan.kind is DirectMembership(binding) {
+    errdefer self.invalidate_skipped_bibliography_evidence()
+    binding.confirm()
+  }
 }
 
 ///|
@@ -262,7 +285,7 @@ async fn ItemUpdateOperation::recheck_skipped_bibliographies(
         key,
         actual_library?=plan.actual_library,
       )
-      let intent = row.explicit_matches(current)
+      let intent = plan.kind.matches_intent(row, current)
       let retained = row.retained_matches(current)
       self.checks[position] = Current(current.version, intent, retained)
       if current.version.0 == row.item.version.0 && intent && retained {
@@ -280,6 +303,11 @@ async fn ItemUpdateOperation::recheck_skipped_bibliographies(
         self.checks[position] = Absent
         Missing(f)
       }
+      ClientError(f) if plan.kind is DirectMembership(_) &&
+        malformed_membership_snapshot(f) => {
+        self.checks[position] = CheckFailed(f)
+        Rejected(f)
+      }
       e => raise e
     }
   }
@@ -288,7 +316,7 @@ async fn ItemUpdateOperation::recheck_skipped_bibliographies(
 ///|
 async fn ItemUpdateOperation::submit_bibliography_batch(
   self : ItemUpdateOperation,
-  pending : Array[(Int32, BibliographyUpdateRow)],
+  pending : Array[(Int32, ItemUpdateRow)],
   grant : Authorization,
 ) -> Result[Unit, Failure] {
   let plan = self.plan
@@ -322,8 +350,29 @@ async fn ItemUpdateOperation::submit_bibliography_batch(
         pending.iter().all(pair => !pair.1.item.key.0.contains(grant.key)) else {
         raise diagnostic(InputError, operation=ITEM_UPDATE)
       }
+      if plan.kind is DirectMembership(binding) {
+        guard !path.contains(grant.key) &&
+          binding.proof
+          .iter()
+          .all(row => {
+            !row.key.0.contains(grant.key) && !row.name.contains(grant.key)
+          }) &&
+          pending
+          .iter()
+          .all(pair => {
+            guard pair.1.explicit.get("collections") is Some(Array(wanted)) else {
+              return false
+            }
+            wanted
+            .iter()
+            .all(value => value is String(key) && !key.contains(grant.key))
+          }) else {
+          raise diagnostic(InputError, operation=COLLECTION_MEMBERSHIP)
+        }
+      }
       let (send, blocked) = plan.revalidate_bibliography_rows(pending)
       self.recheck_skipped_bibliographies()
+      self.confirm_membership_before_result()
       gate.lock.acquire()
       defer gate.lock.release()
       if gate.revision != revision || client.remaining() > 0 {
@@ -345,10 +394,17 @@ async fn ItemUpdateOperation::submit_bibliography_batch(
 ///|
 async fn ItemUpdatePreview::revalidate_bibliography_rows(
   self : ItemUpdatePreview,
-  pending : Array[(Int32, BibliographyUpdateRow)],
-) -> (Array[(Int32, BibliographyUpdateRow)], Array[(Int32, ItemUpdateOutcome)]) {
+  pending : Array[(Int32, ItemUpdateRow)],
+) -> (Array[(Int32, ItemUpdateRow)], Array[(Int32, ItemUpdateOutcome)]) {
   let client = self.items.library.client
-  let schema = client.schema_at(client.attachment_write_server())
+  let info = client.attachment_write_server()
+  let bibliography = match self.kind {
+    BibliographyFields(patch) => Some((patch, client.schema_at(info)))
+    DirectMembership(binding) => {
+      binding.confirm()
+      None
+    }
+  }
   let send = []
   let blocked : Array[(Int32, ItemUpdateOutcome)] = []
   for (position, row) in pending {
@@ -359,6 +415,11 @@ async fn ItemUpdatePreview::revalidate_bibliography_rows(
     ) catch {
       ClientError(f) if f.reason is NotFound => {
         blocked.push((position, ItemUpdateOutcome::Missing(f)))
+        continue
+      }
+      ClientError(f) if self.kind is DirectMembership(_) &&
+        malformed_membership_snapshot(f) => {
+        blocked.push((position, ItemUpdateOutcome::Rejected(f)))
         continue
       }
       e => raise e
@@ -373,22 +434,35 @@ async fn ItemUpdatePreview::revalidate_bibliography_rows(
       blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
       continue
     }
-    let (_, revalidated) = preview_bibliography_row(now, self.patch, schema) catch {
-      ClientError(f) if f.reason is InputError => {
-        blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+    if bibliography is Some((patch, schema)) {
+      let (_, revalidated) = preview_bibliography_row(now, patch, schema) catch {
+        ClientError(f) if f.reason is InputError => {
+          blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+          continue
+        }
+        e => raise e
+      }
+      if !same_update_json(
+          Json::object(row.changed),
+          Json::object(revalidated.changed),
+        ) ||
+        !same_update_json(
+          Json::object(row.explicit),
+          Json::object(revalidated.explicit),
+        ) {
+        blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
         continue
       }
-      e => raise e
     }
-    if !same_update_json(
-        Json::object(row.changed),
-        Json::object(revalidated.changed),
-      ) ||
-      !same_update_json(
-        Json::object(row.explicit),
-        Json::object(revalidated.explicit),
-      ) {
-      blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
+    if self.kind is DirectMembership(_) && now.data is Bibliography(_) {
+      let rules = validate_membership_bibliography(now, client.schema_at(info)) catch {
+        ClientError(f) if f.reason is InputError => {
+          blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+          continue
+        }
+        e => raise e
+      }
+      send.push((position, { ..row, rules: Some(rules), }))
       continue
     }
     send.push((position, row))
@@ -397,7 +471,7 @@ async fn ItemUpdatePreview::revalidate_bibliography_rows(
 }
 
 ///|
-fn update_batch_payload(rows : Array[(Int32, BibliographyUpdateRow)]) -> Bytes {
+fn update_batch_payload(rows : Array[(Int32, ItemUpdateRow)]) -> Bytes {
   @utf8.encode(
     Json::array(
       rows.map(pair => {
@@ -417,7 +491,7 @@ async fn ItemUpdateOperation::send_bibliography_batch(
   self : ItemUpdateOperation,
   request : Request,
   bytes : Bytes,
-  pending : Array[(Int32, BibliographyUpdateRow)],
+  pending : Array[(Int32, ItemUpdateRow)],
   grant : Authorization,
 ) -> Result[Unit, Failure]? {
   let client = self.plan.items.library.client
@@ -467,14 +541,8 @@ async fn ItemUpdateOperation::send_bibliography_batch(
       if !self.decode_bibliography_batch(parsed, pending) {
         return Some(Err(invalid))
       }
-    } else if reply.status is (401 | 403) &&
-      reply.headers.get("Zotero-Server-ID") == Some(self.plan.server_id.0) {
+    } else if self.plan.update_request_refusal(reply) is Some(reason) {
       self.has_batch_results = previous_batch_results
-      let reason = if reply.status == 401 {
-        Reason::AuthRequired
-      } else {
-        Reason::ReadOnly
-      }
       let ClientError(failure) = diagnostic(
         reason,
         operation=ITEM_UPDATE,
@@ -482,6 +550,9 @@ async fn ItemUpdateOperation::send_bibliography_batch(
       )
       for (position, _) in pending {
         self.outcomes[position] = Rejected(failure)
+      }
+      if self.plan.kind is DirectMembership(_) {
+        return Some(Err(failure))
       }
     } else {
       let delay = client.record_cooldown(reply)
@@ -510,10 +581,41 @@ async fn ItemUpdateOperation::send_bibliography_batch(
 }
 
 ///|
+fn ItemUpdatePreview::update_request_refusal(
+  self : ItemUpdatePreview,
+  reply : Reply,
+) -> Reason? {
+  let source = reply.headers.get("Zotero-Server-ID")
+  if self.kind is DirectMembership(_) {
+    if reply.status == 401 && source is None {
+      return Some(AuthRequired)
+    }
+    guard source == Some(self.server_id.0) else { return None }
+    return match reply.status {
+      400 if self.library is Personal && self.actual_library.unwrap_or(0L) > 0L =>
+        Some(LibraryMismatch)
+      400 | 413 | 428 => Some(HttpError)
+      401 => Some(AuthRequired)
+      403 => Some(ReadOnly)
+      404 => Some(NotFound)
+      412 => Some(VersionConflict)
+      501 => Some(UnsupportedVersion)
+      _ => None
+    }
+  }
+  guard source == Some(self.server_id.0) else { return None }
+  match reply.status {
+    401 => Some(AuthRequired)
+    403 => Some(ReadOnly)
+    _ => None
+  }
+}
+
+///|
 fn ItemUpdateOperation::decode_bibliography_batch(
   self : ItemUpdateOperation,
   reply : Reply,
-  pending : Array[(Int32, BibliographyUpdateRow)],
+  pending : Array[(Int32, ItemUpdateRow)],
 ) -> Bool {
   let doc = parse_creation_report(reply.body) catch { _ => return false }
   guard creation_report_maps(doc, reply) is Some(maps) else { return false }
@@ -586,7 +688,7 @@ fn ItemUpdateOperation::decode_bibliography_batch(
       now.record_library_id() == row.item.record_library_id() &&
       now.version.0 > row.item.version.0 &&
       now.version.0 <= library_version &&
-      row.explicit_matches(now) &&
+      self.plan.kind.matches_intent(row, now) &&
       row.retained_matches(now) else {
       continue
     }
@@ -598,7 +700,7 @@ fn ItemUpdateOperation::decode_bibliography_batch(
 ///|
 fn disputed_bibliography_receipts(
   maps : CreationReportMaps,
-  pending : Array[(Int32, BibliographyUpdateRow)],
+  pending : Array[(Int32, ItemUpdateRow)],
 ) -> Set[String] {
   let disputed : Set[String] = Set([])
   for partition in [maps.successful, maps.success, maps.unchanged, maps.failed] {

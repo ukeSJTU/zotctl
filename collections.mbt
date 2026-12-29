@@ -550,6 +550,7 @@ fn[T] decode_collection_page(
   let next = start + entries.length()
   {
     identity: None,
+    personal_users: NoPersonalUser,
     start,
     limit: Some(limit),
     entries,
@@ -684,7 +685,9 @@ async fn[T] scan_live_collection_pages(
 ) -> Page[T] {
   let seen : Map[String, T] = Map([])
   let mut changed = false
+  let mut personal_users = NoPersonalUser
   for page = read(0, 100), bound = 2147483647, previous = None {
+    personal_users = personal_users.merge(page.personal_users)
     if previous is Some(version) && page.version.0 != version {
       changed = true
     }
@@ -701,6 +704,7 @@ async fn[T] scan_live_collection_pages(
       break {
         ..page,
         identity: None,
+        personal_users,
         start: 0,
         limit: None,
         entries,

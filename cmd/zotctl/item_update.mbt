@@ -45,7 +45,7 @@ async fn run_item_update(options : @clap.ArgMatches) -> Unit {
     )
   }
   let (input, source) = if use_stdin {
-    read_item_update_refs(json)
+    read_write_refs(json)
   } else {
     (positional, None)
   }
@@ -83,7 +83,11 @@ async fn run_item_update(options : @clap.ArgMatches) -> Unit {
     }
     return print_item_update_rows([], true, json, Json::object(meta))
   }
-  let plan = items.preview_update_many(keys, patch) catch {
+  let plan = items.preview_update_many(
+    keys,
+    patch,
+    personal_user_id?=source.bind(s => s.user_id),
+  ) catch {
     @sdk.ClientError(f) => return report_update_failure(json, f, library)
     e => raise e
   }
@@ -153,9 +157,7 @@ async fn read_item_update_patch(
 }
 
 ///|
-async fn read_item_update_refs(
-  json : Bool,
-) -> (Array[String], SelectionSource?) {
+async fn read_write_refs(json : Bool) -> (Array[String], SelectionSource?) {
   let bytes = @stdio.stdin.read_all() catch {
     _ => return report(json, "IO_ERROR", "Could not read item selection", 1)
   }
@@ -180,7 +182,7 @@ async fn read_item_update_refs(
         "server_id": String(server_id),
         "library": String(target),
         ..
-      },
+      } as meta,
       ..
     } &&
     version.stringify() == "1" &&
@@ -194,6 +196,24 @@ async fn read_item_update_refs(
       )
   }
   let library = group.map(format_group_target).unwrap_or("personal")
+  guard meta is Object(fields) else { panic() }
+  let user_id = match fields.get("user_id") {
+    None => None
+    Some(raw) => {
+      let digits = raw.stringify()
+      guard group is None && decimal_digits(digits) else {
+        return report(
+          json, "INVALID_INPUT", "Invalid --refs personal account", 2,
+        )
+      }
+      Some(@string.parse_int64(digits, radix=10)) catch {
+        _ =>
+          return report(
+            json, "INVALID_INPUT", "Invalid --refs personal account", 2,
+          )
+      }
+    }
+  }
   let keys = []
   for row in rows {
     guard row is String(key) else {
@@ -201,11 +221,17 @@ async fn read_item_update_refs(
     }
     keys.push(key)
   }
-  (keys, Some({ server_id, library, }))
+  (keys, Some({ server_id, library, user_id, }))
 }
 
 ///|
 priv suberror ItemUpdateAuthorizationRequired
+
+///|
+priv enum CliItemUpdateKind {
+  BibliographyUpdate
+  CollectionMembershipUpdate
+}
 
 ///|
 async fn submit_item_update(
@@ -215,8 +241,28 @@ async fn submit_item_update(
   batch : Bool,
   library : String,
 ) -> Unit {
+  submit_bound_item_update(
+    client,
+    plan.operation(),
+    options,
+    batch,
+    library,
+    BibliographyUpdate,
+  )
+}
+
+///|
+async fn submit_bound_item_update(
+  client : @sdk.Client,
+  op : @sdk.ItemUpdateOperation,
+  options : @clap.ArgMatches,
+  batch : Bool,
+  library : String,
+  kind : CliItemUpdateKind,
+  extra_meta~ : Map[String, Json] = Map([]),
+) -> Unit {
   let json = options.get_flag("json")
-  let op = plan.operation()
+  let membership = kind is CollectionMembershipUpdate
   let mut storage = None
   let result = op.submit(authorize=() => {
     guard write_authorization(client, options) is Some((grant, state)) else {
@@ -229,30 +275,59 @@ async fn submit_item_update(
       let snapshot = op.report()
       if batch && snapshot.has_batch_results {
         ignore(
-          print_item_update_result(snapshot, batch, json, library, storage),
+          print_item_update_result(
+            snapshot,
+            batch,
+            json,
+            library,
+            storage,
+            extra_meta~,
+          ),
         )
         return report(
           json, "AUTH_REQUIRED", "Write authorization required for remaining batches",
           5,
         )
       }
-      return report(json, "AUTH_REQUIRED", "Write authorization required", 3)
+      let message = if membership && !json {
+        "AUTH_REQUIRED: Write authorization required"
+      } else {
+        "Write authorization required"
+      }
+      return report(json, "AUTH_REQUIRED", message, 3)
     }
     @sdk.ClientError(f) => {
       let snapshot = op.report()
       if snapshot.has_batch_results &&
         (batch || snapshot.entries[0].outcome is Unknown(_)) {
         ignore(
-          print_item_update_result(snapshot, batch, json, library, storage),
+          print_item_update_result(
+            snapshot,
+            batch,
+            json,
+            library,
+            storage,
+            extra_meta~,
+          ),
         )
         let (code, message, _) = failure_label(f)
         return report(json, code, message, 5, status?=f.http_status)
+      }
+      if membership && f.reason is AuthRequired {
+        return report_failure(json, f, library~, include_code_and_status=!json)
       }
       return report_update_failure(json, f, library)
     }
     e => raise e
   }
-  if print_item_update_result(result, batch, json, library, storage) {
+  if print_item_update_result(
+      result,
+      batch,
+      json,
+      library,
+      storage,
+      extra_meta~,
+    ) {
     @env.exit(5)
   }
 }
@@ -264,11 +339,15 @@ async fn print_item_update_result(
   json : Bool,
   library : String,
   storage : String?,
+  extra_meta~ : Map[String, Json],
 ) -> Bool {
   let meta : Map[String, Json] = {
     "schema_version": 1,
     "server_id": result.server_id.0,
     "library": library,
+  }
+  for key, value in extra_meta {
+    meta[key] = value
   }
   if storage is Some(state) {
     meta["storage"] = Json::string(state)
@@ -362,6 +441,22 @@ fn unsafe_item_update_message(f : @sdk.Failure) -> String? {
       )
     "items.update.unsafe_isbn" =>
       Some("Zotero may reformat a retained ISBN; update blocked")
+    "collections.membership.unsafe_attachment" =>
+      Some("Attachment mode or metadata cannot be replayed safely")
+    "collections.membership.unsafe_note" =>
+      Some("Note body or metadata cannot be replayed safely")
+    "collections.membership.invalid_collections" =>
+      Some("Item has missing, duplicate, or invalid collection keys")
+    "collections.membership.not_top_level" =>
+      Some("Only top-level items can change collection membership")
+    "collections.membership.not_live" =>
+      Some(
+        "Trashed items or items with invalid trash state cannot change collection membership",
+      )
+    "collections.membership.unsupported_type" =>
+      Some("Unsupported item type for collection membership")
+    "collections.membership.invalid_snapshot" =>
+      Some("Item has no valid positive version for a strict update")
     _ => None
   }
 }
@@ -394,15 +489,33 @@ async fn print_item_update_preview(
   json : Bool,
   library : String,
 ) -> Unit {
-  if !batch && plan.entries[0].failure is Some(f) {
+  print_item_update_preview_entries(plan.entries, batch, json, library, {
+    "schema_version": 1,
+    "dry_run": true,
+    "server_id": plan.server_id.0,
+    "library": library,
+  })
+}
+
+///|
+async fn print_item_update_preview_entries(
+  entries : ReadOnlyArray[@sdk.ItemUpdateEntry],
+  batch : Bool,
+  json : Bool,
+  library : String,
+  meta : Json,
+) -> Unit {
+  if !batch && entries[0].failure is Some(f) {
     return report_update_failure(json, f, library)
   }
-  let rows = plan.entries
+  let rows = entries
     .iter()
     .map(entry => {
       let action = match entry.changes {
-        Object(changes) if !changes.is_empty() => "update"
         _ if entry.failure is Some(_) => "skip"
+        { "collections": { "before": before, "after": after, .. }, .. } if before ==
+          after => "unchanged"
+        Object(changes) if !changes.is_empty() => "update"
         _ => "unchanged"
       }
       let row : Map[String, Json] = {
@@ -426,13 +539,8 @@ async fn print_item_update_preview(
       Json::object(row)
     })
     .to_array()
-  print_item_update_rows(rows, batch, json, {
-    "schema_version": 1,
-    "dry_run": true,
-    "server_id": plan.server_id.0,
-    "library": library,
-  })
-  if plan.entries.iter().any(entry => entry.failure is Some(_)) {
+  print_item_update_rows(rows, batch, json, meta)
+  if entries.iter().any(entry => entry.failure is Some(_)) {
     @env.exit(5)
   }
 }
@@ -455,6 +563,19 @@ async fn print_item_update_rows(
     }
     @stdio.stdout.text.write(terminal_json(doc, escape_bidi=true) + "\n")
   } else {
+    if meta
+      is {
+        "action": String(action),
+        "collection": { "key": String(key), .. } as collection,
+        ..
+      } {
+      let label = match collection {
+        { "name": String(name), .. } =>
+          collection_terminal_text(name) + " (" + key + ")"
+        _ => key
+      }
+      @stdio.stdout.text.write("\{action}: \{label}\n")
+    }
     for row in rows {
       guard row
         is { "index": index, "key": String(key), "status": String(status), .. } else {
@@ -464,9 +585,16 @@ async fn print_item_update_rows(
         { "changes": Object(changes), .. } if !changes.is_empty() =>
           ": " + terminal_json(Json::object(changes), escape_bidi=true)
         {
-          "error": { "code": String(code), "message": String(message), .. },
+          "error": { "code": String(code), "message": String(message), .. } as error,
           ..
-        } => ": \{code}: \{message}"
+        } => {
+          let suffix = match error {
+            { "http_status": status, .. } =>
+              " (HTTP " + status.stringify() + ")"
+            _ => ""
+          }
+          ": \{code}: \{message}\{suffix}"
+        }
         { "reason": String(reason), .. } => ": " + reason
         { "version": version, .. } => ": version " + version.stringify()
         _ => ""

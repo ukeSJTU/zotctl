@@ -75,6 +75,8 @@ async fn collection_process(
   args : Array[String],
   expect_credential_read~ : Bool = false,
   terminal~ : Bool = false,
+  stdin~ : @process.ProcessInput = Empty,
+  command~ : String = "collection",
 ) -> @process.ProcessResult {
   let env = {
     "HOME": home,
@@ -91,12 +93,12 @@ async fn collection_process(
   }
   let result = @process.Cmd(
     executable,
-    ["collection", ..args],
+    [command, ..args],
     cwd=home,
     inherit_env=false,
     extra_env=env,
     accepted_exit_code=_ => true,
-  ).run(stdin=Empty, stdout=Collect, stderr=Collect)
+  ).run(stdin~, stdout=Collect, stderr=Collect)
   let markers = @fs.readdir(home)
   assert_eq(markers.contains("reads"), expect_credential_read)
   for marker in ["writes", "clears"] {
@@ -159,6 +161,1579 @@ async fn with_collection_process(
       run(executable, home, paths)
     }
   })
+}
+
+///|
+async test "collection add previews direct membership without requesting authorization" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/NATE2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>SENSITIVE</p>","collections":["ETHR2345"]}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "add", "key:ABCD2345", "NATE2345", "--dry-run", "--json",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_false(r.stdout_text().contains("SENSITIVE"))
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": {
+            "key": "NATE2345",
+            "changes": {
+              "collections": {
+                "before": ["ETHR2345"],
+                "after": ["ETHR2345", "ABCD2345"],
+                ..
+              },
+              ..
+            },
+            ..
+          },
+          "meta": {
+            "collection": { "key": "ABCD2345", "name": "Reading", .. },
+            "action": "add",
+            "dry_run": True,
+            ..
+          },
+          ..
+        },
+      )
+      let text = collection_process(executable, home, [
+        "add", "key:ABCD2345", "NATE2345", "--dry-run",
+      ])
+      assert_eq(text.exit_code, 0)
+      assert_true(text.stdout_text().contains("add: Reading (ABCD2345)"))
+    },
+  )
+}
+
+///|
+async test "collection add writes only the original key version and complete direct memberships" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let saved = Ref(false)
+  fn note(id : String, version : String, keys : String) -> String {
+    let body =
+      $|{"key":"NATE2345","version":\{version},"library":{"type":"user","id":\{id}},"data":{"itemType":"note","note":"<p>SENSITIVE</p>","collections":\{keys}}}
+    body
+  }
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/collections/ABCD2345")
+        | (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, "/api/users/47/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(note("47", "7", "[\"ETHR2345\"]"))
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/users/47/items") => {
+          assert_false(saved.val)
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("FixtureCollectionCliGrant"),
+          )
+          assert_eq(req.headers.get("Zotero-Write-Token"), None)
+          assert_eq(@json.parse(conn.text.read_all()), [
+            {
+              "key": "NATE2345",
+              "version": 7,
+              "collections": ["ETHR2345", "ABCD2345"],
+            },
+          ])
+          saved.val = true
+          conn.send_response(200, "Saved", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "9",
+          })
+          let row = note("47", "9", "[\"ETHR2345\",\"ABCD2345\"]")
+          let receipt =
+            $|{"successful":{"0":\{row}},"success":{"0":"NATE2345"},"unchanged":{},"failed":{}}
+          conn.text.write(receipt)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_true(@fs.readdir(home).contains("reads"))
+      assert_true(saved.val)
+      assert_false(r.stdout_text().contains("SENSITIVE"))
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": { "key": "NATE2345", "status": "updated", "version": 9, .. },
+          ..
+        },
+      )
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection remove in a group leaves memberships in child and other collections" {
+  let collection = cli_collection("ABCD2345", "Parent", kind="group", id=7)
+  let saved = Ref(false)
+  let note : Json = {
+    "key": "NATE2345",
+    "version": 7,
+    "library": { "type": "group", "id": 7 },
+    "data": {
+      "itemType": "note",
+      "note": "<p>Preserved</p>",
+      "collections": ["CHLD2345", "ABCD2345", "ETHR2345"],
+    },
+  }
+  let updated : Json = {
+    "key": "NATE2345",
+    "version": 9,
+    "library": { "type": "group", "id": 7 },
+    "data": {
+      "itemType": "note",
+      "note": "<p>Preserved</p>",
+      "collections": ["CHLD2345", "ETHR2345"],
+    },
+  }
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, path) if path.has_prefix("/api/groups/7/items?start=0&limit=100") =>
+          cli_collection_page(conn, [note])
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, "/api/groups/7/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": if saved.val {
+              "9"
+            } else {
+              "7"
+            },
+          })
+          conn.text.write((if saved.val { updated } else { note }).stringify())
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/groups/7/items") => {
+          assert_false(saved.val)
+          assert_eq(@json.parse(conn.text.read_all()), [
+            {
+              "key": "NATE2345",
+              "version": 7,
+              "collections": ["CHLD2345", "ETHR2345"],
+            },
+          ])
+          saved.val = true
+          conn.send_response(200, "Saved", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "9",
+          })
+          let body : Json = {
+            "successful": { "0": updated },
+            "success": { "0": "NATE2345" },
+            "unchanged": {},
+            "failed": {},
+          }
+          conn.text.write(body.stringify())
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let selection = collection_process(
+        executable,
+        home,
+        ["--include-children", "--refs", "--library", "group:7"],
+        command="search",
+      )
+      assert_eq(selection.exit_code, 0, msg=selection.stderr_text())
+      let input = home + "/selection"
+      @fs.write_binary(input, selection.stdout_binary())
+      let r = collection_process(
+        executable,
+        home,
+        ["remove", "key:ABCD2345", "--stdin", "--library", "group:7", "--json"],
+        stdin=FromFile(input),
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_true(saved.val)
+      let credential_reads = @fs.read_text(home + "/reads")
+      let readback = collection_process(
+        executable,
+        home,
+        ["get", "NATE2345", "--json", "--library", "group:7"],
+        command="item",
+        expect_credential_read=true,
+      )
+      assert_eq(readback.exit_code, 0, msg=readback.stderr_text())
+      assert_true(
+        @json.parse(readback.stdout_text())
+        is {
+          "data": {
+            "key": "NATE2345",
+            "version": 9,
+            "data": {
+              "note": "<p>Preserved</p>",
+              "collections": ["CHLD2345", "ETHR2345"],
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+      assert_eq(@fs.read_text(home + "/reads"), credential_reads)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection membership from refs never targets a different logged-in user" {
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/7/collections/ABCD2345" =>
+          conn.send_response(400, "Wrong account")
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let input = home + "/selection"
+      let selection =
+        #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal","user_id":7}}
+      @fs.write_text(input, selection)
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "--stdin", "--json"],
+        terminal=true,
+        stdin=FromFile(input),
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("LIBRARY_MISMATCH"))
+      assert_true(paths.contains("/api/users/7/collections/ABCD2345"))
+    },
+  )
+}
+
+///|
+async test "collection add accepts a pathless linked URL attachment" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/FILE2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"FILE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"attachment","linkMode":"linked_url","contentType":"text/html","charset":"","url":"https://example.invalid/","title":"Link","collections":[]}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "add", "key:ABCD2345", "FILE2345", "--dry-run", "--json",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": {
+            "key": "FILE2345",
+            "changes": {
+              "collections": { "before": [], "after": ["ABCD2345"], .. },
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "collection add previews a top-level bibliography with stable retained fields" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/schema" => {
+          conn.send_response(200, "Schema", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Zotero-Schema-Version": "44",
+          })
+          let schema =
+            #|{"version":44,"itemTypes":[{"itemType":"book","fields":[{"field":"title"},{"field":"ISBN"},{"field":"extra"}],"creatorTypes":[{"creatorType":"author"}]}]}
+          conn.text.write(schema)
+        }
+        "/api/users/47/items/BACK2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"BACK2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"book","title":"Unrelated title","creators":[{"creatorType":"author","lastName":"Writer"}],"collections":[]}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "add", "key:ABCD2345", "BACK2345", "--dry-run", "--json",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_false(r.stdout_text().contains("Unrelated title"))
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": {
+            "key": "BACK2345",
+            "changes": {
+              "collections": { "before": [], "after": ["ABCD2345"], .. },
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "collection membership first POST without an instance header can explicitly require authorization" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let posted = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/collections/ABCD2345")
+        | (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, "/api/users/47/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":[]}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/users/47/items") => {
+          ignore(conn.read_all())
+          assert_false(posted.val)
+          posted.val = true
+          conn.send_response(401, "Unauthorized")
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 3, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("AUTH_REQUIRED"))
+      assert_eq(paths.last(), Some("/api/users/47/items"))
+      assert_true(posted.val)
+      posted.val = false
+      let human = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(human.exit_code, 3, msg=human.stderr_text())
+      assert_eq(human.stdout_text(), "")
+      assert_true(human.stderr_text().contains("AUTH_REQUIRED"))
+      assert_eq(paths.last(), Some("/api/users/47/items"))
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection add aborts if its exact name becomes ambiguous during authorization" {
+  let first = cli_collection("ABCD2345", "Reading")
+  let other = cli_collection("EFGH5678", "Reading")
+  let authorized = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/collections?start=0&limit=100")
+        | (Get, "/api/users/47/collections?start=0&limit=100") =>
+          cli_collection_page(
+            conn,
+            if authorized.val {
+              [first, other]
+            } else {
+              [first]
+            },
+          )
+        (Get, "/api/users/0/collections/ABCD2345")
+        | (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, first)
+        (Get, "/api/users/47/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":[]}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => {
+          collection_cli_grant(conn)
+          authorized.val = true
+        }
+        (Post, "/api/users/47/items") => {
+          ignore(conn.read_all())
+          conn.send_response(401, "Unexpected write")
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "Reading", "NATE2345", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 4, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("VERSION_CONFLICT"))
+      assert_false(paths.contains("/api/users/47/items"))
+      assert_true(authorized.val)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection remove cannot report an unchanged relation after the collection disappears" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let target_read = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          if target_read.val {
+            conn.send_response(404, "Missing", extra_headers={
+              "Zotero-Server-ID": "collection-fixture",
+            })
+          } else {
+            cli_collection_detail(conn, collection)
+          }
+        "/api/users/47/items/NATE2345" => {
+          target_read.val = true
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":[]}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["remove", "key:ABCD2345", "NATE2345", "--json"],
+        terminal=true,
+      )
+      assert_eq(r.exit_code, 4, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("VERSION_CONFLICT"))
+    },
+  )
+}
+
+///|
+async test "collection membership recovery does not confirm unchanged after the collection disappears" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let dispatched = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/collections/ABCD2345")
+        | (Get, "/api/users/47/collections/ABCD2345") =>
+          if dispatched.val {
+            conn.send_response(404, "Missing", extra_headers={
+              "Zotero-Server-ID": "collection-fixture",
+            })
+          } else {
+            cli_collection_detail(conn, collection)
+          }
+        (Get, "/api/users/47/items/NATE2345") => {
+          let version = if dispatched.val { "8" } else { "7" }
+          let keys = if dispatched.val { "[\"ABCD2345\"]" } else { "[]" }
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": version,
+          })
+          let body =
+            $|{"key":"NATE2345","version":\{version},"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":\{keys}}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/users/47/items") => {
+          ignore(conn.read_all())
+          assert_false(dispatched.val)
+          dispatched.val = true
+          conn.send_response(200, "No change", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "8",
+          })
+          conn.text.write(
+            "{\"successful\":{},\"success\":{},\"unchanged\":{\"0\":\"NATE2345\"},\"failed\":{}}",
+          )
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "NATE2345", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is { "data": [{ "key": "NATE2345", "status": "unknown", .. }], .. },
+      )
+      assert_true(dispatched.val)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "Release search refs feed a numeric personal membership preview" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let record : Json = {
+    "key": "NATE2345",
+    "version": 7,
+    "library": { "type": "user", "id": 47 },
+    "data": { "itemType": "note", "note": "<p>Fixture</p>", "collections": [] },
+  }
+  with_collection_process(
+    (req, conn) => {
+      if req.path.has_prefix("/api/users/0/items?start=0&limit=100") {
+        cli_collection_page(conn, [record])
+        return
+      }
+      match req.path {
+        "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/NATE2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(record.stringify())
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let search = collection_process(
+        executable,
+        home,
+        ["--include-children", "--refs"],
+        command="search",
+      )
+      assert_eq(search.exit_code, 0, msg=search.stderr_text())
+      let input = home + "/selection"
+      @fs.write_binary(input, search.stdout_binary())
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "--stdin", "--dry-run", "--json"],
+        stdin=FromFile(input),
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [
+            {
+              "key": "NATE2345",
+              "changes": {
+                "collections": { "before": [], "after": ["ABCD2345"], .. },
+                ..
+              },
+              ..
+            },
+          ],
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async fn check_collection_later_batch(grant_collision : Bool) -> Unit {
+  let canary = "SecondGrantSensitiveFixture"
+  let grants = Ref(0)
+  let collection = cli_collection(
+    "ABCD2345",
+    if grant_collision {
+      canary
+    } else {
+      "Reading"
+    },
+    kind="group",
+    id=7,
+  )
+  let keys = Array::makei(52, i => {
+    let alphabet = "ABCDEFGHIJKLMNPQRSTUVWXYZ"
+    "KKKK22\{alphabet[i / 25].to_char().unwrap()}\{alphabet[i % 25].to_char().unwrap()}"
+  })
+  let skipped = keys[0]
+  let batches = Ref(0)
+  let rereads = Ref(0)
+  fn note(key : String, version : Int32, has_collection : Bool) -> Json {
+    {
+      "key": key,
+      "version": version,
+      "library": { "type": "group", "id": 7 },
+      "data": {
+        "itemType": "note",
+        "note": "<p>Fixture</p>",
+        "collections": if has_collection {
+          ["ABCD2345"]
+        } else {
+          []
+        },
+      },
+    }
+  }
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, path) if path.strip_prefix("/api/groups/7/items/") is Some(key) => {
+          let key = key.to_owned()
+          if batches.val == 2 {
+            fail("unexpected recovery after 401")
+          }
+          if key == skipped {
+            rereads.val += 1
+          }
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(note(key, 7, key == skipped).stringify())
+        }
+        (Post, "/api/local/authorize") => {
+          grants.val += 1
+          if grant_collision && grants.val == 2 {
+            ignore(conn.read_all())
+            conn.send_response(200, "OK", extra_headers={
+              "Zotero-Server-ID": "collection-fixture",
+            })
+            let grant : Json = { "key": canary, "remember": false }
+            conn.text.write(grant.stringify())
+          } else {
+            collection_cli_grant(conn)
+          }
+        }
+        (Post, "/api/groups/7/items") => {
+          let body = @json.parse(conn.text.read_all())
+          assert_true(req.headers.get("Zotero-Write-Token") is None)
+          batches.val += 1
+          if batches.val == 1 {
+            let wanted : Json = Json::array(
+              keys[1:51]
+              .to_owned()
+              .map(key => {
+                "key": key,
+                "version": 7,
+                "collections": ["ABCD2345"],
+              }),
+            )
+            assert_eq(body, wanted)
+            let successful : Map[String, Json] = Map([])
+            let success : Map[String, Json] = Map([])
+            for i in 0..<50 {
+              let key = keys[i + 1]
+              successful[i.to_string()] = note(key, 8, true)
+              success[i.to_string()] = Json::string(key)
+            }
+            conn.send_response(200, "Saved", extra_headers={
+              "Zotero-Server-ID": "collection-fixture",
+              "Last-Modified-Version": "8",
+            })
+            let receipt : Json = {
+              "successful": Json::object(successful),
+              "success": Json::object(success),
+              "unchanged": {},
+              "failed": {},
+            }
+            conn.text.write(receipt.stringify())
+          } else {
+            assert_eq(batches.val, 2)
+            assert_eq(body, [
+              { "key": keys[51], "version": 7, "collections": ["ABCD2345"] },
+            ])
+            conn.send_response(401, "Unauthorized")
+          }
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", ..keys, "--library", "group:7", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_eq(grants.val, 2)
+      if grant_collision {
+        assert_true(r.stderr_text().contains("INVALID_INPUT"))
+        assert_false((r.stdout_text() + r.stderr_text()).contains(canary))
+      } else {
+        assert_true(r.stderr_text().contains("AUTH_REQUIRED"))
+      }
+      guard @json.parse(r.stdout_text()) is { "data": Array(rows), .. } else {
+        fail("missing partial report")
+      }
+      assert_eq(rows.length(), 52)
+      if grant_collision {
+        assert_true(rows[0] is { "status": "not_attempted", .. })
+      } else {
+        assert_true(rows[0] is { "status": "unchanged", .. })
+      }
+      assert_true(
+        rows[1:51].iter().all(row => row is { "status": "updated", .. }),
+      )
+      if grant_collision {
+        assert_true(rows[51] is { "status": "not_attempted", .. })
+        assert_eq(batches.val, 1)
+      } else {
+        assert_true(
+          rows[51]
+          is { "status": "rejected", "error": { "http_status": 401, .. }, .. },
+        )
+        assert_eq(paths.last(), Some("/api/groups/7/items"))
+      }
+      assert_true(rereads.val >= 3)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection membership preserves a confirmed fifty-item batch when the next POST returns a no-header 401" {
+  check_collection_later_batch(false)
+}
+
+///|
+async test "collection membership partial report does not expose a later grant matching the collection name" {
+  check_collection_later_batch(true)
+}
+
+///|
+async test "collection membership refuses to put a grant value in the membership payload" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/collections/ABCD2345")
+        | (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, "/api/users/47/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":["ETHR2345"]}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => {
+          ignore(conn.read_all())
+          conn.send_response(200, "OK", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+          })
+          conn.text.write("{\"key\":\"ETHR2345\",\"remember\":false}")
+        }
+        (Post, "/api/users/47/items") => {
+          ignore(conn.read_all())
+          conn.send_response(401, "Unexpected")
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_false(r.stderr_text().contains("ETHR2345"))
+      assert_false(paths.contains("/api/users/47/items"))
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection membership rejects stored and linked files without revealing legacy paths" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/FILE2345"
+        | "/api/users/47/items/FILE2346"
+        | "/api/users/47/items/FILE2347" => {
+          let key = req.path.split("/").last().unwrap().to_owned()
+          let data : Map[String, Json] = {
+            "itemType": "attachment",
+            "collections": [],
+          }
+          data["linkMode"] = Json::string(
+            if key == "FILE2345" {
+              "imported_file"
+            } else {
+              "linked_file"
+            },
+          )
+          if key == "FILE2345" {
+            data["filename"] = "SENSITIVE.pdf"
+          } else if key == "FILE2346" {
+            data["path"] = "attachments:SENSITIVE.pdf"
+          } else {
+            data["path"] = "/SENSITIVE/example.pdf"
+          }
+          let record : Json = {
+            "key": key,
+            "version": 7,
+            "library": { "type": "user", "id": 47 },
+            "data": Json::object(data),
+          }
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(record.stringify())
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "FILE2345", "FILE2346", "FILE2347", "--json"],
+        terminal=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_false((r.stdout_text() + r.stderr_text()).contains("SENSITIVE"))
+      guard @json.parse(r.stdout_text()) is { "data": Array(rows), .. } else {
+        fail("missing rejected rows")
+      }
+      assert_eq(rows.length(), 3)
+      assert_true(
+        rows
+        .iter()
+        .all(row => {
+          row
+          is {
+            "status": "rejected",
+            "error": {
+              "message": String(
+                "Attachment mode or metadata cannot be replayed safely",
+              ),
+              ..
+            },
+            ..
+          }
+        }),
+      )
+    },
+  )
+}
+
+///|
+async test "collection membership validates the entire input and source before any target access" {
+  with_collection_process((_, _) => fail("input rejection reached a target"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    let input = home + "/selection"
+    let good =
+      #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal","user_id":47}}
+    let first =
+      #|{"data":["NATE2345","bad"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal","user_id":47}}
+    let duplicate =
+      #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal","user_id":47,"user_id":48}}
+    let legacy =
+      #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal"}}
+    let wrong =
+      #|{"data":[],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"group:7"}}
+    for
+      text in [
+        first,
+        duplicate,
+        legacy,
+        wrong,
+        "NATE2345\n",
+        good + "\n{",
+        good.replace(old="\"schema_version\":1", new="\"schema_version\":2"),
+        good.replace(old="\"user_id\":47", new="\"user_id\":47.0"),
+      ] {
+      @fs.write_text(input, text)
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "--stdin", "--json"],
+        terminal=true,
+        stdin=FromFile(input),
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+    }
+    @fs.write_binary(input, b"\xff")
+    let bad_utf8 = collection_process(
+      executable,
+      home,
+      ["add", "key:ABCD2345", "--stdin", "--json"],
+      stdin=FromFile(input),
+    )
+    assert_eq(bad_utf8.exit_code, 2)
+    @fs.write_text(input, good)
+    let mixed = collection_process(
+      executable,
+      home,
+      ["add", "key:ABCD2345", "NATE2345", "--stdin", "--json"],
+      stdin=FromFile(input),
+    )
+    assert_eq(mixed.exit_code, 2)
+    let bad_key = collection_process(executable, home, [
+      "add", "key:ABCD2345", "NATE2345", "bad", "--json",
+    ])
+    assert_eq(bad_key.exit_code, 2)
+    assert_eq(paths, [])
+  })
+}
+
+///|
+async test "repeated collection add explicitly previews unchanged memberships and uses no credentials" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  let rereads = Ref(0)
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/NATE2345" => {
+          rereads.val += 1
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":["ETHR2345","ABCD2345"]}}
+          conn.text.write(body)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let preview = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "--dry-run", "--json"],
+        terminal=true,
+      )
+      assert_eq(preview.exit_code, 0, msg=preview.stderr_text())
+      assert_true(
+        @json.parse(preview.stdout_text())
+        is {
+          "data": {
+            "status": "unchanged",
+            "changes": {
+              "collections": {
+                "before": ["ETHR2345", "ABCD2345"],
+                "after": ["ETHR2345", "ABCD2345"],
+                ..
+              },
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "NATE2345", "--json"],
+        terminal=true,
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [{ "index": 0, "key": "NATE2345", "status": "unchanged", .. }],
+          ..
+        },
+      )
+      assert_eq(rereads.val, 3)
+    },
+  )
+}
+
+///|
+async test "membership batch treats a bound request-level 404 as a refusal, not an unknown write" {
+  let collection = cli_collection("ABCD2345", "Reading", kind="group", id=7)
+  let refused = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, "/api/groups/7/items/NATE2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"group","id":7},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":[]}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/groups/7/items") => {
+          ignore(conn.read_all())
+          assert_false(refused.val)
+          refused.val = true
+          conn.send_response(404, "Not found", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+          })
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "add", "key:ABCD2345", "NATE2345", "NATE2345", "--library", "group:7",
+          "--json",
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 1, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "http_status": 404, .. }, .. },
+      )
+      assert_eq(paths.last(), Some("/api/groups/7/items"))
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "collection membership empty stdin avoids authorization but an empty document still verifies identity" {
+  with_collection_process((_, _) => fail("empty input reached a target"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    let args = ["add", "key:ABCD2345", "--stdin", "--json"]
+    let zero = collection_process(executable, home, args, terminal=true)
+    assert_eq(zero.exit_code, 0, msg=zero.stderr_text())
+    assert_true(@json.parse(zero.stdout_text()) is { "data": [], .. })
+    assert_true(paths.is_empty())
+    let input = home + "/selection"
+    let empty =
+      #|{"data":[],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal"}}
+    @fs.write_text(input, empty)
+    let valid = collection_process(
+      executable,
+      home,
+      args,
+      terminal=true,
+      stdin=FromFile(input),
+    )
+    assert_eq(valid.exit_code, 0, msg=valid.stderr_text())
+    assert_true(
+      @json.parse(valid.stdout_text())
+      is { "data": [], "meta": { "server_id": "collection-fixture", .. }, .. },
+    )
+    @fs.write_text(input, empty.replace(old="collection-fixture", new="other"))
+    let stale = collection_process(
+      executable,
+      home,
+      args,
+      terminal=true,
+      stdin=FromFile(input),
+    )
+    assert_eq(stale.exit_code, 4, msg=stale.stderr_text())
+    assert_eq(stale.stdout_text(), "")
+    assert_eq(paths, ["/api/", "/api/"])
+  })
+}
+
+///|
+async test "anonymous refs cannot be consumed after a personal account logs in" {
+  with_collection_process(
+    (req, conn) => {
+      assert_true(req.path.has_prefix("/api/users/0/items?start=0&limit=1&"))
+      let signed_in : Json = {
+        "key": "NATE2345",
+        "version": 7,
+        "library": { "type": "user", "id": 47 },
+        "data": { "itemType": "note" },
+      }
+      cli_collection_page(conn, [signed_in])
+    },
+    (executable, home, paths) => {
+      let input = home + "/selection"
+      let selection =
+        #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"collection-fixture","library":"personal","user_id":0}}
+      @fs.write_text(input, selection)
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "--stdin", "--json"],
+        stdin=FromFile(input),
+        terminal=true,
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("LIBRARY_MISMATCH"))
+      assert_eq(paths.length(), 2)
+    },
+  )
+}
+
+///|
+async fn check_membership_mixed_receipt(json : Bool) -> Unit {
+  let collection = cli_collection("ABCD2345", "Reading", kind="group", id=7)
+  let wrote = Ref(false)
+  fn row(key : String, newer : Bool, changed_url : Bool) -> Json {
+    let keys : Json = if newer { ["ABCD2345"] } else { [] }
+    let data : Json = if key == "FILE2345" {
+      {
+        "itemType": "attachment",
+        "linkMode": "linked_url",
+        "charset": "",
+        "contentType": "text/html",
+        "collections": keys,
+        "url": if changed_url {
+          "https://other.invalid/SENSITIVE"
+        } else {
+          "https://example.invalid/"
+        },
+      }
+    } else {
+      { "itemType": "note", "note": "<p>Fixture</p>", "collections": keys }
+    }
+    {
+      "key": key,
+      "version": if newer {
+        8
+      } else {
+        7
+      },
+      "library": { "type": "group", "id": 7 },
+      "data": data,
+    }
+  }
+  let checked = []
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, path) if path.strip_prefix("/api/groups/7/items/") is Some(tail) => {
+          let key = tail.to_owned()
+          if wrote.val {
+            checked.push(key)
+          }
+          let newer = wrote.val && key == "FILE2345"
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": if newer {
+              "8"
+            } else {
+              "7"
+            },
+          })
+          conn.text.write(row(key, newer, false).stringify())
+        }
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Post, "/api/groups/7/items") => {
+          assert_false(wrote.val)
+          wrote.val = true
+          ignore(conn.read_all())
+          conn.send_response(200, "Mixed", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "8",
+          })
+          let receipt : Json = {
+            "successful": {
+              "0": row("NATE2345", true, false),
+              "3": row("FILE2345", true, true),
+            },
+            "success": { "0": "NATE2345", "3": "FILE2345" },
+            "unchanged": {},
+            "failed": {
+              "1": { "key": "NATE2346", "code": 404, "message": "SENSITIVE" },
+              "2": { "key": "NATE2347", "code": 412, "message": "SENSITIVE" },
+            },
+          }
+          conn.text.write(receipt.stringify())
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "add",
+          "key:ABCD2345",
+          "NATE2345",
+          "NATE2346",
+          "NATE2347",
+          "FILE2345",
+          "--library",
+          "group:7",
+          ..if json {
+            ["--json"]
+          } else {
+            []
+          },
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_false((r.stdout_text() + r.stderr_text()).contains("SENSITIVE"))
+      if json {
+        assert_true(
+          @json.parse(r.stdout_text())
+          is {
+            "data": [
+              { "status": "updated", .. },
+              { "status": "missing", "error": { "http_status": 404, .. }, .. },
+              { "status": "conflict", "error": { "http_status": 412, .. }, .. },
+              {
+                "status": "unknown",
+                "check": {
+                  "matches_intent": True,
+                  "matches_retained": True,
+                  ..
+                },
+                ..
+              },
+            ],
+            ..
+          },
+        )
+      } else {
+        let lines = r.stdout_text().split("\n").to_array()
+        assert_true(
+          lines
+          .iter()
+          .any(line => {
+            line.contains("NATE2346 missing") && line.contains("HTTP 404")
+          }),
+        )
+        assert_true(
+          lines
+          .iter()
+          .any(line => {
+            line.contains("NATE2347 conflict") && line.contains("HTTP 412")
+          }),
+        )
+      }
+      assert_eq(checked, ["NATE2347", "FILE2345"])
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "membership receipt isolates item 404 and 412 from a forged attachment success" {
+  check_membership_mixed_receipt(true)
+}
+
+///|
+async test "membership text report preserves individual 404 and 412 statuses" {
+  check_membership_mixed_receipt(false)
+}
+
+///|
+async test "collection membership non-interactive mode never requests a desktop grant" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/NATE2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"<p>Fixture</p>","collections":[]}}
+          conn.text.write(body)
+        }
+        _ => fail("non-interactive invocation attempted authorization or write")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        ["add", "key:ABCD2345", "NATE2345", "--non-interactive", "--json"],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 3, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(r.stderr_text().contains("AUTH_REQUIRED"))
+    },
+  )
+}
+
+///|
+async test "membership preview isolates a malformed snapshot instead of discarding valid rows" {
+  let collection = cli_collection("ABCD2345", "Reading")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections/ABCD2345"
+        | "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, collection)
+        "/api/users/47/items/NATE2345" | "/api/users/47/items/NATE2346" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          let good =
+            #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"Fixture","collections":[]}}
+          let malformed =
+            #|{"key":"NATE2346","version":7,"library":{"type":"user","id":47},"data":{"key":"BADK2345","itemType":"note","note":"SENSITIVE","collections":[]}}
+          conn.text.write(
+            if req.path.has_suffix("NATE2345") {
+              good
+            } else {
+              malformed
+            },
+          )
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "add", "key:ABCD2345", "NATE2345", "NATE2346", "--json", "--dry-run",
+      ])
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [
+            { "key": "NATE2345", "status": "update", .. },
+            {
+              "key": "NATE2346",
+              "status": "failed",
+              "error": { "code": "INVALID_RESPONSE", .. },
+              ..
+            },
+          ],
+          ..
+        },
+      )
+      assert_false((r.stdout_text() + r.stderr_text()).contains("SENSITIVE"))
+    },
+  )
+}
+
+///|
+async test "membership final preflight isolates malformed rows after authorization" {
+  let collection = cli_collection("ABCD2345", "Reading", kind="group", id=7)
+  let authorized = Ref(false)
+  fn row(key : String, updated : Bool) -> Json {
+    {
+      "key": key,
+      "version": if updated {
+        8
+      } else {
+        7
+      },
+      "library": { "type": "group", "id": 7 },
+      "data": {
+        "itemType": "note",
+        "note": "Fixture",
+        "collections": if updated {
+          ["ABCD2345"]
+        } else {
+          []
+        },
+      },
+    }
+  }
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, collection)
+        (Get, path) if path.strip_prefix("/api/groups/7/items/") is Some(tail) => {
+          let key = tail.to_owned()
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(
+            if key == "NATE2346" && authorized.val {
+              "malformed"
+            } else {
+              row(key, false).stringify()
+            },
+          )
+        }
+        (Post, "/api/local/authorize") => {
+          collection_cli_grant(conn)
+          authorized.val = true
+        }
+        (Post, "/api/groups/7/items") => {
+          assert_eq(@json.parse(conn.text.read_all()), [
+            { "key": "NATE2345", "version": 7, "collections": ["ABCD2345"] },
+          ])
+          conn.send_response(200, "Saved", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "8",
+          })
+          let receipt : Json = {
+            "successful": { "0": row("NATE2345", true) },
+            "success": { "0": "NATE2345" },
+            "failed": {},
+            "unchanged": {},
+          }
+          conn.text.write(receipt.stringify())
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "add", "key:ABCD2345", "NATE2345", "NATE2346", "--library", "group:7",
+          "--json",
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [
+            { "key": "NATE2345", "status": "updated", .. },
+            {
+              "key": "NATE2346",
+              "status": "rejected",
+              "error": { "code": "INVALID_RESPONSE", .. },
+              ..
+            },
+          ],
+          ..
+        },
+      )
+    },
+    writes=true,
+  )
 }
 
 ///|
@@ -513,6 +2088,16 @@ async test "collection items model recursive membership in both libraries and em
             "library": "group:7",
             ..
           },
+          ..
+        },
+      )
+      let personal = collection_process(executable, home, [..args, "--refs"])
+      assert_eq(personal.exit_code, 0)
+      assert_true(
+        @json.parse(personal.stdout_text())
+        is {
+          "data": ["BBBB2345"],
+          "meta": { "library": "personal", "user_id": 47, .. },
           ..
         },
       )

@@ -124,6 +124,13 @@ async fn[T] print_projected_page(
   key : (T) -> String,
   project : (T) -> Json,
 ) -> Unit {
+  let user_id = if options.get_flag("refs") && library == "personal" {
+    result.personal_user_id() catch {
+      @sdk.ClientError(_) => return report_refs_account_mismatch()
+    }
+  } else {
+    None
+  }
   print_warnings(options, result.warnings)
   if !options.get_flag("json") {
     if selecting(options) {
@@ -132,6 +139,7 @@ async fn[T] print_projected_page(
         result.server_id,
         result.entries.map(key),
         library~,
+        user_id?,
       )
     }
     return @stdio.stdout.text.write(table(result.entries))

@@ -72,6 +72,7 @@ async fn run_items_cli(
   ancestor_status~ : Int32 = 404,
   missing~ : Bool = false,
   changed~ : Bool = false,
+  changed_parent_user~ : Bool = false,
 ) -> (@process.ProcessResult, Array[String]) {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
@@ -91,6 +92,13 @@ async fn run_items_cli(
         }
         if req.path == "/api/" {
           conn.send_response(200, "Root", extra_headers=service_headers())
+        } else if changed_parent_user && req.path.has_suffix("/items/ABCD2345") {
+          let headers = service_headers()
+          headers["Last-Modified-Version"] = "1"
+          conn.send_response(200, "OK", extra_headers=headers)
+          let body =
+            #|{"key":"ABCD2345","version":1,"library":{"type":"user","id":8},"data":{"itemType":"book","title":"Other account"}}
+          conn.text.write(body)
         } else if !list && req.path.contains("items/") {
           conn.send_response(ancestor_status, "Test")
         } else {
@@ -102,13 +110,24 @@ async fn run_items_cli(
             }
           } else {
             let headers = service_headers()
-            headers["Total-Results"] = "4"
+            headers["Total-Results"] = if changed_parent_user {
+              "1"
+            } else {
+              "4"
+            }
             headers["Last-Modified-Version"] = if changed && !first {
               "10"
             } else {
               "9"
             }
             conn.send_response(200, "OK", extra_headers=headers)
+            if changed_parent_user {
+              let body =
+                #|[{"key":"NATE2222","version":1,"library":{"type":"user","id":7},"data":{"itemType":"note","parentItem":"ABCD2345"}}]
+              conn.text.write(body)
+              conn.end_response()
+              return
+            }
             let note : Json = {
               "key": "NATE2222",
               "version": 1,
@@ -186,6 +205,29 @@ async fn run_items_cli(
     )
   }
   (result.unwrap(), paths)
+}
+
+///|
+async test "search refs rejects a parent from another personal account" {
+  let (r, paths) = run_items_cli(["--refs"], changed_parent_user=true)
+  assert_true(paths.any(path => path.has_suffix("/items/ABCD2345")))
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+  assert_true(r.stderr_text().contains("different personal accounts"))
+}
+
+///|
+async test "item list refs includes the actual personal user" {
+  let (r, _) = run_items_cli(["--refs"], list=true)
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": ["NATE2222", "FILE2222", ..],
+      "meta": { "user_id": 0, .. },
+      ..
+    },
+  )
 }
 
 ///|
@@ -523,6 +565,7 @@ async test "selections follow the final page and preserve empty identity" {
         "schema_version": 1,
         "server_id": "fixture-01",
         "library": "personal",
+        "user_id": 0,
         ..
       },
       ..

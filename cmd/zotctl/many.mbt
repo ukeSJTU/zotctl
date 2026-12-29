@@ -45,11 +45,19 @@ async fn run_many(options : @clap.ArgMatches, keys : Array[String]) -> Unit {
     if !failures.is_empty() {
       return report(false, "INVALID_INPUT", failures.join("\n"), 5)
     }
+    let user_id = if options.get_flag("refs") && library == "personal" {
+      r.personal_user_id() catch {
+        @sdk.ClientError(_) => return report_refs_account_mismatch()
+      }
+    } else {
+      None
+    }
     return print_selection(
       options,
       r.server_id.unwrap(),
       r.entries.map(e => e.key),
       library~,
+      user_id?,
     )
   }
   if !json {

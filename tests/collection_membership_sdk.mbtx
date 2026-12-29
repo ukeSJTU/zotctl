@@ -1,0 +1,132 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_membership_dependencies(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let from = source + "/" + name
+    let to = target + "/" + name
+    match @fs.kind(from, follow_symlink=false) {
+      Directory => copy_membership_dependencies(from, to)
+      Regular => @fs.write_binary(to, @fs.read_binary(from))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async test "membership SDK cancellation after a dispatched POST leaves Unknown without recovery or replay" {
+  let root = @fs.tmpdir(prefix="membership-sdk-")
+  defer @fs.remove(root, recursive=true)
+  let consumer = root + "/examples/collection_membership"
+  @fs.mkdir(consumer, recursive=true)
+  @fs.mkdir(root + "/internal")
+  for name in @fs.readdir("..") {
+    if (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) ||
+      name is ("moon.mod" | "moon.pkg") {
+      @fs.write_binary(root + "/" + name, @fs.read_binary("../" + name))
+    }
+  }
+  copy_membership_dependencies(
+    "../internal/credential",
+    root + "/internal/credential",
+  )
+  copy_membership_dependencies("../.mooncakes", consumer + "/.mooncakes")
+  for name in ["moon.mod", "moon.pkg", "moon.work"] {
+    @fs.write_binary(
+      consumer + "/" + name,
+      @fs.read_binary("../examples/collection_membership/" + name),
+    )
+  }
+  let main =
+    #|fn main {
+    #|  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+    #|  let dispatched = Ref(false)
+    #|  let entered = @async.Semaphore(1, initial_value=0)
+    #|  @async.with_timeout(5000, () => {
+    #|    @async.with_task_group(tasks => {
+    #|      tasks.spawn_bg(no_wait=true, () => {
+    #|        server.run_forever((req, conn) => {
+    #|          let headers : @http.Headers = { "Zotero-Server-ID": "membership-sdk-fixture" }
+    #|          assert_false(dispatched.val)
+    #|          let body = match (req.meth, req.path) {
+    #|            (Get, "/api/") => {
+    #|              headers["X-Zotero-Version"] = "10.0.11"
+    #|              headers["Zotero-API-Version"] = "3"
+    #|              headers["Zotero-Schema-Version"] = "44"
+    #|              ""
+    #|            }
+    #|            (Get, "/api/groups/7/collections/ABCD2345") => {
+    #|              headers["Last-Modified-Version"] = "7"
+    #|              "{\"key\":\"ABCD2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"name\":\"Reading\",\"parentCollection\":false}}"
+    #|            }
+    #|            (Get, "/api/groups/7/items/NATE2345") => {
+    #|              headers["Last-Modified-Version"] = "7"
+    #|              "{\"key\":\"NATE2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"note\",\"note\":\"<p>Fixture</p>\",\"collections\":[]}}"
+    #|            }
+    #|            (Post, "/api/local/authorize") => {
+    #|              ignore(conn.read_all())
+    #|              "{\"key\":\"SyntheticSdkGrant\",\"remember\":false}"
+    #|            }
+    #|            (Post, "/api/groups/7/items") => {
+    #|              assert_eq(req.headers.get("Zotero-API-Key"), Some("SyntheticSdkGrant"))
+    #|              assert_eq(conn.read_all(), b"[{\"collections\":[\"ABCD2345\"],\"key\":\"NATE2345\",\"version\":7}]")
+    #|              dispatched.val = true
+    #|              conn.send_response(200, "Open receipt", extra_headers=headers)
+    #|              conn.flush_partial_data()
+    #|              entered.release()
+    #|              @async.sleep(10000)
+    #|              return
+    #|            }
+    #|            _ => fail("unexpected fixture request")
+    #|          }
+    #|          conn.send_response(200, "Fixture", extra_headers=headers)
+    #|          conn.text.write(body)
+    #|          conn.end_response()
+    #|        })
+    #|      })
+    #|      let client = @sdk.Client::new(base_url="http://\{server.local_addr()}/api/")
+    #|      let library = client.group_library(@sdk.GroupId::parse("7"))
+    #|      let keys = [@sdk.ItemKey::parse("NATE2345")]
+    #|      let plan = library.collections().add_items(Key(@sdk.CollectionKey::parse("ABCD2345")), keys)
+    #|      keys[0] = @sdk.ItemKey::parse("ETHR2345")
+    #|      guard plan.entries[0].changes is { "collections": { "after": Array(after), .. }, .. } else {
+    #|        fail("expected membership diff")
+    #|      }
+    #|      after[0] = Json::string("WRNG2345")
+    #|      let op = plan.operation()
+    #|      let grant = client.authorize("SDK fixture")
+    #|      let pending = tasks.spawn(() => op.submit(grant~))
+    #|      entered.acquire()
+    #|      pending.cancel()
+    #|      let result = Ok(pending.wait()) catch { e => Err(e) }
+    #|      assert_true(result is Err(@async.WaitedTaskAlreadyCancelled))
+    #|      let report = op.report()
+    #|      assert_true(report.dispatched)
+    #|      assert_true(report.entries[0].outcome is Unknown(_))
+    #|      assert_true(report.entries[0].check is NotChecked)
+    #|      let again = Ok(op.submit(grant~)) catch { e => Err(e) }
+    #|      assert_true(again is Err(@sdk.ClientError({ reason: InputError, .. })))
+    #|    })
+    #|  })
+    #|}
+  @fs.write_text(consumer + "/main.mbt", main)
+  let run = @process.Cmd(
+    "moon",
+    ["run", "--target", "native", "--frozen", "--release", "--deny-warn", "."],
+    cwd=consumer,
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(run.exit_code, 0, msg=run.stderr_text())
+}
