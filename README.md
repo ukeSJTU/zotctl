@@ -1485,6 +1485,81 @@ uses only synthetic loopback data:
 (cd examples/groups && moon test --target native --deny-warn . --filter '*follows typed notes*')
 ```
 
+## Write annotations from the SDK
+
+The CLI still only supports `annotation list` and `annotation get`. In the
+Native SDK, use `Library::annotations()` in the selected personal or group
+library. A reader integration supplies the attachment key, its Zotero
+`annotationPosition` JSON **string**, and the sort index for that position:
+
+```moonbit
+async fn preview_mark(
+  library : @sdk.Library,
+  attachment : @sdk.ItemKey,
+  reader_position : String,
+  reader_sort_index : String,
+) -> @sdk.AnnotationPreview {
+  let draft = @sdk.AnnotationDraft::new(
+    attachment,
+    Highlight,
+    position=reader_position,
+    sort_index=reader_sort_index,
+    color="#ffd400",
+    selected_text="An optional selection",
+  )
+  library.annotations().preview_create(draft)
+}
+```
+
+Position must be a nonempty JSON object with unique member names. The SDK
+preserves the string as provided; it neither generates nor validates reader
+geometry. The sort index uses ASCII digits: PDF `00000|000000|00000`, EPUB
+`00000|00000000`, HTML seven or eight digits. Supported attachments are
+imported files, imported URLs with file content, and linked files in the
+personal library. Linked URLs and group linked files are not supported.
+The six annotation kinds are `Highlight`, `Underline`, `StickyNote` (`note`),
+`FreeText` (`text`), `Image`, and `Ink`.
+
+A preview identifies the target, versions, and field names without fetching
+authorization or showing annotation contents. When ready, get explicit local
+permission with `client.authorize(...)` and call `preview.submit(grant)` once.
+Use the key from `Created` or `Updated` with `annotations.get(key)` to read
+back the saved record. For edits, use `AnnotationEdit::new(...)` and
+`annotations.preview_update(key, edit)`. Omitted fields stay unchanged; use
+an empty string to clear optional text. Only highlight and underline accept
+selected text or can convert into one another. If the position differs, also
+supply its sort index, even if the index itself is unchanged. Only changed
+fields are submitted; confirmation and recovery still check fields you supplied
+explicitly. If `fields` is empty, skip authorization and submission.
+
+The SDK trims optional text and compares it exactly, without Unicode NFC
+equivalence. Zotero's NFC normalization can cause an extra submission, an
+`Unchanged` receipt, an unconfirmed result, or a missed recovery candidate.
+The displayed author name is not the authorization identity. The SDK cannot
+independently determine group annotation ownership or the external-annotation
+flag. A preview and a grant do not guarantee write permission; no operation
+falls back to another library. Preflight rechecks the attachment, but cannot
+lock it atomically across the read and write. Zotero can invalidate its own
+cached preview when an image/ink position or ink color is changed; the SDK
+does not manage that cache.
+
+Do not replay an `Unknown` submission. Check `outcome()` for available
+status and read-only evidence: an update can be checked by its original key;
+a creation can list candidate keys. The SDK also checks conflicts reported
+for the submitted item this way, without sending another write. Neither one
+matching candidate nor an empty result proves whether the write occurred. Cancellation before dispatch
+leaves no result and does not spend a one-use grant. If cancelled after
+possible dispatch while unconfirmed, the SDK propagates cancellation and
+retains `Unknown` without starting recovery; the caller can start a new
+same-library `annotations.get` or `annotations.list` to check manually.
+
+Run the [independent Native example](examples/annotation_writes/main.mbt)
+with a synthetic loopback service (no Zotero installation or credentials):
+
+```sh
+(cd examples/annotation_writes && moon run . --target native --deny-warn)
+```
+
 ## Read indexed attachment text
 
 ```sh

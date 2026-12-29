@@ -25,6 +25,27 @@ pub suberror ExportValidationError {
 }
 
 // Types and methods
+type AnnotationDraft
+pub fn AnnotationDraft::new(ItemKey, AnnotationType, position~ : String, sort_index~ : String, color~ : String, selected_text? : String, comment? : String, page_label? : String, author_name? : String) -> Self raise ClientError
+
+type AnnotationEdit
+pub fn AnnotationEdit::new(kind? : AnnotationType, position? : String, sort_index? : String, color? : String, selected_text? : String, comment? : String, page_label? : String, author_name? : String) -> Self raise ClientError
+
+pub struct AnnotationPreview {
+  server_id : ServerId
+  library : LibraryId
+  parent : ItemKey
+  parent_version : ObjectVersion
+  mode : String
+  content_type : String
+  key : ItemKey?
+  version : ObjectVersion?
+  fields : ReadOnlyArray[String]
+  // private fields
+}
+pub fn AnnotationPreview::outcome(Self) -> AnnotationWriteOutcome?
+pub async fn AnnotationPreview::submit(Self, Authorization) -> AnnotationWriteOutcome
+
 pub struct AnnotationRecord {
   item : Item
   parent : ItemKey
@@ -37,9 +58,38 @@ pub struct AnnotationRecord {
   annotation_position : String?
 }
 
+pub(all) enum AnnotationType {
+  Highlight
+  Underline
+  StickyNote
+  FreeText
+  Image
+  Ink
+}
+
+pub enum AnnotationWriteCheck {
+  NotChecked
+  Missing
+  Current(ObjectVersion, Bool, Bool)
+  Candidates(ReadOnlyArray[ItemKey])
+}
+
+pub enum AnnotationWriteOutcome {
+  Created(ItemKey, ObjectVersion)
+  Updated(ItemKey, ObjectVersion)
+  Unchanged
+  Missing
+  VersionConflict(AnnotationWriteCheck)
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedAnnotationWrite)
+}
+
 type Annotations
 pub async fn Annotations::get(Self, ItemKey) -> AnnotationRecord
 pub async fn Annotations::list(Self, ItemKey, annotation_type? : String, start? : Int32, limit? : Int32, all? : Bool) -> Page[AnnotationRecord]
+pub async fn Annotations::preview_create(Self, AnnotationDraft) -> AnnotationPreview
+pub async fn Annotations::preview_update(Self, ItemKey, AnnotationEdit) -> AnnotationPreview
 
 type AttachmentDraft
 pub fn AttachmentDraft::imported_file(String, String, parent? : ItemKey, content_type? : String) -> Self raise ClientError
@@ -483,6 +533,17 @@ pub struct ServerInfo {
   api_version : Int32
   zotero_schema_version : Int32
   server_id : ServerId
+}
+
+pub struct UnconfirmedAnnotationWrite {
+  server_id : ServerId
+  library : LibraryId
+  parent : ItemKey
+  key : ItemKey?
+  version : ObjectVersion?
+  failure : Failure
+  item_code : Int32?
+  check : AnnotationWriteCheck
 }
 
 pub struct UnconfirmedAttachmentWrite {

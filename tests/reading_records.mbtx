@@ -569,3 +569,13 @@ async test "annotation list JSON preserves optional location fields and filtered
     },
   )
 }
+
+///|
+async test "annotation CLI rejects SDK-only write commands without any network request" {
+  for command in ["create", "update"] {
+    let (result, paths) = reading_cli(["annotation", command], [])
+    assert_eq(result.exit_code, 2)
+    assert_eq(result.stdout_binary(), b"")
+    assert_eq(paths, [])
+  }
+}

@@ -7,7 +7,11 @@ fn is_reading_record_operation(operation : String) -> Bool {
   | LIST_ANNOTATIONS
   | READING_PARENT
   | READING_CHILDREN
-  | READING_ANNOTATIONS)
+  | READING_ANNOTATIONS
+  | ANNOTATION_CREATE
+  | ANNOTATION_UPDATE
+  | ANNOTATION_SUBMIT_CREATE
+  | CHECK_ANNOTATION_WRITE)
 }
 
 ///|
@@ -58,7 +62,8 @@ struct Annotations {
 }
 
 ///|
-/// Obtain a read-only annotation handle sharing the client's instance binding.
+/// Obtain an annotation handle sharing the client's instance binding. Reads
+/// and write previews need no authorization.
 ///
 /// ```mbt check
 /// test {
