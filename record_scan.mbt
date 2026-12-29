@@ -4,6 +4,7 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   is (GET_ATTACHMENT
   | LIST_ATTACHMENTS
   | CHECK_ATTACHMENT_CREATE
+  | ATTACHMENT_UPLOAD
   | FULLTEXT_CHANGES
   | FULLTEXT_ATTACHMENT
   | FULLTEXT_GET) ||

@@ -157,9 +157,8 @@ pub async fn AnnotationPreview::submit(
     request.headers["Zotero-Write-Token"] = prepared.token
   }
   let before = async fn() -> Unit {
-    serialize_submission(self.server_id, () => {
-      guard !grant.used.val else { raise diagnostic(AuthRequired, operation~) }
-    })
+    wait_for_submission(self.server_id)
+    guard !grant.used.val else { raise diagnostic(AuthRequired, operation~) }
   }
   client.dispatch(request, None, before~, () => {
     ignore(client.attachment_write_server())
@@ -195,7 +194,7 @@ pub async fn AnnotationPreview::submit(
       mime == self.content_type else {
       raise diagnostic(InvalidResponse, operation~, status=200)
     }
-    if submissions.contains(self.server_id.0) || client.remaining() > 0 {
+    if submission_in_progress(self.server_id) || client.remaining() > 0 {
       return None
     }
     serialize_submission(self.server_id, () => {
@@ -249,6 +248,7 @@ async fn AnnotationPreview::send_annotation(
     }
     let ClientError(pending) = diagnostic(Connection, operation~)
     prepared.result = Some(self.annotation_unknown(pending))
+    mark_submission_dispatched(self.server_id)
     (wire.start)()
     (wire.write)(payload)
     let response = (wire.response)()

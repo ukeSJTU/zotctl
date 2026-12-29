@@ -57,6 +57,7 @@ async fn CreateOperation::send(
       grant.used.val = true
     }
     self.result = Some(uncertain(plan, pending))
+    mark_submission_dispatched(grant.server_id)
     (wire.start)()
     (wire.write)(payload)
     let reply = (wire.response)()

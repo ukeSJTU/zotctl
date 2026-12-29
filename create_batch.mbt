@@ -151,7 +151,7 @@ async fn CreateBatchOperation::submit_batch(
     },
   }
   let before = async fn() {
-    serialize_submission(grant.server_id, () => ())
+    wait_for_submission(grant.server_id)
     guard !grant.used.val else {
       raise diagnostic(AuthRequired, operation=CREATE_BATCH)
     }
@@ -166,7 +166,7 @@ async fn CreateBatchOperation::submit_batch(
       restarted = true
       return None
     }
-    if submissions.contains(grant.server_id.0) || client.remaining() > 0 {
+    if submission_in_progress(grant.server_id) || client.remaining() > 0 {
       return None
     }
     serialize_submission(grant.server_id, () => {

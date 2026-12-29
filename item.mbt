@@ -252,6 +252,9 @@ async fn Items::read_detail(
       404 => Reason::NotFound
       401 => AuthRequired
       501 => UnsupportedVersion
+      // Upload preflight needs a unique, different instance header to
+      // establish replacement; the transport already handles that case.
+      412 if operation == ATTACHMENT_UPLOAD => InvalidResponse
       412 => InstanceChanged
       _ => HttpError
     }

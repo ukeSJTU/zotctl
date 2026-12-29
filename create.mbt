@@ -127,7 +127,7 @@ pub async fn CreateOperation::submit(
   let before = async fn() -> Unit {
     // Never wait for a read, including its cooldown, with the submission
     // gate held. Discard the check if a new submitter has taken the gate.
-    serialize_submission(grant.server_id, () => ())
+    wait_for_submission(grant.server_id)
     guard !grant.used.val else {
       raise diagnostic(AuthRequired, operation=req.operation)
     }
@@ -150,7 +150,7 @@ pub async fn CreateOperation::submit(
     if waited {
       ignore(client.server_info())
     }
-    if submissions.contains(grant.server_id.0) || client.remaining() > 0 {
+    if submission_in_progress(grant.server_id) || client.remaining() > 0 {
       return None
     }
     serialize_submission(grant.server_id, () => {

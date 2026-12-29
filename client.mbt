@@ -33,6 +33,7 @@ struct Client {
   service : String
   cooldowns : Map[String, BigInt]
   now_ms : () -> Int64
+  start_elapsed_us : () -> () -> Double
   wait : async (Int32) -> Unit noraise
   send : async (Request, Int32) -> Reply
   open_creation : async (String, Request) -> CreationWire
@@ -77,6 +78,14 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     defer body.close()
     status = Some(header.code)
     let instance = header.headers.get("Zotero-Server-ID")
+    if (
+        req.operation == ATTACHMENT_UPLOAD ||
+        (req.operation == "server_info" && req.require_instance_on_success)
+      ) &&
+      instance is Some(id) &&
+      !valid_record_instance(id) {
+      raise diagnostic(InvalidResponse, status?, operation=req.operation)
+    }
     let attachment_success = attachment_source.filter(source => {
       header.code == source.status()
     })
@@ -84,7 +93,8 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       (header.code == 200 && req.requires_record_instance()) ||
       (
         header.code == 404 &&
-        req.operation is (FULLTEXT_ATTACHMENT | FULLTEXT_GET)
+        req.operation
+        is (FULLTEXT_ATTACHMENT | FULLTEXT_GET | ATTACHMENT_UPLOAD)
       ) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
@@ -260,6 +270,10 @@ pub fn Client::new(
     service,
     cooldowns: deadlines,
     now_ms: () => @env.now().reinterpret_as_int64(),
+    start_elapsed_us: () => {
+      let start = @bench.monotonic_clock_start()
+      () => @bench.monotonic_clock_end(start)
+    },
     wait: @async.sleep,
   }
 }

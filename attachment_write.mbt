@@ -305,9 +305,8 @@ pub async fn AttachmentPreview::submit(
     Group(id) => client.group_library(id)
   }).items()
   let before = async fn() -> Unit {
-    serialize_submission(self.server_id, () => {
-      guard !grant.used.val else { raise diagnostic(AuthRequired, operation~) }
-    })
+    wait_for_submission(self.server_id)
+    guard !grant.used.val else { raise diagnostic(AuthRequired, operation~) }
   }
   client.dispatch(request, None, before~, () => {
     let info = client.server_info()
@@ -327,7 +326,7 @@ pub async fn AttachmentPreview::submit(
         Some(self.compare_attachment(item, changes))
       }
     }
-    if submissions.contains(self.server_id.0) || client.remaining() > 0 {
+    if submission_in_progress(self.server_id) || client.remaining() > 0 {
       return None
     }
     serialize_submission(self.server_id, () => {
@@ -387,6 +386,7 @@ async fn AttachmentPreview::send_attachment(
     }
     let ClientError(pending) = diagnostic(Connection, operation~)
     submission.result = Some(self.uncertain(pending))
+    mark_submission_dispatched(self.server_id)
     (wire.start)()
     (wire.write)(payload)
     let reply = (wire.response)()

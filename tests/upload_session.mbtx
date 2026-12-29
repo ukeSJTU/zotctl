@@ -1,0 +1,181 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+const INSTANCE = "upload-session-fixture"
+
+///|
+const TEMP_KEY = "ExampleFixture0123456789abcdeXYZ"
+
+///|
+const DETAIL = "/api/users/0/items/ABCD2345"
+
+///|
+const EXAMPLE = "../examples/upload_session"
+
+///|
+async test "standalone Native SDK upload example completes all three stages on loopback" {
+  let home = @fs.tmpdir(prefix="zotctl-upload-example-")
+  defer @fs.remove(home, recursive=true)
+  let example = build_upload_example(home)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "APPDATA": home,
+    "XDG_CONFIG_HOME": home,
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let posts = []
+  let mut grants = 0
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever((req, conn) => {
+        let headers : @http.Headers = { "Zotero-Server-ID": INSTANCE }
+        if req.meth is Get {
+          if req.path == "/api/" {
+            headers["X-Zotero-Version"] = "10.0.11"
+            headers["Zotero-API-Version"] = "3"
+            headers["Zotero-Schema-Version"] = "44"
+            conn.send_response(200, "Synthetic", extra_headers=headers)
+          } else {
+            assert_eq(req.path, DETAIL)
+            headers["Last-Modified-Version"] = "26"
+            conn.send_response(200, "Synthetic", extra_headers=headers)
+            conn.write(
+              b"{\"key\":\"ABCD2345\",\"version\":26,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"key\":\"ABCD2345\",\"version\":26,\"itemType\":\"attachment\",\"linkMode\":\"imported_file\"}}",
+            )
+          }
+        } else {
+          assert_true(req.meth is Post)
+          posts.push(req.path)
+          let body = conn.read_all()
+          if req.path == "/api/local/authorize" {
+            grants += 1
+            conn.send_response(200, "Synthetic", extra_headers=headers)
+            conn.text.write(
+              "{\"key\":\"SyntheticGrant\{grants}\",\"remember\":false}",
+            )
+          } else if req.path == DETAIL + "/file" {
+            assert_eq(
+              req.headers.get("Zotero-API-Key"),
+              Some("SyntheticGrant\{grants}"),
+            )
+            assert_eq(req.headers.get("If-None-Match"), Some("*"))
+            if grants == 1 {
+              assert_eq(
+                body, b"md5=900150983cd24fb0d6963f7d28e17f72&filename=fixture.bin&filesize=3&mtime=0",
+              )
+              let host = req.headers.get("Host").unwrap()
+              conn.send_response(200, "Synthetic", extra_headers=headers)
+              conn.text.write(
+                "{\"url\":\"http://\{host}/api/local/uploads/\{TEMP_KEY}\",\"uploadKey\":\"\{TEMP_KEY}\",\"contentType\":\"application/octet-stream\",\"prefix\":\"\",\"suffix\":\"\"}",
+              )
+            } else {
+              assert_eq(body, @utf8.encode("upload=" + TEMP_KEY))
+              headers["Last-Modified-Version"] = "27"
+              conn.send_response(204, "Synthetic", extra_headers=headers)
+            }
+          } else {
+            assert_eq(req.path, "/api/local/uploads/" + TEMP_KEY)
+            assert_eq(req.headers.get("Zotero-API-Key"), None)
+            assert_eq(
+              req.headers.get("Content-Type"),
+              Some("application/octet-stream"),
+            )
+            assert_eq(body, b"abc")
+            conn.send_response(201, "Synthetic", extra_headers=headers)
+          }
+        }
+        conn.end_response()
+      })
+    })
+    let exe = example +
+      "/_build/native/release/build/example/upload_session/upload_session.exe"
+    let result = @process.Cmd(exe, [base], inherit_env=false, extra_env=env, accepted_exit_code=_ => {
+      true
+    }).run(stdin=Empty, stdout=Collect, stderr=Collect)
+    assert_eq(
+      (
+        result.exit_code,
+        result.stdout_text().trim().to_owned(),
+        result.stderr_text(),
+      ),
+      (0, "Registered library version 27", ""),
+    )
+  })
+  assert_eq(grants, 2)
+  assert_eq(posts, [
+    "/api/local/authorize",
+    DETAIL + "/file",
+    "/api/local/uploads/" + TEMP_KEY,
+    "/api/local/authorize",
+    DETAIL + "/file",
+  ])
+}
+
+///|
+async fn build_upload_example(root : String) -> String {
+  // Workspaces resolve dependencies under their own root. Use the already
+  // installed SDK dependencies without downloading or updating anything.
+  let example = root + "/examples/upload_session"
+  @fs.mkdir(example, recursive=true)
+  for name in ["moon.mod", "moon.pkg", "moon.work", "main.mbt"] {
+    @fs.write_binary(
+      example + "/" + name,
+      @fs.read_binary(EXAMPLE + "/" + name),
+    )
+  }
+  for name in @fs.readdir("..") {
+    if name == "moon.mod" ||
+      name == "moon.pkg" ||
+      (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+      @fs.write_binary(root + "/" + name, @fs.read_binary("../" + name))
+    }
+  }
+  @fs.mkdir(root + "/internal")
+  copy_upload_dependencies(
+    "../internal/credential",
+    root + "/internal/credential",
+  )
+  copy_upload_dependencies("../.mooncakes", example + "/.mooncakes")
+  let build = @process.Cmd(
+    "moon",
+    ["build", "--target", "native", "--frozen", "--release", "--deny-warn", "."],
+    cwd=example,
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(build.exit_code, 0, msg=build.stderr_text())
+  example
+}
+
+///|
+async fn copy_upload_dependencies(src : String, dst : String) -> Unit {
+  @fs.mkdir(dst)
+  for name in @fs.readdir(src) {
+    let path = src + "/" + name
+    let out = dst + "/" + name
+    match @fs.kind(path, follow_symlink=false) {
+      Directory => copy_upload_dependencies(path, out)
+      Regular => @fs.write_binary(out, @fs.read_binary(path))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}

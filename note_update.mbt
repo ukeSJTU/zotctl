@@ -169,15 +169,14 @@ pub async fn NoteUpdateOperation::submit(
     require_instance_on_success: false,
   }
   let before = async fn() -> Unit {
-    serialize_submission(grant.server_id, () => {
-      grant.require_unused_for_update()
-    })
+    wait_for_submission(grant.server_id)
+    grant.require_unused_for_update()
   }
   client.dispatch(request, None, before~, () => {
     let current = self.reread(grant)
     // Do not hold the submission gate during a read or cooldown. If a
     // competitor acquired it during the pre-read, discard that observation.
-    if submissions.contains(grant.server_id.0) || client.remaining() > 0 {
+    if submission_in_progress(grant.server_id) || client.remaining() > 0 {
       return None
     }
     serialize_submission(grant.server_id, () => {
@@ -312,6 +311,7 @@ async fn NoteUpdateOperation::send_update(
       grant.used.val = true
     }
     self.result = Some(self.uncertain(Connection))
+    mark_submission_dispatched(grant.server_id)
     (wire.start)()
     (wire.write)(payload)
     let reply = (wire.response)()

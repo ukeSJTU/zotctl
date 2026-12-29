@@ -1415,6 +1415,62 @@ create → get by confirmed key → update on a synthetic loopback service only.
 Run the fixture-backed example with
 `moon test tests/attachment_records.mbtx --target native --deny-warn`.
 
+## Upload an attachment file (SDK only)
+
+Use `library.attachments().upload(key, bytes, filename, mtime, condition)` to
+prepare an `UploadSession` for an existing, non-trashed `imported_file` or
+`imported_url` attachment in that library. The SDK does not read a local path.
+Give it an immutable `Bytes` snapshot, a safe bare filename, and a modification
+time in milliseconds (0, or `10_000_000_000` through `9_007_199_254_740_991`).
+The protocol limit is strictly below 4 GiB; the Native single-`Bytes` size and
+available memory impose lower limits. A zero-length file is allowed. The SDK
+computes MD5 only for protocol compatibility, not for file authenticity.
+
+Choose `New` to require no saved synced hash or `Replace(old_md5)` to require
+that exact lowercase 32-digit hash. These conditions are on Zotero's **synced
+hash**, not the item version or the file on disk. In particular, `New` can
+overwrite a file already on disk with no synced hash. Neither condition protects
+against independent changes on disk. Zotero decides whether the file is editable.
+
+Call `session.run(() => client.authorize("My SDK app"))` on the original client.
+The session asks for a grant before application and again before registration,
+but not for the raw byte transfer. A single-use grant cannot be reused; a
+remembered grant may be returned by both calls. `Exists` means Zotero reported
+matching bytes (it may already have saved the mtime); no transfer follows.
+`Registered(version)` confirms registration and reports the library version.
+
+Inspect the last confirmed `phase` and `status` via `session.outcome()`, even
+if the task was cancelled. If registration stopped **before dispatch** and
+`can_resume` is true, `session.continue_registration` rechecks the target and
+requests another grant without applying or transferring again. The temporary
+grant expires one hour from application dispatch, measured with a monotonic
+clock and a conservative wall-clock limit. The session cannot be saved or
+recovered across processes. The SDK never automatically retries a POST.
+
+On `Unknown`, first inspect the attachment in the original Zotero library
+before deciding whether to apply again. After unknown registration, the SDK
+can report a read-only comparison of the visible filename and hash, the observed
+item version and disk mtime. Matching values do not prove this upload wrote
+them; disk mtime is not compared with the supplied synced mtime. Zotero may have
+moved the file before a failed save; the SDK does not roll it back. Unused
+staging is left to the service to expire. Do not log upload URLs, credentials,
+filenames, file data, or raw service and authorization replies.
+
+Bytes go only to the fixed HTTP loopback receiver on the authority just checked
+by the SDK. The transfer sends only `Host`, `Content-Type`, `Content-Length`,
+and the HTTP library's fixed, stateless `User-Agent: moonbit-http-client/1.1`
+and `Accept-Encoding: gzip,identity`. It carries no API credentials, cookies,
+instance or API version headers, write tokens, or file conditions. This assumes
+the loopback listener does not change between the preflight and the send.
+Checking the response identity does not prove that no bytes were sent earlier.
+
+The [independent Native example](examples/upload_session) targets only a
+synthetic loopback fixture. Run it offline with:
+
+```sh
+moon test tests/upload_session.mbtx --target native --deny-warn
+```
+
 ## Read notes and annotations
 
 ```sh

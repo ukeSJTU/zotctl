@@ -24,6 +24,7 @@ async fn CreateBatchOperation::send_batch(
     }
     let ClientError(pending) = diagnostic(Connection, operation=CREATE_BATCH)
     self.result = Some(self.unconfirmed(id, parents, pending))
+    mark_submission_dispatched(id)
     (wire.start)()
     (wire.write)(payload)
     let reply = (wire.response)()

@@ -146,6 +146,7 @@ pub async fn Attachments::get(Self, ItemKey) -> Item
 pub async fn Attachments::list(Self, ItemKey, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Attachments::preview_create(Self, AttachmentDraft) -> AttachmentPreview
 pub async fn Attachments::preview_update(Self, ItemKey, AttachmentEdit) -> AttachmentPreview
+pub async fn Attachments::upload(Self, ItemKey, Bytes, String, Int64, UploadCondition) -> UploadSession
 pub async fn Attachments::view_location(Self, ItemKey) -> AttachmentLocation
 
 pub struct Authorization {
@@ -578,6 +579,47 @@ pub struct UnconfirmedNoteUpdate {
   version : ObjectVersion
   failure : Failure
   check : NoteUpdateCheck
+}
+
+pub enum UploadCheck {
+  NotChecked
+  Observed(ObjectVersion, md5_matches~ : Bool?, filename_matches~ : Bool?, disk_mtime~ : Int64?)
+}
+
+pub(all) enum UploadCondition {
+  New
+  Replace(String)
+}
+
+pub struct UploadOutcome {
+  phase : UploadPhase
+  status : UploadStatus
+  can_resume : Bool
+}
+
+pub enum UploadPhase {
+  Prepared
+  ApplicationConfirmed
+  Staged
+  RegistrationConfirmed
+}
+
+pub struct UploadSession {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  // private fields
+}
+pub async fn UploadSession::continue_registration(Self, async () -> Authorization) -> UploadOutcome
+pub fn UploadSession::outcome(Self) -> UploadOutcome?
+pub async fn UploadSession::run(Self, async () -> Authorization) -> UploadOutcome
+
+pub enum UploadStatus {
+  Exists
+  Registered(LibraryVersion)
+  Rejected(Failure)
+  Unknown(Failure, UploadCheck)
+  Stopped(Failure)
 }
 
 // Type aliases

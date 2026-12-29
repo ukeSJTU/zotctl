@@ -69,19 +69,27 @@ async fn post_authorization(
 priv struct SubmissionGate {
   lock : @async.Mutex
   mut users : Int32
+  mut revision : Int64
 }
 
 ///|
 let submissions : Map[String, SubmissionGate] = Map([])
 
 ///|
-// Hold a reference while queued as well as while submitting. An idle
+// Hold a reference while waiting, validating, or submitting. An idle
 // instance retains neither its identifier nor a synchronization primitive.
-async fn[T] serialize_submission(id : ServerId, submit : async () -> T) -> T {
+async fn[T] with_submission_gate(
+  id : ServerId,
+  body : async (SubmissionGate) -> T,
+) -> T {
   let gate = match submissions.get(id.0) {
     Some(gate) => gate
     None => {
-      let gate : SubmissionGate = { lock: @async.Mutex(), users: 0, }
+      let gate : SubmissionGate = {
+        lock: @async.Mutex(),
+        users: 0,
+        revision: 0L,
+      }
       submissions[id.0] = gate
       gate
     }
@@ -93,9 +101,43 @@ async fn[T] serialize_submission(id : ServerId, submit : async () -> T) -> T {
       submissions.remove(id.0)
     }
   }
-  gate.lock.acquire()
-  defer gate.lock.release()
-  submit()
+  body(gate)
+}
+
+///|
+async fn[T] serialize_submission(id : ServerId, submit : async () -> T) -> T {
+  with_submission_gate(id, gate => {
+    gate.lock.acquire()
+    defer gate.lock.release()
+    submit()
+  })
+}
+
+///|
+async fn wait_for_submission(id : ServerId) -> Unit {
+  with_submission_gate(id, gate => {
+    gate.lock.acquire()
+    gate.lock.release()
+  })
+}
+
+///|
+fn submission_in_progress(id : ServerId) -> Bool {
+  match submissions.get(id.0) {
+    Some(gate) if gate.lock.try_acquire() => {
+      gate.lock.release()
+      false
+    }
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+// Called with the submission lock held, at the first possible POST dispatch.
+fn mark_submission_dispatched(id : ServerId) -> Unit {
+  guard! submissions.get(id.0) is Some(gate)
+  gate.revision += 1L
 }
 
 ///|
@@ -139,6 +181,7 @@ pub async fn Client::authorize(
       if self.remaining() > 0 {
         return None
       }
+      mark_submission_dispatched(server_id)
       Some((self.send_auth)(request, payload, 120000))
     })
   }) catch {
