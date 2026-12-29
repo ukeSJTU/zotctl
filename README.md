@@ -1235,16 +1235,22 @@ async fn read_location(
   key : @sdk.ItemKey,
 ) -> @sdk.AttachmentLocation {
   // Keep the returned URL private. Do not print or open it.
-  library.attachments().file_location(key)
+  library.attachments().file_url(key)
 }
 ```
 
-`file_location` reads `/items/{key}/file`; `view_location` reads
-`/items/{key}/file/view` with the same signature. Both use the selected
-personal or group library, without an item or parent lookup. They require a
-302 with a matching, unambiguous instance header, and return the original
-encoded URL with the request's instance, library and key. These fields do
-not prove file existence, accessibility, ownership, or path safety.
+`file_url` reads `/items/{key}/file/view/url`. It requires a 200 `text/plain`
+response (optionally with a single `charset=utf-8` parameter) and a body
+containing exactly one URL in UTF-8, without a BOM, whitespace, or newline.
+`file_location` and `view_location` have the same signature but read the
+302 `Location` header from `/items/{key}/file` and `/items/{key}/file/view`,
+respectively. None falls back to another endpoint.
+
+All three use the selected personal or group library without an item or
+parent lookup. They require a matching, unambiguous instance header and
+return the original encoded URL with the request's instance, library and
+key. These fields do not prove file existence, accessibility, ownership,
+or path safety.
 
 The SDK neither follows redirects nor decodes the URL to a path, checks the
 file system, or opens a file. Treat the URL as sensitive and do not log it.
@@ -1258,13 +1264,14 @@ are not a guarantee of valid UTF-8 or a safe path.
 
 Without an explicit instance conflict, a 400 or 404 is `HttpError`. If the
 response identifies a different instance, `InstanceChanged` takes precedence.
-A 404 does not distinguish a missing item from a missing group. This is
-SDK-only. The [independent group example](examples/groups/group_attachment_test.mbt)
+A 404 does not distinguish a missing item from a missing group. These reads
+are SDK-only; CLI file availability checks are separate and not implemented
+by these methods. The [independent group example](examples/groups/group_attachment_test.mbt)
 uses only a synthetic loopback service and does not establish desktop or
 filesystem behavior:
 
 ```sh
-(cd examples/groups && moon test --target native --deny-warn . --filter '*attachment locations*')
+(cd examples/groups && moon test --target native --deny-warn . --filter '*group attachment*')
 ```
 
 ## Search across pages

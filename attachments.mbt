@@ -27,6 +27,59 @@ const FILE_LOCATION = "attachments.file_location"
 const VIEW_LOCATION = "attachments.view_location"
 
 ///|
+const FILE_URL = "attachments.file_url"
+
+///|
+priv enum AttachmentReadMode {
+  FileLocation
+  ViewLocation
+  FileUrl
+}
+
+///|
+priv enum AttachmentLocationSource {
+  LocationHeader
+  PlainTextBody
+}
+
+///|
+fn AttachmentReadMode::route(self : AttachmentReadMode) -> (String, String) {
+  match self {
+    FileLocation => (FILE_LOCATION, "/file")
+    ViewLocation => (VIEW_LOCATION, "/file/view")
+    FileUrl => (FILE_URL, "/file/view/url")
+  }
+}
+
+///|
+fn AttachmentReadMode::source(
+  self : AttachmentReadMode,
+) -> AttachmentLocationSource {
+  match self {
+    FileLocation | ViewLocation => LocationHeader
+    FileUrl => PlainTextBody
+  }
+}
+
+///|
+fn AttachmentLocationSource::status(self : AttachmentLocationSource) -> Int32 {
+  match self {
+    LocationHeader => 302
+    PlainTextBody => 200
+  }
+}
+
+///|
+fn Request::attachment_read_mode(self : Request) -> AttachmentReadMode? {
+  match self.operation {
+    FILE_LOCATION => Some(FileLocation)
+    VIEW_LOCATION => Some(ViewLocation)
+    FILE_URL => Some(FileUrl)
+    _ => None
+  }
+}
+
+///|
 /// Read the 302 `Location` from `/items/{key}/file` in the selected library.
 /// The response must identify the bound instance. Only unambiguous absolute
 /// local `file:///` URLs are accepted; the encoding is preserved. No redirect
@@ -49,7 +102,7 @@ pub async fn Attachments::file_location(
   self : Attachments,
   key : ItemKey,
 ) -> AttachmentLocation {
-  self.read_location(key, "/file", FILE_LOCATION)
+  self.read_location(key, FileLocation)
 }
 
 ///|
@@ -71,16 +124,42 @@ pub async fn Attachments::view_location(
   self : Attachments,
   key : ItemKey,
 ) -> AttachmentLocation {
-  self.read_location(key, "/file/view", VIEW_LOCATION)
+  self.read_location(key, ViewLocation)
+}
+
+///|
+/// Read the 200 `text/plain` URL from `/items/{key}/file/view/url` in the
+/// selected library. A matching, unambiguous instance is required. The
+/// UTF-8 body must be exactly one encoded local `file:///` URL; it is not
+/// trimmed. No redirect is followed and no file is inspected or opened.
+/// Do not log the returned URL or treat it as proof of file availability.
+///
+/// ```mbt check
+/// test {
+///   let key = @zotctl.ItemKey::parse("ABCD2345")
+///   let group = @zotctl.GroupId::parse("7")
+///   let attachments = @zotctl.Client::new().group_library(group).attachments()
+///   let read : async () -> @zotctl.AttachmentLocation = () => {
+///     attachments.file_url(key)
+///   }
+///   ignore(read)
+/// }
+/// ```
+pub async fn Attachments::file_url(
+  self : Attachments,
+  key : ItemKey,
+) -> AttachmentLocation {
+  self.read_location(key, FileUrl)
 }
 
 ///|
 async fn Attachments::read_location(
   self : Attachments,
   key : ItemKey,
-  suffix : String,
-  operation : String,
+  mode : AttachmentReadMode,
 ) -> AttachmentLocation {
+  let (operation, suffix) = mode.route()
+  let source = mode.source()
   let client = self.library.client
   let (server_id, headers) = client.bound_headers()
   let library = self.library.target_id()
@@ -90,7 +169,7 @@ async fn Attachments::read_location(
     headers,
     require_instance_on_success: false,
   })
-  guard reply.status == 302 else {
+  guard reply.status == source.status() else {
     let reason = match reply.status {
       200..<=399 => InvalidResponse
       401 => AuthRequired
@@ -100,11 +179,33 @@ async fn Attachments::read_location(
     }
     raise diagnostic(reason, operation~, status=reply.status)
   }
-  guard reply.headers.get("Location") is Some(url) &&
-    is_attachment_file_url(url) else {
-    raise diagnostic(InvalidResponse, operation~, status=302)
+  let invalid = diagnostic(InvalidResponse, operation~, status=reply.status)
+  let url = match source {
+    PlainTextBody => @utf8.decode(reply.body) catch { _ => raise invalid }
+    LocationHeader => {
+      guard reply.headers.get("Location") is Some(url) else { raise invalid }
+      url
+    }
   }
+  guard is_attachment_file_url(url) else { raise invalid }
   { server_id, library, key, url, }
+}
+
+///|
+fn is_attachment_url_media_type(raw : String) -> Bool {
+  let media = raw[:].to_lower().trim(chars=" \t")
+  match media.split_once(";") {
+    None => media == "text/plain"
+    Some((name, parameter)) => {
+      guard name.trim(chars=" \t") == "text/plain" &&
+        parameter.split_once("=") is Some((key, value)) &&
+        key.trim(chars=" \t") == "charset" else {
+        return false
+      }
+      let value = value.trim(chars=" \t")
+      value == "utf-8" || value == "\"utf-8\""
+    }
+  }
 }
 
 ///|

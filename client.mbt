@@ -60,26 +60,25 @@ fn Request::conflicts(
 }
 
 ///|
-fn Request::is_attachment_location(self : Request) -> Bool {
-  self.operation == FILE_LOCATION || self.operation == VIEW_LOCATION
-}
-
-///|
 fn Request::rejects_malformed_headers(self : Request) -> Bool {
   self.operation == GET_GROUP ||
   self.operation == GROUP_INFO ||
-  self.is_attachment_location()
+  self.attachment_read_mode() is Some(_)
 }
 
 ///|
 async fn get(req : Request, timeout : Int32) -> Reply {
   let mut status = None
+  let attachment_source = req.attachment_read_mode().map(mode => mode.source())
   @async.with_timeout(timeout, () => {
     let (header, body) = @http.get_stream(req.url, headers=req.headers)
     defer body.close()
     status = Some(header.code)
     let instance = header.headers.get("Zotero-Server-ID")
-    if req.is_attachment_location() && header.code == 302 {
+    let attachment_success = attachment_source.filter(source => {
+      header.code == source.status()
+    })
+    if attachment_success is Some(_) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
       guard instance is Some(id) && !id.trim().is_empty() && !id.contains(",") else {
@@ -91,15 +90,24 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       req.conflicts(actual, expected) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
     }
-    if header.code == 200 &&
-      req.require_instance_on_success &&
-      header.headers.get("Zotero-Server-ID") is None {
+    if header.code == 200 && req.require_instance_on_success && instance is None {
       raise diagnostic(InvalidResponse, status?, operation=req.operation)
+    }
+    if attachment_success is Some(PlainTextBody) {
+      guard header.headers.get("Content-Type") is Some(media) &&
+        is_attachment_url_media_type(media) else {
+        raise diagnostic(InvalidResponse, status?, operation=req.operation)
+      }
+    }
+    let read_body = match attachment_source {
+      Some(PlainTextBody) => attachment_success is Some(_)
+      Some(LocationHeader) => false
+      None => header.code == 200
     }
     {
       status: header.code,
       headers: header.headers,
-      body: if header.code == 200 && !req.is_attachment_location() {
+      body: if read_body {
         body.read_all()
       } else {
         b""
