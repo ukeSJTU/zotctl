@@ -5212,3 +5212,72 @@ async test "note append previews complete bodies without authorizing or writing"
     assert_eq(@fs.read_text(path), fragment)
   })
 }
+
+///|
+async test "schema directories ignore library settings and never touch the credential adapter" {
+  let root = @fs.tmpdir(prefix="zotctl-schema-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let exe = fixture_build(root, "http://\{fallback.local_addr()}/api/")
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  let config = home + "/schema.toml"
+  @fs.write_text(
+    config,
+    "base_url='http://\{server.local_addr()}/api/'\nlibrary='group:7'\n",
+  )
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        assert_true(req.headers.get("Authorization") is None)
+        paths.push(req.path)
+        conn.send_response(200, "OK", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        })
+        if req.path != "/api/" {
+          conn.write(b"[]")
+        }
+        conn.end_response()
+      })
+    }
+    for
+      (args, path) in [
+        (["types"], "/api/itemTypes"),
+        (["fields"], "/api/itemFields"),
+        (["fields", "--type", "book"], "/api/itemTypeFields?itemType=book"),
+        (
+          ["creator-types", "--type", "book"],
+          "/api/itemTypeCreatorTypes?itemType=book",
+        ),
+        (["creator-fields"], "/api/creatorFields"),
+      ] {
+      let r = run_auth(
+        exe,
+        home,
+        ["--config", config, "schema", ..args, "--json"],
+        env={
+          "FIXTURE_LOAD": "A",
+          "FIXTURE_TERMINALS": "both",
+          "ZOTCTL_LIBRARY": "group:8",
+        },
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_true(@json.parse(r.stdout_text()) is { "data": [], .. })
+      assert_eq(paths, ["/api/", path])
+      paths.clear()
+    }
+    assert_eq(@fs.readdir(home, include_hidden=true), ["schema.toml"])
+  }
+}

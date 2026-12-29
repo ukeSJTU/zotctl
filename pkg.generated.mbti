@@ -176,6 +176,7 @@ pub async fn Client::list_libraries(Self, start? : Int32, limit? : Int32, all? :
 pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
 pub fn Client::personal_library(Self) -> Library
 pub async fn Client::schema(Self) -> Schema
+pub fn Client::schema_catalog(Self) -> SchemaCatalog
 pub async fn Client::server_info(Self) -> ServerInfo
 
 pub struct CollectionKey(String)
@@ -588,6 +589,24 @@ pub struct Schema {
   server_id : ServerId
   zotero_schema_version : Int32
   raw : @json.Json
+}
+
+type SchemaCatalog
+pub async fn SchemaCatalog::creator_fields(Self) -> SchemaCatalogResult
+pub async fn SchemaCatalog::creator_types_for_type(Self, String) -> SchemaCatalogResult
+pub async fn SchemaCatalog::fields_for_type(Self, String) -> SchemaCatalogResult
+pub async fn SchemaCatalog::item_fields(Self) -> SchemaCatalogResult
+pub async fn SchemaCatalog::item_types(Self) -> SchemaCatalogResult
+
+pub struct SchemaCatalogEntry {
+  name : String
+  localized : String
+}
+
+pub struct SchemaCatalogResult {
+  server_id : ServerId
+  zotero_schema_version : Int32
+  entries : ArrayView[SchemaCatalogEntry]
 }
 
 pub struct ServerId(String)

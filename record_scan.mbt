@@ -14,7 +14,9 @@ fn Request::requires_record_instance(self : Request) -> Bool {
 ///|
 fn valid_record_instance(id : String) -> Bool {
   // The HTTP parser folds duplicate values into a comma-separated string.
-  !id.trim().is_empty() && !id.contains(",")
+  !id.trim().is_empty() &&
+  !id.contains(",") &&
+  !id.iter().any(c => c is ('\u{0000}'..<='\u{001F}' | '\u{007F}'))
 }
 
 ///|

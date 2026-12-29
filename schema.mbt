@@ -14,6 +14,17 @@ pub struct Schema {
 }
 
 ///|
+fn schema_http_failure(status : Int32) -> Reason {
+  match status {
+    401 => AuthRequired
+    501 => UnsupportedVersion
+    412 => InstanceChanged
+    200..<300 | 304 => InvalidResponse
+    _ => HttpError
+  }
+}
+
+///|
 /// Discover the current instance and read its global schema.
 ///
 /// ```mbt check
@@ -44,14 +55,11 @@ pub async fn Client::schema(self : Client) -> Schema {
     require_instance_on_success: false,
   })
   guard reply.status == 200 else {
-    let reason = match reply.status {
-      401 => AuthRequired
-      501 => UnsupportedVersion
-      412 => InstanceChanged
-      200..<300 | 304 => InvalidResponse
-      _ => HttpError
-    }
-    raise diagnostic(reason, operation="schema", status=reply.status)
+    raise diagnostic(
+      schema_http_failure(reply.status),
+      operation="schema",
+      status=reply.status,
+    )
   }
   let invalid = diagnostic(
     InvalidResponse,

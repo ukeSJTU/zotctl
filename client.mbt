@@ -54,9 +54,11 @@ fn Request::conflicts(
   self : Request,
   actual : String,
   expected : String,
+  strict_instance~ : Bool = false,
 ) -> Bool {
   // Schema validates a missing or blank identity with the other required headers.
   actual != expected &&
+  (!strict_instance || valid_record_instance(actual)) &&
   (self.operation != "schema" || !actual.trim().is_empty())
 }
 
@@ -70,7 +72,7 @@ fn Request::rejects_malformed_headers(self : Request) -> Bool {
 }
 
 ///|
-async fn get(req : Request, timeout : Int32) -> Reply {
+async fn get(req : Request, timeout : Int32, catalog_version? : Int32) -> Reply {
   let mut status = None
   let attachment_source = req.attachment_read_mode().map(mode => mode.source())
   @async.with_timeout(timeout, () => {
@@ -78,6 +80,12 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     defer body.close()
     status = Some(header.code)
     let instance = header.headers.get("Zotero-Server-ID")
+    if header.code == 200 && catalog_version is Some(expected) {
+      guard header.headers.get("Zotero-Schema-Version") is Some(value) &&
+        decimal(value) == Some(expected) else {
+        raise diagnostic(InvalidResponse, status?, operation=req.operation)
+      }
+    }
     if (
         req.operation == ATTACHMENT_UPLOAD ||
         (req.operation == "server_info" && req.require_instance_on_success)
@@ -90,7 +98,10 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       header.code == source.status()
     })
     if attachment_success is Some(_) ||
-      (header.code == 200 && req.requires_record_instance()) ||
+      (
+        header.code == 200 &&
+        (req.requires_record_instance() || catalog_version is Some(_))
+      ) ||
       (
         header.code == 404 &&
         req.operation
@@ -104,7 +115,11 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     }
     if req.headers.get("Zotero-Server-ID") is Some(expected) &&
       instance is Some(actual) &&
-      req.conflicts(actual, expected) {
+      req.conflicts(
+        actual,
+        expected,
+        strict_instance=catalog_version is Some(_),
+      ) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
     }
     if header.code == 200 && req.require_instance_on_success && instance is None {
@@ -139,7 +154,7 @@ async fn get(req : Request, timeout : Int32) -> Reply {
         raise e
       }
       // The HTTP parser did not return a response header, so no status is known.
-      if req.rejects_malformed_headers() &&
+      if (req.rejects_malformed_headers() || catalog_version is Some(_)) &&
         status is None &&
         e is @utf8.Malformed::_ {
         raise diagnostic(InvalidResponse, operation=req.operation)
@@ -264,7 +279,7 @@ pub fn Client::new(
     instance: None,
     schema_snapshot: None,
     timeout: timeout_ms,
-    send: get,
+    send: (req, timeout) => get(req, timeout),
     send_auth: post_authorization,
     open_creation,
     service,
@@ -299,21 +314,34 @@ fn diagnostic(
 let read_slots : @async.Semaphore = @async.Semaphore(4)
 
 ///|
-async fn Client::read_attempt(self : Client, req : Request) -> Reply? {
+async fn Client::read_attempt(
+  self : Client,
+  req : Request,
+  catalog_version : Int32?,
+) -> Reply? {
   read_slots.acquire()
   defer read_slots.release()
   if self.remaining() > 0 {
     return None
   }
-  Some((self.send)(req, self.timeout))
+  match catalog_version {
+    Some(version) => Some(get(req, self.timeout, catalog_version=version))
+    None => Some((self.send)(req, self.timeout))
+  }
 }
 
 ///|
-async fn Client::read(self : Client, req : Request) -> Reply {
+async fn Client::read(
+  self : Client,
+  req : Request,
+  catalog_version? : Int32,
+) -> Reply {
   let backoff = [500, 1000]
   for attempt = 0, previous = None {
     let exhausted = attempt == backoff.length()
-    let r = self.dispatch(req, previous, () => self.read_attempt(req)) catch {
+    let r = self.dispatch(req, previous, () => {
+      self.read_attempt(req, catalog_version)
+    }) catch {
       e => {
         if @async.is_being_cancelled() {
           raise e
@@ -344,7 +372,7 @@ async fn Client::read(self : Client, req : Request) -> Reply {
     }
     if self.instance is Some(id) &&
       r.headers.get("Zotero-Server-ID") is Some(actual) &&
-      req.conflicts(actual, id.0) {
+      req.conflicts(actual, id.0, strict_instance=catalog_version is Some(_)) {
       raise diagnostic(
         InstanceChanged,
         status=r.status,

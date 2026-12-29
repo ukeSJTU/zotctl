@@ -648,6 +648,40 @@ sharing mutable JSON between results. Failed discovery never falls back
 to cached data. A changed instance raises `InstanceChanged`; inconsistent
 schema versions raise `InvalidResponse`.
 
+To look up names without downloading the full schema:
+
+```sh
+zotctl schema types
+zotctl schema fields
+zotctl schema fields --type book
+zotctl schema creator-types --type book --json
+zotctl schema creator-fields
+```
+
+`--type` takes the protocol identifier (for example `book`), not its display
+label. Text output is one identifier, tab, and label per row. With `--json`,
+`data` is an array with the protocol key (`itemType`, `field`, or `creatorType`)
+and `localized`. `meta` carries the same schema and instance information as
+`schema get`. Most labels follow Zotero's current interface language;
+`creator-fields` passes through Zotero's fixed English labels: `First` and
+`Last` for personal names, `Name` for single-field names such as institutions.
+
+The SDK's `client.schema_catalog()` is an I/O-free handle. Call `item_types()`,
+`item_fields()`, `fields_for_type("book")`, `creator_types_for_type("book")`,
+or `creator_fields()` in an async function. Results contain ordered, read-only
+`entries` (`name` and `localized`), `server_id`, and `zotero_schema_version`.
+Each query discovers the service and reads just the requested directory, so
+changes to labels are visible even if the schema version has not changed. A
+changed instance or malformed response fails the whole query. No library,
+credentials, or write permission are used.
+
+Run the [independent Native SDK example](examples/schema_catalog/main.mbt)
+against its own synthetic loopback server:
+
+```sh
+(cd examples/schema_catalog && moon run . --target native --deny-warn)
+```
+
 ## Request permission from the CLI
 
 Run `zotctl auth request` only against a trusted local Zotero service.
@@ -1909,6 +1943,7 @@ moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn
 moon test tests/library.mbtx --deny-warn  # library discovery and details against a synthetic service
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
+moon test tests/schema.mbtx --target native --deny-warn  # global schema directories and snapshot output
 ```
 
 The release build prints the executable path. Run that file with `demo` or

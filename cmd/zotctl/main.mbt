@@ -58,16 +58,7 @@ fn command() -> @clap.Command {
   .subcommand(fulltext_command())
   .subcommand(read_command())
   .subcommand(parent_open_command())
-  .subcommand(
-    @clap.Command::new("schema")
-    .about("Inspect the global Zotero schema")
-    .subcommand_required(true)
-    .subcommand(
-      local_options(
-        @clap.Command::new("get").about("Read the complete global schema"),
-      ),
-    ),
-  )
+  .subcommand(schema_command())
   .subcommand(
     @clap.Command::new("auth")
     .about("Manage local write permission")
@@ -505,7 +496,14 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_fulltext_get(options.subcommand().unwrap().1)
     Some(("read", options)) => run_read(options)
     Some(("open", options)) => run_parent_open(options)
-    Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
+    Some(("schema", schema)) => {
+      let (action, options) = schema.subcommand().unwrap()
+      if action == "get" {
+        run_schema(options)
+      } else {
+        run_schema_catalog(action, options)
+      }
+    }
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()
       if name == "request" {

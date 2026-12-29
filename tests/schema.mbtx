@@ -1,0 +1,457 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn schema_cli(
+  args : Array[String],
+  config_text? : String,
+  env_url? : String,
+) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-schema-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+    "ZOTCTL_LIBRARY": "group:987654321",
+    "ZOTCTL_BASE_URL": env_url.unwrap_or("http://127.0.0.1:1/api/"),
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let flags = if config_text is Some(text) {
+    let path = home + "/config.toml"
+    @fs.write_text(path, text)
+    ["--config", path]
+  } else {
+    []
+  }
+  @process.Cmd(
+    @fs.realpath("../_build/native/release/build/cmd/zotctl/zotctl.exe"),
+    [..flags, "schema", ..args],
+    cwd=home,
+    accepted_exit_code=_ => true,
+    inherit_env=false,
+    extra_env=env,
+  ).run(stdout=Collect, stderr=Collect)
+}
+
+///|
+async fn with_catalog_service(
+  run : async (String, Array[String]) -> Unit,
+  body : String,
+  status~ : Int32 = 200,
+  response_instance~ : String = "schema-cli-fixture",
+) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(req.headers.get("Authorization") is None)
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        if req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "schema-cli-fixture",
+          })
+        } else {
+          assert_eq(
+            req.headers.get("Zotero-Server-ID"),
+            Some("schema-cli-fixture"),
+          )
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          conn.send_response(status, "Catalog", extra_headers={
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": response_instance,
+          })
+          conn.write(@utf8.encode(body))
+        }
+        conn.end_response()
+      })
+    }
+    run("http://\{server.local_addr()}/api/", paths)
+  }
+}
+
+///|
+async test "schema types emits one JSON document with itemType names and source metadata" {
+  let body =
+    #|[{"itemType":"futureType","localized":"书籍","unused":42}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli(["types", "--base-url", url, "--json"])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_true(r.stdout_text().has_suffix("\n"))
+      json_inspect(@json.parse(r.stdout_text()), content={
+        "data": [{ "itemType": "futureType", "localized": "书籍" }],
+        "meta": {
+          "schema_version": 1,
+          "server_id": "schema-cli-fixture",
+          "zotero_schema_version": 44,
+        },
+      })
+      assert_eq(paths, ["/api/", "/api/itemTypes"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema types writes ordered tab-separated names and labels" {
+  let body =
+    #|[{"itemType":"book","localized":"书籍"},{"itemType":"article","localized":"Journal article"}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli(["types", "--base-url", url])
+      assert_eq(r.exit_code, 0)
+      assert_eq(r.stderr_text(), "")
+      assert_eq(r.stdout_text(), "book\t书籍\narticle\tJournal article\n")
+      assert_eq(paths, ["/api/", "/api/itemTypes"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema fields without a type lists global field identifiers" {
+  let body =
+    #|[{"field":"futureField","localized":"Édition"}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli(["fields", "--base-url", url, "--json"])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      json_inspect(@json.parse(r.stdout_text()), content={
+        "data": [{ "field": "futureField", "localized": "Édition" }],
+        "meta": {
+          "schema_version": 1,
+          "server_id": "schema-cli-fixture",
+          "zotero_schema_version": 44,
+        },
+      })
+      assert_eq(paths, ["/api/", "/api/itemFields"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema fields --type limits fields with a safely encoded single value" {
+  let body =
+    #|[{"field":"title","localized":"标题"}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli([
+        "fields", "--type", "未来&locale=x", "--base-url", url,
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_eq(r.stdout_text(), "title\t标题\n")
+      assert_eq(paths, [
+        "/api/", "/api/itemTypeFields?itemType=%E6%9C%AA%E6%9D%A5%26locale%3Dx",
+      ])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema creator-types --type reports creatorType wire names" {
+  let body =
+    #|[{"creatorType":"author","localized":"作者"}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli([
+        "creator-types", "--type", "book", "--base-url", url, "--json",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      json_inspect(@json.parse(r.stdout_text()), content={
+        "data": [{ "creatorType": "author", "localized": "作者" }],
+        "meta": {
+          "schema_version": 1,
+          "server_id": "schema-cli-fixture",
+          "zotero_schema_version": 44,
+        },
+      })
+      assert_eq(paths, ["/api/", "/api/itemTypeCreatorTypes?itemType=book"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema creator-fields displays the upstream English names" {
+  let body =
+    #|[{"field":"firstName","localized":"First"},{"field":"lastName","localized":"Last"},{"field":"name","localized":"Name"}]
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli(["creator-fields", "--base-url", url])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_eq(
+        r.stdout_text(),
+        "firstName\tFirst\nlastName\tLast\nname\tName\n",
+      )
+      assert_eq(paths, ["/api/", "/api/creatorFields"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema directory help works offline for the group and each subcommand" {
+  with_catalog_service(
+    (url, paths) => {
+      for
+        (args, help) in [
+          (["--help"], "creator-fields"),
+          (["types", "--help"], "List supported item types"),
+          (["fields", "--help"], "--type <TYPE>"),
+          (["creator-types", "--help"], "--type <TYPE>"),
+          (["creator-fields", "--help"], "List creator name fields"),
+        ] {
+        let r = schema_cli(args, env_url=url)
+        assert_eq(r.exit_code, 0, msg=r.stderr_text())
+        assert_eq(r.stderr_text(), "")
+        assert_true(r.stdout_text().contains(help))
+      }
+      assert_eq(paths, [])
+    },
+    "[]",
+  )
+}
+
+///|
+async test "schema rejects repeated, missing, misplaced or irrelevant arguments without I/O" {
+  with_catalog_service(
+    (url, paths) => {
+      for
+        args in [
+          ["fields", "--type", "book", "--type", "article"],
+          ["creator-types", "--type=book", "--type=article"],
+          ["fields", "--type"],
+          ["creator-types"],
+          ["creator-types", "book"],
+          ["--type", "book", "fields"],
+          ["types", "--type", "book"],
+          ["creator-fields", "--type", "book"],
+          ["fields", "--library", "group:1"],
+          ["types", "--locale", "en"],
+          ["fields", "--start", "0"],
+        ] {
+        let r = schema_cli(args, env_url=url)
+        assert_eq(
+          r.exit_code,
+          2,
+          msg=Repr(args).to_string() + ": " + r.stderr_text(),
+        )
+        assert_eq(r.stdout_text(), "")
+        assert_false(r.stderr_text().is_empty(), msg=Repr(args).to_string())
+      }
+      assert_eq(paths, [])
+    },
+    "[]",
+  )
+}
+
+///|
+async test "schema rejects invalid type values locally with a redacted JSON diagnostic" {
+  with_catalog_service(
+    (url, paths) => {
+      for
+        args in [
+          ["fields", "--type="],
+          ["creator-types", "--type", "Sensitive Marker"],
+        ] {
+        let r = schema_cli([..args, "--json"], env_url=url)
+        assert_eq(r.exit_code, 2)
+        assert_eq(r.stdout_text(), "")
+        assert_true(
+          @json.parse(r.stderr_text())
+          is { "error": { "code": "INVALID_INPUT", .. }, .. },
+        )
+        assert_false(r.stderr_text().contains("Sensitive Marker"))
+      }
+      assert_eq(paths, [])
+    },
+    "[]",
+  )
+}
+
+///|
+async test "schema service errors retain the HTTP status but not the failed body" {
+  for
+    (status, exit, code) in [
+      (400, 2, "INVALID_INPUT"),
+      (401, 3, "AUTH_REQUIRED"),
+      (500, 1, "HTTP_ERROR"),
+    ] {
+    with_catalog_service(
+      (url, paths) => {
+        let r = schema_cli(
+          ["creator-types", "--type", "futureType", "--json"],
+          env_url=url,
+        )
+        assert_eq(r.exit_code, exit)
+        assert_eq(r.stdout_text(), "")
+        assert_false(r.stderr_text().contains("Sensitive Marker"))
+        let doc = @json.parse(r.stderr_text())
+        guard doc
+          is {
+            "error": {
+              "code": String(actual),
+              "http_status": Number(http_status, ..),
+              ..
+            },
+            ..
+          } else {
+          fail(r.stderr_text())
+        }
+        assert_eq(actual, code)
+        assert_eq(http_status, status.to_double())
+        assert_eq(paths, [
+          "/api/", "/api/itemTypeCreatorTypes?itemType=futureType",
+        ])
+      },
+      "Sensitive Marker",
+      status~,
+    )
+  }
+}
+
+///|
+async test "schema typed fields retain INVALID_INPUT for HTTP 400 with an ambiguous identity" {
+  with_catalog_service(
+    (url, paths) => {
+      let r = schema_cli(["fields", "--type", "unknown", "--json"], env_url=url)
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_text(), "")
+      assert_false(r.stderr_text().contains("Sensitive Marker"))
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "INVALID_INPUT", "http_status": 400, .. }, .. },
+      )
+      assert_eq(paths, ["/api/", "/api/itemTypeFields?itemType=unknown"])
+    },
+    "Sensitive Marker",
+    status=400,
+    response_instance="schema-cli-fixture,schema-cli-fixture",
+  )
+}
+
+///|
+async test "schema never prints a valid first row when a later row contains dangerous text" {
+  let body =
+    #|[{"field":"title","localized":"FirstMarker"},{"field":"other","localized":"\u202eSensitiveMarker"}]
+  with_catalog_service(
+    (url, paths) => {
+      for flags in [[], ["--json"]] {
+        let r = schema_cli(["fields", ..flags], env_url=url)
+        assert_eq(r.exit_code, 1)
+        assert_eq(r.stdout_text(), "")
+        let error = r.stderr_text()
+        assert_false(
+          error.contains("FirstMarker") || error.contains("SensitiveMarker"),
+        )
+        if !flags.is_empty() {
+          assert_true(
+            @json.parse(error)
+            is {
+              "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. },
+              ..
+            },
+          )
+        } else {
+          assert_false(error.is_empty())
+        }
+      }
+      assert_eq(paths, ["/api/", "/api/itemFields", "/api/", "/api/itemFields"])
+    },
+    body,
+  )
+}
+
+///|
+async test "schema directories follow the connection configuration precedence of schema get" {
+  with_catalog_service(
+    (url, paths) => {
+      let bad = "http://127.0.0.1:1/api/"
+      for
+        r in [
+          schema_cli(
+            ["types", "--base-url", url],
+            config_text="base_url='\{bad}'",
+            env_url=bad,
+          ),
+          schema_cli(["types"], config_text="base_url='\{bad}'", env_url=url),
+        ] {
+        assert_eq(r.exit_code, 0, msg=r.stderr_text())
+        assert_eq(r.stderr_text(), "")
+        assert_eq(r.stdout_text(), "")
+      }
+      assert_eq(paths, ["/api/", "/api/itemTypes", "/api/", "/api/itemTypes"])
+    },
+    "[]",
+  )
+}
+
+///|
+async test "schema get keeps the complete snapshot and its existing output formats" {
+  let body =
+    #|{"version":44,"itemTypes":[{"itemType":"book","fields":[],"creatorTypes":[]}],"future":9007199254740993}
+  with_catalog_service(
+    (url, paths) => {
+      for flags in [[], ["--json"]] {
+        let r = schema_cli(["get", ..flags], env_url=url)
+        assert_eq(r.exit_code, 0)
+        assert_eq(r.stderr_text(), "")
+        if flags.is_empty() {
+          assert_eq(r.stdout_text(), body + "\n")
+        } else {
+          let doc = @json.parse(r.stdout_text(), preserve_number_repr=true)
+          guard doc
+            is {
+              "data": raw,
+              "meta": {
+                "schema_version": 1,
+                "server_id": "schema-cli-fixture",
+                "zotero_schema_version": 44,
+                ..
+              },
+              ..
+            } else {
+            fail(r.stdout_text())
+          }
+          assert_eq(raw.stringify(), body)
+        }
+      }
+      assert_eq(paths, ["/api/", "/api/schema", "/api/", "/api/schema"])
+    },
+    body,
+  )
+}
