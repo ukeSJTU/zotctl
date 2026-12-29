@@ -4,6 +4,7 @@ async fn submit_note_update(
   notes : @sdk.Notes,
   plan : @sdk.NoteUpdatePreview,
   options : @clap.ArgMatches,
+  action : NoteEditAction,
 ) -> Unit {
   let json = options.get_flag("json")
   let (grant, storage) = note_authorization(client, options)
@@ -14,19 +15,21 @@ async fn submit_note_update(
       e => raise e
     }
   match result {
-    Updated(version) => print_note_update(plan, Some(version), json, storage~)
-    Unchanged => print_note_update(plan, None, json, storage~)
+    Updated(version) =>
+      print_note_edit(plan, Some(version), json, action, storage~)
+    Unchanged => print_note_edit(plan, None, json, action, storage~)
     Rejected(f) => report_note_update_failure(json, f, library, storage~)
     NotFound => report_note_update_item_failure(json, plan, 404, storage)
     Failed(code) => report_note_update_item_failure(json, plan, code, storage)
     VersionConflict(check) =>
-      report_note_update_evidence(json, plan, check, storage)
+      report_note_update_evidence(json, plan, check, storage, action)
     Unknown(u) =>
       report_note_update_evidence(
         json,
         plan,
         u.check,
         storage,
+        action,
         failure=u.failure,
       )
   }
@@ -38,6 +41,7 @@ async fn report_note_update_evidence(
   plan : @sdk.NoteUpdatePreview,
   check : @sdk.NoteUpdateCheck,
   storage : String,
+  action : NoteEditAction,
   failure? : @sdk.Failure,
 ) -> Unit {
   let comparison : Json = match check {
@@ -61,13 +65,16 @@ async fn report_note_update_evidence(
     "original_version": note_version_json(plan.version),
     "check": comparison,
   }
+  if action is Append {
+    details["action"] = Json::string(action.name())
+  }
   let (code, summary, exit, status, delay) = match failure {
     Some(f) => {
       let (reason, _, _) = failure_label(f)
       details["reason"] = Json::string(reason)
       (
         "WRITE_UNKNOWN",
-        "Note update was not confirmed",
+        "Note \{action.name()} was not confirmed",
         5,
         f.http_status,
         f.retry_after_seconds,
@@ -76,7 +83,18 @@ async fn report_note_update_evidence(
     // Both the changed reread and a per-item conflict come from HTTP 200.
     None => ("VERSION_CONFLICT", "Note version conflict", 4, Some(200), None)
   }
-  let message = summary + "; do not retry blindly"
+  let warning = if action is Append {
+    "; do not append again blindly"
+  } else {
+    "; do not retry blindly"
+  }
+  let message = summary + warning
+  let inspection_wait = action is Append && !json
+  let message = if inspection_wait && delay is Some(seconds) {
+    message + "; wait \{seconds} seconds before checking current state"
+  } else {
+    message
+  }
   report(
     json,
     code,
@@ -87,7 +105,7 @@ async fn report_note_update_evidence(
     },
     exit,
     status?,
-    delay?,
+    delay?=if inspection_wait { None } else { delay },
     details~,
     storage~,
   )

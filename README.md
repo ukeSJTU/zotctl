@@ -82,11 +82,13 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`
-and `export` accept a group target. Without `--dry-run`, `note create` and
-`note update` can write to the effective library without confirmation, including
-a group selected by the environment or configuration file. Neither falls back
-to the personal library. See the CLI warnings for [creating](#preview-a-note-from-the-terminal)
-and [replacing](#replace-an-existing-note-from-the-terminal) notes.
+and `export` accept a group target. Without `--dry-run`, `note create`,
+`note update` and `note append` can write to the effective library without
+confirmation, including a shared group selected by the environment or
+configuration file. They do not fall back to the personal library. See the
+CLI safety notes for [creating](#preview-a-note-from-the-terminal),
+[replacing](#replace-an-existing-note-from-the-terminal) and
+[appending](#append-to-an-existing-note-from-the-terminal).
 CLI export supports BibTeX only. Use `--all` to ignore the configured page
 size, not an explicit `--limit`.
 
@@ -310,8 +312,8 @@ attribute values mentioning the name do not count as markers.
 Unsupported or ambiguous markup (including comments, declarations, raw-text
 and unbalanced tags) returns `InputError` with the note key after a successful
 snapshot. Zotctl does not repair HTML, validate attribute safety, or guarantee
-how Zotero renders old or appended content. This is SDK-only; there is no CLI
-append command.
+how Zotero renders old or appended content. The same subset applies to
+[`note append`](#append-to-an-existing-note-from-the-terminal).
 
 The [independent group append example](examples/groups/group_note_append_test.mbt)
 previews and explicitly authorizes one append against a synthetic loopback
@@ -436,6 +438,45 @@ The [independent group example](examples/groups/group_note_update_test.mbt)
 uses the SDK to preview and submit a replacement against a synthetic loopback
 service. CLI preview, submission and help are exercised offline with the
 isolated credential fixture in `tests/auth.mbtx`.
+
+## Append to an existing note from the terminal
+
+`note append KEY` adds one fragment to an existing live note without changing
+its parent. Use one of `--text`, `--stdin` or `--file`, as for `note update`.
+Plain text is escaped; use `--format html` or an `.html`/`.htm` file only for
+trusted HTML. Both bodies must fit the [supported HTML subset](#supported-html-for-append).
+Append inserts inside a recognized Zotero schema container, or at the end of an
+ordinary body, without adding a separator or deduplicating repeated fragments.
+
+**Without `--dry-run`, append writes without confirmation.** The effective
+library can be a shared group selected by `ZOTCTL_LIBRARY` or config even when
+`--library` is omitted. Group notes are shared and may sync. Use only a
+trusted endpoint. With `BASE` set to your temporary synthetic service, preview
+the full result without accessing credentials or writing:
+
+```sh
+printf '%s' 'Follow-up & next steps' | zotctl note append ABCD2345 --base-url "$BASE" --library personal --dry-run --stdin --json
+zotctl note append ABCD2345 --base-url "$BASE" --library group:7 --dry-run --file follow-up.html
+```
+
+Preview JSON has the same fields as replacement with `data.action: "append"`:
+`before` and `after` are the complete original and merged HTML. Human-readable
+preview starts with `Dry run: append note` followed by terminal-safe JSON.
+Both bodies are sensitive and unsanitized: do not log them or render untrusted
+HTML. Use `--stdin` for sensitive input instead of exposing it in process
+arguments. Actual submission output omits both bodies and the parent key.
+
+A preview does not lock the version across calls. On submission the command
+reads the note again, obtains permission as for replacement, then checks its
+snapshot before sending the full merged body at the original object version.
+It does not reapply the fragment to a newer body. Submission JSON uses
+`data.action: "append"`; for an `unchanged` server report, `version` is null.
+
+On `VERSION_CONFLICT` or `WRITE_UNKNOWN`, **do not append again blindly**:
+inspect the current note before deciding what to do. A body matching the
+proposal does not confirm that your write succeeded. `missing` does not prove
+deletion; it can also mean the group is missing. If Zotctl reports a wait,
+wait before checking current state, not before sending the append again.
 
 ## Read back the new child
 
@@ -901,8 +942,10 @@ is `LIBRARY_MISMATCH` (exit 2). For reads and exports, the CLI accepts a group t
 [`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
 [`item children`](#read-direct-item-children), [`search`](#search-across-pages)
 and [`export`](#export-selected-books-and-articles). For writes, see the CLI
-warnings for [`note create`](#preview-a-note-from-the-terminal) and
-[`note update`](#replace-an-existing-note-from-the-terminal).
+warnings for [`note create`](#preview-a-note-from-the-terminal),
+[`note update`](#replace-an-existing-note-from-the-terminal) and
+[`note append`](#append-to-an-existing-note-from-the-terminal). Without
+`--dry-run`, a configured group can be written without confirmation.
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -1027,9 +1070,11 @@ Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-fro
 or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
 [submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
 authorization. In the selected library, the CLI can
-[create a note](#preview-a-note-from-the-terminal) or
-[replace an existing note](#replace-an-existing-note-from-the-terminal).
-Use `--dry-run` to preview without attempting a write.
+[create a note](#preview-a-note-from-the-terminal),
+[replace an existing note](#replace-an-existing-note-from-the-terminal) or
+[append to an existing note](#append-to-an-existing-note-from-the-terminal).
+A group selected by environment or config is also a write target. Use
+`--dry-run` to preview without attempting a write.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group

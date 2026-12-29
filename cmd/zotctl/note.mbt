@@ -30,8 +30,8 @@ fn note_usage(args : Array[String]) -> String? {
   }
   Some(
     match action {
-      "update" =>
-        "Usage: zotctl note update KEY [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]\n"
+      "update" | "append" =>
+        "Usage: zotctl note \{action} KEY [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]\n"
       "create" =>
         "Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n"
       _ => "Usage: zotctl note <COMMAND>\n"
@@ -42,7 +42,7 @@ fn note_usage(args : Array[String]) -> String? {
 ///|
 fn note_command() -> @clap.Command {
   @clap.Command::new("note")
-  .about("Create, replace, or preview notes")
+  .about("Create, replace, append to, or preview notes")
   .subcommand_required(true)
   .subcommand(
     note_body_options(
@@ -56,14 +56,24 @@ fn note_command() -> @clap.Command {
       @clap.Command::new("update").about(
         "Replace the body of an existing note. Omitting --dry-run submits changes without confirmation, including to a group selected by environment or config even without --library. Group notes are shared and may sync. When there is no change, no permission is needed. A preview does not reserve the observed version across calls. On VERSION_CONFLICT or WRITE_UNKNOWN, compare current state before deciding; do not retry blindly. Missing can mean either the group or note is missing; it does not prove deletion. Use only a trusted endpoint. The preview contains sensitive bodies and unsanitized old HTML. Use --stdin for sensitive input; arguments may appear in process lists.",
       ),
-    ).arg(
-      @clap.Arg::new("key")
-      .index(1)
-      .required(true)
-      .value_name("KEY")
-      .help("Key of the existing note; its parent is not changed"),
-    ),
+    ).arg(note_key_option()),
   )
+  .subcommand(
+    note_body_options(
+      @clap.Command::new("append").about(
+        "Append to an existing note without changing its parent. Use --dry-run to preview the full result; only a limited subset of balanced HTML is supported. There is no deduplication. Omitting --dry-run writes without confirmation, including to a group selected by environment or config. Group notes are shared and may sync. A preview does not reserve the version across calls. On VERSION_CONFLICT or WRITE_UNKNOWN, check current state; do not append again blindly. Use only a trusted endpoint. Preview bodies are sensitive and unsanitized. Use --stdin for sensitive input; arguments may appear in process lists.",
+      ),
+    ).arg(note_key_option()),
+  )
+}
+
+///|
+fn note_key_option() -> @clap.Arg {
+  @clap.Arg::new("key")
+  .index(1)
+  .required(true)
+  .value_name("KEY")
+  .help("Key of the existing note; its parent is not changed")
 }
 
 ///|
@@ -206,7 +216,24 @@ async fn run_note_create(options : @clap.ArgMatches) -> Unit {
 }
 
 ///|
-async fn run_note_update(options : @clap.ArgMatches) -> Unit {
+priv enum NoteEditAction {
+  Update
+  Append
+}
+
+///|
+fn NoteEditAction::name(self : NoteEditAction) -> String {
+  match self {
+    Update => "update"
+    Append => "append"
+  }
+}
+
+///|
+async fn run_note_edit(
+  options : @clap.ArgMatches,
+  action : NoteEditAction,
+) -> Unit {
   let json = options.get_flag("json")
   let key = @sdk.ItemKey::parse(options.get_one("key").unwrap()) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid note key", 2)
@@ -224,18 +251,23 @@ async fn run_note_update(options : @clap.ArgMatches) -> Unit {
   let client = request_client(values)
   let (target, library) = item_library(values, client)
   let notes = target.notes()
-  let plan = notes.preview_update(key, body) catch {
+  let plan = try {
+    match action {
+      Update => notes.preview_update(key, body)
+      Append => notes.preview_append(key, body)
+    }
+  } catch {
     @sdk.ClientError(f) => return report_note_update_failure(json, f, library)
     e => raise e
   }
   if !options.get_flag("dry-run") {
     if !plan.changed {
-      return print_note_update(plan, None, json)
+      return print_note_edit(plan, None, json, action)
     }
-    return submit_note_update(client, notes, plan, options)
+    return submit_note_update(client, notes, plan, options, action)
   }
   let data : Json = {
-    "action": "update",
+    "action": action.name(),
     "key": plan.key.0,
     "parent": match plan.parent {
       Some(k) => Json::string(k.0)
@@ -250,7 +282,7 @@ async fn run_note_update(options : @clap.ArgMatches) -> Unit {
     data,
     plan.server_id,
     plan.library,
-    description="update note",
+    description=action.name() + " note",
     json~,
     escape_bidi=true,
   )
@@ -262,10 +294,11 @@ fn note_version_json(version : @sdk.ObjectVersion) -> Json {
 }
 
 ///|
-async fn print_note_update(
+async fn print_note_edit(
   plan : @sdk.NoteUpdatePreview,
   version : @sdk.ObjectVersion?,
   json : Bool,
+  action : NoteEditAction,
   storage? : String,
 ) -> Unit {
   let library = note_library_name(plan.library)
@@ -281,7 +314,7 @@ async fn print_note_update(
     }
     let result : Json = {
       "data": {
-        "action": "update",
+        "action": action.name(),
         "key": plan.key.0,
         "status": status,
         "original_version": note_version_json(plan.version),
@@ -293,7 +326,8 @@ async fn print_note_update(
   } else {
     let new_version = version.map(v => "; new version: \{v.0}").unwrap_or("")
     let credential = storage.map(s => "; credential: \{s}").unwrap_or("")
-    "Note \{plan.key.0} \{status} in \{library}; original version: \{plan.version.0}\{new_version}\{credential}"
+    let subject = if action is Append { "Note append" } else { "Note" }
+    "\{subject} \{plan.key.0} \{status} in \{library}; original version: \{plan.version.0}\{new_version}\{credential}"
   }
   @stdio.stdout.text.write(output + "\n")
 }

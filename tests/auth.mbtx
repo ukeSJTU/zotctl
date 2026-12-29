@@ -3929,8 +3929,39 @@ priv enum NoteUpdateReadback {
 }
 
 ///|
+priv enum NoteEditCommand {
+  Update
+  Append
+}
+
+///|
+async fn verify_note_fixture(
+  exe : String,
+  home : String,
+  connection : Array[String],
+) -> Unit {
+  let proof = run_auth(exe, home, ["--fixture"] + connection)
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+}
+
+///|
 async test "note update submits the original snapshot in the selected library" {
-  let root = @fs.tmpdir(prefix="zotctl-auth-update-")
+  check_note_edit_submit(Update)
+}
+
+///|
+async test "note append submits one complete proposal in the selected library" {
+  check_note_edit_submit(Append)
+}
+
+///|
+async fn check_note_edit_submit(edit : NoteEditCommand) -> Unit {
+  let action = match edit {
+    Update => "update"
+    Append => "append"
+  }
+  let root = @fs.tmpdir(prefix="zotctl-auth-\{action}-")
   defer @fs.remove(root, recursive=true)
   let home = root + "/home"
   @fs.mkdir(home)
@@ -3940,9 +3971,7 @@ async test "note update submits the original snapshot in the selected library" {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   defer server.close()
   let connection = ["--base-url", "http://\{server.local_addr()}/api/"]
-  let proof = run_auth(exe, home, ["--fixture"] + connection)
-  assert_eq(proof.exit_code, 0)
-  assert_eq(proof.stdout_text(), "isolated-731\n")
+  verify_note_fixture(exe, home, connection)
   let key = "ABCD2345"
   let parent = "EFGH2345"
   let original = "9007199254740993"
@@ -3950,13 +3979,17 @@ async test "note update submits the original snapshot in the selected library" {
   let readback_version = "9007199254740997"
   let old = "<p>PrivateBeforeMarker</p>"
   let input = "PrivateAfterMarker & 中文\r\nMore"
-  let after = "<p>PrivateAfterMarker &amp; 中文<br>More</p>"
+  let after = if edit is Append {
+    "<p>PrivateBeforeMarker</p><p>PrivateAfterMarker &amp; 中文<br>More</p>"
+  } else {
+    "<p>PrivateAfterMarker &amp; 中文<br>More</p>"
+  }
   let config = home + "/PrivateConfigPath.toml"
   let draft = home + "/PrivateDraftPath.txt"
   let config_contents = "library = 'group:0007'\n"
   @fs.write_text(config, config_contents)
   @fs.write_text(draft, input)
-  let args = ["note", "update", key] + connection
+  let args = ["note", action, key] + connection
   let json = args + ["--json", "--verbose"]
   let file = ["--file", draft]
   let configured = ["--config", config]
@@ -4066,7 +4099,7 @@ async test "note update submits the original snapshot in the selected library" {
     assert_eq(err, "")
     let expected : Json = {
       "data": {
-        "action": "update",
+        "action": action,
         "key": key,
         "status": if unchanged {
           "unchanged"
@@ -4112,7 +4145,7 @@ async test "note update submits the original snapshot in the selected library" {
     )
   }
   fn inspection_details(check : Json) -> Map[String, Json] raise {
-    {
+    let details : Map[String, Json] = {
       "operation": "notes.update",
       "index": 0,
       "server_id": instance,
@@ -4121,6 +4154,10 @@ async test "note update submits the original snapshot in the selected library" {
       "original_version": @json.parse(original, preserve_number_repr=true),
       "check": check,
     }
+    if edit is Append {
+      details["action"] = Json::string("append")
+    }
+    details
   }
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true) <| () => {
@@ -4190,7 +4227,7 @@ async test "note update submits the original snapshot in the selected library" {
                   (readback_version, after, false)
                 }
               } else if details_read == 2 && fault is RereadVersionChanged {
-                (next, old, false)
+                (next, if edit is Append { after } else { old }, false)
               } else if details_read == 2 && fault is RereadBodyDrift {
                 (original, old + "!", false)
               } else {
@@ -4389,7 +4426,7 @@ async test "note update submits the original snapshot in the selected library" {
     let effective_env = { "FIXTURE_LOAD": "A", "ZOTCTL_LIBRARY": "group:8" }
     for
       (flag, diagnostic) in [
-        ("--verbose", "note update: ok\n"),
+        ("--verbose", "note \{action}: ok\n"),
         ("--quiet", ""),
       ] {
       let human = run_auth(
@@ -4400,9 +4437,10 @@ async test "note update submits the original snapshot in the selected library" {
       )
       assert_eq(human.exit_code, 0, msg=human.stderr_text())
       check_safe(human.stdout_text(), human.stderr_text())
+      let prefix = if edit is Append { "Note append" } else { "Note" }
       assert_eq(
         human.stdout_text(),
-        "Note ABCD2345 updated in personal; original version: 9007199254740993; new version: 9007199254740995; credential: restored\n",
+        "\{prefix} ABCD2345 updated in personal; original version: 9007199254740993; new version: 9007199254740995; credential: restored\n",
       )
       assert_eq(human.stderr_text(), diagnostic)
       expect_write(false)
@@ -4571,17 +4609,22 @@ async test "note update submits the original snapshot in the selected library" {
         "matches_after": after,
       }
     }
-    let still_before = current(next, true, true, false)
+    let preflight_check = if edit is Append {
+      current(next, true, false, true)
+    } else {
+      current(next, true, true, false)
+    }
     let now_after = current(readback_version, true, false, true)
     let moved = current(readback_version, false, true, false)
     let not_checked : Json = { "status": "not_checked" }
     let path_missing : Json = { "status": "missing" }
     for
       (scenario, observed, check, expected_paths) in [
-        (RereadVersionChanged, AfterWithSameParent, still_before, preflight),
+        (RereadVersionChanged, AfterWithSameParent, preflight_check, preflight),
         (UpdateItemFailure(412), BeforeWithDifferentParent, moved, reconcile),
         (UpdateItemFailure(412), ConfirmedMissing, path_missing, reconcile),
         (UpdateItemFailure(412), UnconfirmedMissing, not_checked, reconcile),
+        (UpdateItemFailure(412), AfterWithSameParent, now_after, reconcile),
       ] {
       fault = scenario
       readback = observed
@@ -4629,6 +4672,15 @@ async test "note update submits the original snapshot in the selected library" {
           200,
           "CONNECTION_FAILED",
           now_after,
+          reconcile,
+          false,
+        ),
+        (
+          UpdateDisconnect,
+          UnconfirmedMissing,
+          200,
+          "CONNECTION_FAILED",
+          not_checked,
           reconcile,
           false,
         ),
@@ -4696,10 +4748,38 @@ async test "note update submits the original snapshot in the selected library" {
       )
       expect_paths(expected_paths, "r")
     }
+    fault = SlowDownUpdate
+    let slowed = run_auth(
+      exe,
+      home,
+      args + configured + file + ["--verbose"],
+      env=saved,
+    )
+    assert_eq(slowed.exit_code, 5, msg=slowed.stderr_text())
+    assert_eq(slowed.stdout_text(), "")
+    check_safe(slowed.stdout_text(), slowed.stderr_text())
+    if edit is Append {
+      assert_true(
+        slowed
+        .stderr_text()
+        .contains("wait 45 seconds before checking current state"),
+      )
+      assert_false(slowed.stderr_text().contains("retry after"))
+      assert_true(slowed.stderr_text().contains("do not append again blindly"))
+    } else {
+      assert_true(slowed.stderr_text().contains("retry after 45 seconds"))
+    }
+    assert_eq(slowed.stderr_text().split("\n").count(), 2)
+    expect_paths(post, "r")
     let bidi = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
     instance = "A:1" + bidi
     secret = "SyntheticSingle"
     readback = AfterWithSameParent
+    let warning = if edit is Append {
+      "do not append again blindly"
+    } else {
+      "do not retry blindly"
+    }
     for
       (scenario, exit) in [
         (UpdateItemFailure(412), 4),
@@ -4718,7 +4798,7 @@ async test "note update submits the original snapshot in the selected library" {
       check_safe(human.stdout_text(), err)
       for
         fragment in [
-          "do not retry blindly", "group:7", key, original, readback_version, "\"matches_after\":true",
+          warning, "group:7", key, original, readback_version, "\"matches_after\":true",
           "\"matches_before\":false", "\"same_parent\":true", "single_use", "A:1\\u061c\\u200e\\u200f\\u202a\\u202b\\u202c\\u202d\\u202e\\u2066\\u2067\\u2068\\u2069",
         ] {
         assert_true(err.contains(fragment), msg=err)
@@ -4743,5 +4823,364 @@ async test "note update submits the original snapshot in the selected library" {
     }
     assert_eq(@fs.read_text(home + "/writes"), "w")
     assert_eq(@fs.read_text(home + "/slot-A"), "2")
+  })
+}
+
+///|
+priv enum AppendDetailReply {
+  AppendNote
+  UnsupportedAppendBody
+  AppendBook
+  AppendMissing
+  AppendMissingInstance
+  AppendWrongGroup
+}
+
+///|
+async test "note append previews complete bodies without authorizing or writing" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-append-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let exe = fixture_build(root, "http://\{fallback.local_addr()}/api/")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let connection = ["--base-url", "http://\{server.local_addr()}/api/"]
+  verify_note_fixture(exe, home, connection)
+  let base = ["note", "append"] + connection
+  let key = "ABCD2345"
+  let preview = base + [key, "--dry-run"]
+  let json = preview + ["--json", "--verbose"]
+  let both = { "FIXTURE_TERMINALS": "both" }
+  let saved = { "FIXTURE_TERMINALS": "both", "FIXTURE_LOAD": "A" }
+  let personal = "/api/users/0/items/ABCD2345"
+  let group_detail = "/api/groups/7/items/ABCD2345"
+  let old = "<p>AppendStoredMarker</p>"
+  let schema = " \r\n<div data-schema-version=\"9\" data-citation-items=\"%5B%5D\"><div><p><span class=\"citation\" data-citation=\"%7B%7D\">[1]</span></p></div><i>AppendTailMarker</i>"
+  let closing = "</div> \t"
+  let fragment = "<i>AppendTailMarker</i>"
+  let path = home + "/AppendFileMarker.html"
+  @fs.write_text(path, fragment)
+  let controls = "\u001b\u009b\u2028\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+  let large = @json.parse("9007199254740993", preserve_number_repr=true)
+  let mut suffix = ""
+  let mut reply_kind = AppendNote
+  let paths : Array[String] = []
+  fn expect_paths(expected : Array[String]) -> Unit raise {
+    assert_eq(paths, expected)
+    paths.clear()
+  }
+  fn document(group_note : Bool, before : String, after : String) -> Json {
+    {
+      "data": {
+        "action": "append",
+        "key": key,
+        "parent": if group_note {
+          Json::string("EFGH2345")
+        } else {
+          null
+        },
+        "version": large,
+        "before": before,
+        "after": after,
+        "changed": true,
+      },
+      "meta": {
+        "schema_version": 1,
+        "dry_run": true,
+        "server_id": "A:1",
+        "library": if group_note {
+          "group:7"
+        } else {
+          "personal"
+        },
+      },
+    }
+  }
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          name in [
+            "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token", "If-Match",
+            "If-None-Match", "If-Unmodified-Since-Version", "If-Modified-Since-Version",
+          ] {
+          assert_eq(req.headers.get(name), None)
+        }
+        paths.push(req.path)
+        match req.path {
+          "/api/" => {
+            assert_eq(req.headers.get("Zotero-Server-ID"), None)
+            conn.send_response(200, "AppendServiceMarker", extra_headers={
+              "X-Zotero-Version": "10.0.11",
+              "Zotero-API-Version": "3",
+              "Zotero-Schema-Version": "44",
+              "Zotero-Server-ID": "A:1",
+            })
+          }
+          p if p == personal || p == group_detail => {
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some("A:1"))
+            assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+            let group_note = p == group_detail
+            let data : Map[String, Json] = {
+              "itemType": "note",
+              "note": if group_note {
+                schema + closing
+              } else {
+                old + suffix
+              },
+            }
+            match reply_kind {
+              UnsupportedAppendBody =>
+                data["note"] = Json::string("<!-- AppendUnsupportedMarker -->")
+              AppendBook => {
+                data["itemType"] = Json::string("book")
+                data["title"] = Json::string("AppendBookMarker")
+                data.remove("note")
+              }
+              _ => ()
+            }
+            if group_note {
+              data["parentItem"] = Json::string("EFGH2345")
+            }
+            let source : Json = if group_note {
+              {
+                "type": "group",
+                "id": if reply_kind is AppendWrongGroup {
+                  8
+                } else {
+                  7
+                },
+              }
+            } else {
+              { "type": "user", "id": 0 }
+            }
+            let headers : @http.Headers = {
+              "Last-Modified-Version": "9007199254740993",
+            }
+            if !(reply_kind is AppendMissingInstance) {
+              headers["Zotero-Server-ID"] = "A:1"
+            }
+            if reply_kind is AppendMissing {
+              conn.send_response(
+                404,
+                "AppendServiceMarker",
+                extra_headers=headers,
+              )
+              conn.text.write("Append404Marker")
+            } else {
+              conn.send_response(
+                200,
+                "AppendServiceMarker",
+                extra_headers=headers,
+              )
+              let reply : Json = {
+                "key": key,
+                "version": large,
+                "library": source,
+                "data": Json::object(data),
+              }
+              conn.text.write(reply.stringify())
+            }
+          }
+          _ => fail("unexpected append request")
+        }
+        conn.end_response()
+      })
+    }
+    for env in [both, saved] {
+      let result = run_auth(
+        exe,
+        home,
+        json + ["--text", "新 & <B>\r\n草稿"],
+        env~,
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_binary(), b"")
+      assert_eq(
+        result.stdout_text(),
+        document(false, old, old + "<p>新 &amp; &lt;B&gt;<br>草稿</p>").stringify() +
+        "\n",
+      )
+      expect_paths(["/api/", personal])
+      let file = run_auth(
+        exe,
+        home,
+        json + ["--library", "group:0007", "--file", path],
+        env~,
+      )
+      assert_eq(file.exit_code, 0, msg=file.stderr_text())
+      assert_eq(file.stderr_binary(), b"")
+      assert_eq(
+        file.stdout_text(),
+        document(true, schema + closing, schema + fragment + closing).stringify() +
+        "\n",
+      )
+      expect_paths(["/api/", group_detail])
+    }
+    let child = @process.Cmd(
+      exe,
+      json + ["--library", "group:7", "--stdin"],
+      cwd=home,
+      inherit_env=false,
+      extra_env={
+        "HOME": home,
+        "USERPROFILE": home,
+        "APPDATA": home,
+        "XDG_CONFIG_HOME": home,
+        "FIXTURE_TERMINALS": "both",
+        "FIXTURE_LOAD": "A",
+      },
+      accepted_exit_code=_ => true,
+    ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+    child.stdin.write(@utf8.encode("第二行\nA & B"))
+    child.stdin.close()
+    assert_eq(child.wait(), 0)
+    assert_eq(child.stderr.read_all(), b"")
+    assert_eq(
+      @utf8.decode(child.stdout.read_all()),
+      document(
+        true,
+        schema + closing,
+        schema + "<p>第二行<br>A &amp; B</p>" + closing,
+      ).stringify() +
+      "\n",
+    )
+    expect_paths(["/api/", group_detail])
+    suffix = controls
+    let human = run_auth(
+      exe,
+      home,
+      preview + ["--format", "html", "--text", fragment + controls],
+      env=both,
+    )
+    assert_eq(human.exit_code, 0, msg=human.stderr_text())
+    assert_eq(human.stderr_text(), "")
+    let out = human.stdout_text()
+    guard out.strip_prefix("Dry run: append note ") is Some(escaped) else {
+      fail("expected append preview prefix")
+    }
+    for c in controls {
+      assert_false(out.contains(c.to_string()))
+    }
+    assert_eq(out.split("\n").count(), 2)
+    assert_eq(
+      @json.parse(escaped, preserve_number_repr=true).stringify(),
+      document(false, old + controls, old + controls + fragment + controls).stringify(),
+    )
+    expect_paths(["/api/", personal])
+    assert_eq(@fs.readdir(home, include_hidden=true), ["AppendFileMarker.html"])
+    assert_eq(@fs.read_text(path), fragment)
+    suffix = ""
+    let help = run_auth(exe, home, base + ["--help"], env=saved)
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_binary(), b"")
+    for
+      word in [
+        "KEY", "existing note", "--dry-run", "--text", "--file", "--stdin", "limited subset",
+        "no deduplication", "without confirmation", "environment or config", "shared and may sync",
+        "does not reserve", "VERSION_CONFLICT", "WRITE_UNKNOWN", "do not append again blindly",
+        "sensitive", "unsanitized",
+      ] {
+      assert_true(help.stdout_text().contains(word), msg=word)
+    }
+    expect_paths([])
+    let actual = base + ["--json", "--verbose"]
+    let text = ["--text", "AppendDraftMarker"]
+    let usage = "Usage: zotctl note append KEY [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]\n"
+    let config = home + "/AppendConfigMarker.toml"
+    let out_of_bounds = "library = 'group:9223372036854775808'\n"
+    @fs.write_text(config, out_of_bounds)
+    fn expect_append_error(
+      result : @process.ProcessResult,
+      exit : Int32,
+      code : String,
+      status : Int32?,
+      details : Json?,
+    ) -> Unit raise {
+      check_failure(result, exit, code, status)
+      let err = result.stderr_text()
+      safe(
+        [
+          "AppendStoredMarker", "AppendTailMarker", "AppendServiceMarker", "Append404Marker",
+          "AppendUnsupportedMarker", "AppendBookMarker", "AppendDraftMarker", "AppendConfigMarker",
+          "AppendFileMarker", "AppendEscapeMarker", "EFGH2345", "RestoredOnlyA",
+          "413a31", "9223372036854775808", home,
+        ],
+        err,
+      )
+      let doc = @json.parse(err)
+      assert_eq(err, doc.stringify() + "\n")
+      guard doc is { "error": Object(fields), .. } else {
+        fail("expected append error details")
+      }
+      assert_eq(fields.get("details"), details)
+    }
+    for env in [saved, both] {
+      for
+        flags in [
+          [],
+          [key, "AppendExtraMarker"],
+          [key, "--parent", "AppendParentMarker"],
+        ] {
+        let result = run_auth(exe, home, actual + flags + text, env~)
+        assert_eq(result.exit_code, 2)
+        assert_eq(result.stdout_binary(), b"")
+        assert_eq(result.stderr_text(), usage)
+        expect_paths([])
+      }
+      for
+        (flags, exit, code) in [
+          (["bad"] + text, 2, "INVALID_INPUT"),
+          ([key, "--stdin"] + text, 2, "INVALID_INPUT"),
+          ([key, "--text", " \r\n\t"], 2, "INVALID_INPUT"),
+          ([key, "--file", path + ".missing"], 1, "IO_ERROR"),
+          (
+            [key, "--library", "personal", "--config", config] + text,
+            2,
+            "INVALID_CONFIG",
+          ),
+        ] {
+        let result = run_auth(exe, home, actual + flags, env~)
+        expect_append_error(result, exit, code, None, None)
+        expect_paths([])
+      }
+      let selected = actual + [key, "--library", "group:7"]
+      let missing : Json = { "library": "group:7", "key": key }
+      for
+        (scenario, flags, exit, code, status, details) in [
+          (UnsupportedAppendBody, text, 2, "INVALID_INPUT", 200, None),
+          (
+            AppendNote,
+            ["--format", "html", "--text", "</div><i>AppendEscapeMarker</i>"],
+            2,
+            "INVALID_INPUT",
+            200,
+            None,
+          ),
+          (AppendBook, text, 2, "INVALID_INPUT", 200, None),
+          (AppendMissing, text, 1, "ITEM_NOT_FOUND", 404, Some(missing)),
+          (AppendMissingInstance, text, 1, "INVALID_RESPONSE", 200, None),
+          (AppendWrongGroup, text, 1, "INVALID_RESPONSE", 200, None),
+        ] {
+        reply_kind = scenario
+        let result = run_auth(exe, home, selected + flags, env~)
+        expect_append_error(result, exit, code, Some(status), details)
+        expect_paths(["/api/", group_detail])
+      }
+      let files = @fs.readdir(home, include_hidden=true)
+      for marker in ["lookups", "reads", "writes"] {
+        assert_false(files.contains(marker), msg=marker)
+      }
+      assert_eq(files.length(), 2)
+      assert_true(files.contains("AppendConfigMarker.toml"))
+      assert_true(files.contains("AppendFileMarker.html"))
+    }
+    assert_eq(@fs.read_text(config), out_of_bounds)
+    assert_eq(@fs.read_text(path), fragment)
   })
 }

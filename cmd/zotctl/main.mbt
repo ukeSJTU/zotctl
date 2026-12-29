@@ -466,7 +466,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     Some(("note", note)) =>
       match note.subcommand() {
         Some(("create", options)) => run_note_create(options)
-        Some(("update", options)) => run_note_update(options)
+        Some(("update", options)) => run_note_edit(options, Update)
+        Some(("append", options)) => run_note_edit(options, Append)
         _ =>
           @stdio.stdout.text.write(
             cli.find_subcommand("note").unwrap().render_help(false),
