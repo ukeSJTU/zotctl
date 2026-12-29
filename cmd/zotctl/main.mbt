@@ -222,13 +222,13 @@ fn number(options : @clap.ArgMatches, name : String) -> Int32? raise {
 }
 
 ///|
-async fn report_failure(
+async fn[T] report_failure(
   json : Bool,
   f : @sdk.Failure,
   include_code_and_status~ : Bool = false,
   library~ : String = "personal",
   storage? : String,
-) -> Unit {
+) -> T {
   let (code, message, exit) = failure_label(f)
   let message = if include_code_and_status {
     let suffix = match f.http_status {

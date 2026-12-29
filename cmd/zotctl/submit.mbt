@@ -18,13 +18,10 @@ fn stored_payload(raw : Bytes) -> Bytes {
 }
 
 ///|
-async fn submit_note(
+async fn note_authorization(
   client : @sdk.Client,
-  items : @sdk.Items,
-  plan : @sdk.CreatePreview,
-  draft : @sdk.NewItem,
   options : @clap.ArgMatches,
-) -> Unit {
+) -> (@sdk.Authorization, String) {
   let json = options.get_flag("json")
   let mut missing = false
   let saved = client.restore_saved(
@@ -35,7 +32,7 @@ async fn submit_note(
       stored_payload(raw)
     }),
   )
-  let (grant, storage) = match saved {
+  match saved {
     Some(g) => (g, "restored")
     None => {
       if options.get_flag("non-interactive") || terminal_pair() != 1 {
@@ -62,6 +59,18 @@ async fn submit_note(
       (g, state)
     }
   }
+}
+
+///|
+async fn submit_note(
+  client : @sdk.Client,
+  items : @sdk.Items,
+  plan : @sdk.CreatePreview,
+  draft : @sdk.NewItem,
+  options : @clap.ArgMatches,
+) -> Unit {
+  let json = options.get_flag("json")
+  let (grant, storage) = note_authorization(client, options)
   let library = note_library_name(plan.library)
   let op = items.create(draft)
   let result = op.submit(grant) catch {

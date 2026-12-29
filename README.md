@@ -82,10 +82,11 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`
-and `export` accept a group target. Without `--dry-run`, `note create`
-attempts to write to the effective library without confirmation, including a
-group selected by the environment or configuration file. It does not fall
-back to the personal library. See the [note creation warning](#preview-a-note-from-the-terminal).
+and `export` accept a group target. Without `--dry-run`, `note create` and
+`note update` can write to the effective library without confirmation, including
+a group selected by the environment or configuration file. Neither falls back
+to the personal library. See the CLI warnings for [creating](#preview-a-note-from-the-terminal)
+and [replacing](#replace-an-existing-note-from-the-terminal) notes.
 CLI export supports BibTeX only. Use `--all` to ignore the configured page
 size, not an explicit `--limit`.
 
@@ -162,9 +163,10 @@ of origin. Preview does not request permission, write, reserve the target, or
 guarantee that a subsequent write will succeed. The SDK can create group
 notes individually or in successive batches. It can also preview and strictly
 replace existing notes in the same group with explicit authorization.
-CLI `note create` also supports both kinds of library. Without `--dry-run`,
-it attempts to write to the effective library, including a group selected
-by the environment or configuration file. See the [note creation warning](#preview-a-note-from-the-terminal).
+The CLI can [create](#preview-a-note-from-the-terminal) or
+[replace](#replace-an-existing-note-from-the-terminal) notes in either library.
+Without `--dry-run`, it can write to a group selected by the environment or
+configuration file.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -243,8 +245,8 @@ this operation wrote it. In a conflict or unknown result, `Missing` means only
 that the original detail path returned 404 with the matching instance header.
 For a group, the group itself may be missing; this does not prove the note was
 deleted or change the original conflict or unknown outcome. Inspect current
-state before deciding whether to make a fresh preview. This SDK operation
-does not change the CLI.
+state before deciding whether to make a fresh preview. For the corresponding
+CLI workflow, see [Replace an existing note from the terminal](#replace-an-existing-note-from-the-terminal).
 
 Run the [independent loopback example](examples/writing/preview/note_submit_test.mbt)
 from `examples/writing` with
@@ -369,13 +371,18 @@ recheck cannot rule out a change before dispatch.
   `error.details`. A matching candidate does not establish success. Check
   Zotero before trying again, even after an individual item failure.
 
-## Preview replacing an existing note from the terminal
+## Replace an existing note from the terminal
 
-`note update KEY --dry-run` previews a full body replacement for one live
-note in the selected library. It never changes the note or its parent, uses
-saved credentials, or asks for permission. `--dry-run` is required; there
-is no CLI submission for replacements. Pass the key as the only positional
-argument, not via `--parent`, `--keys` or `--refs`.
+`note update KEY` replaces the full body of one existing live note without
+moving its parent or creating an item. **Omitting `--dry-run` can write
+without confirmation.** Even without `--library`, the environment or config
+can select a group; group notes are shared and may sync. Use an explicit
+`--library personal` if you intend to target your personal library. Pass the
+key as the only positional argument, not via `--parent`, `--keys` or `--refs`.
+
+Add `--dry-run` to preview the replacement without writing, looking up saved
+credentials, or requesting permission. A preview does not reserve the version
+across calls; each submission starts with a fresh preview in that process.
 
 Use the same note input (`--text`, `--file` or `--stdin`), `--format`, and
 library precedence as for `note create`. For example, with `BASE` set to a
@@ -386,7 +393,7 @@ zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library personal --te
 printf '%s' 'A & B' | zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library group:7 --stdin --json
 ```
 
-JSON reports `data.action` (`update`), `key`, the existing `parent` (or null),
+Preview JSON reports `data.action` (`update`), `key`, the existing `parent` (or null),
 `version`, `before`, `after`, and `changed`. The metadata identifies the
 schema version, dry run, server instance and canonical library. `before` is
 exactly the stored HTML, including an empty body. `after` is the full proposed
@@ -394,13 +401,41 @@ HTML; `changed` compares the strings, so whitespace differences count.
 Without `--json`, the same fields follow `Dry run: update note` with terminal
 and Unicode bidirectional controls reversibly escaped in the JSON. Both bodies
 may contain sensitive information; the old HTML is **not sanitized**. Do not
-log the preview or render untrusted HTML. The preview only observes the current
-version; it does not reserve it.
+log the preview or render untrusted HTML.
+
+On submission, no change means success without accessing credentials or writing.
+For a change, the command uses the same saved-credential and interactive
+authorization policy as `note create`. It then checks the original instance,
+library and note snapshot again and, if still current, submits one strict
+update using the original key and object version. It does not retry the write.
+For example, only against the temporary synthetic service with a synthetic
+saved grant:
+
+```sh
+printf '%s' 'New summary' | zotctl note update ABCD2345 --base-url "$BASE" --library personal --stdin --non-interactive --json
+```
+
+Submission JSON reports `action`, `key`, `status` (`updated` or `unchanged`),
+`original_version` and `version`. `version` is null for `unchanged`: neither a
+local no-op nor an unchanged server report confirms a new version. `meta`
+identifies the schema version, server instance and library, plus `storage` if
+permission was obtained. Submission output does not show either body or the
+parent key.
+
+`VERSION_CONFLICT` (exit 4) or `WRITE_UNKNOWN` (exit 5) means you should inspect
+current state and decide what to do, not retry blindly. The diagnostic gives
+the original target/version and available read-only comparison: `current`
+includes the current version and whether the parent and bodies match the
+original or proposed state; `not_checked` means no reliable comparison was
+available. `missing` means the original detail path returned a 404 from the
+same instance. It does not prove the note was deleted (the group itself may be
+missing). Even if the body matches the proposal, that does not turn an unknown
+outcome into a confirmed update.
 
 The [independent group example](examples/groups/group_note_update_test.mbt)
-uses the SDK to preview the same operation against a synthetic loopback
-service. The CLI preview and its help are exercised offline with the isolated
-credential fixture in `tests/auth.mbtx`.
+uses the SDK to preview and submit a replacement against a synthetic loopback
+service. CLI preview, submission and help are exercised offline with the
+isolated credential fixture in `tests/auth.mbtx`.
 
 ## Read back the new child
 
@@ -865,8 +900,9 @@ the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
 is `LIBRARY_MISMATCH` (exit 2). For reads and exports, the CLI accepts a group target for
 [`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
 [`item children`](#read-direct-item-children), [`search`](#search-across-pages)
-and [`export`](#export-selected-books-and-articles). For writes, see the
-[warning for `note create`](#preview-a-note-from-the-terminal).
+and [`export`](#export-selected-books-and-articles). For writes, see the CLI
+warnings for [`note create`](#preview-a-note-from-the-terminal) and
+[`note update`](#replace-an-existing-note-from-the-terminal).
 
 A group item detail 404 returns `NotFound` with the requested key; it does not
 distinguish a missing group from a missing item. Without a response instance
@@ -990,8 +1026,10 @@ and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
 Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-from-the-sdk)
 or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
 [submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
-authorization. The CLI supports [previewing and submitting a single note](#preview-a-note-from-the-terminal)
-in the selected library. Use `--dry-run` to preview without attempting a write.
+authorization. In the selected library, the CLI can
+[create a note](#preview-a-note-from-the-terminal) or
+[replace an existing note](#replace-an-existing-note-from-the-terminal).
+Use `--dry-run` to preview without attempting a write.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group
