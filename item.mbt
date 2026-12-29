@@ -219,7 +219,8 @@ async fn Items::read_detail(
 ) -> ConditionalRead[Item] {
   let client = self.library.client
   let (id, headers) = client.bound_headers(
-    strict_instance=is_reading_record_operation(operation),
+    strict_instance=is_reading_record_operation(operation) ||
+      operation == FULLTEXT_ATTACHMENT,
   )
   if cached is Some(item) {
     guard item.server_id.0 == id.0 else {

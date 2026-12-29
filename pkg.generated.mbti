@@ -157,6 +157,55 @@ pub struct Failure {
   retry_after_seconds : @bigint.BigInt?
 }
 
+type Fulltext
+pub async fn Fulltext::changes(Self, Int64) -> FulltextChanges
+pub async fn Fulltext::get(Self, ItemKey, offset? : Int32, length? : Int32) -> FulltextResult
+
+pub struct FulltextChanges {
+  server_id : ServerId
+  library : LibraryId
+  versions : Map[String, FulltextVersion]
+}
+
+pub struct FulltextContent {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  object_version : ObjectVersion
+  fulltext_version : FulltextVersion
+  content : String
+  indexed_pages : Int64?
+  total_pages : Int64?
+  indexed_chars : Int64?
+  total_chars : Int64?
+  total_scalars : Int32
+  offset : Int32
+  length : Int32
+  next_offset : Int32?
+}
+
+pub enum FulltextResult {
+  Read(FulltextContent)
+  Unavailable(FulltextUnavailable)
+}
+
+pub struct FulltextUnavailable {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  object_version : ObjectVersion
+  http_status : Int32
+  reason : FulltextUnavailableReason
+}
+
+pub enum FulltextUnavailableReason {
+  CacheMiss
+  NotApplicable
+  Unavailable
+}
+
+pub struct FulltextVersion(Int64)
+
 pub struct Group {
   server_id : ServerId
   id : GroupId
@@ -229,6 +278,7 @@ pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all?
 type Library
 pub fn Library::annotations(Self) -> Annotations
 pub fn Library::attachments(Self) -> Attachments
+pub fn Library::fulltext(Self) -> Fulltext
 pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes

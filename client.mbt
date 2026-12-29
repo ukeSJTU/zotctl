@@ -81,7 +81,11 @@ async fn get(req : Request, timeout : Int32) -> Reply {
       header.code == source.status()
     })
     if attachment_success is Some(_) ||
-      (header.code == 200 && req.requires_record_instance()) {
+      (header.code == 200 && req.requires_record_instance()) ||
+      (
+        header.code == 404 &&
+        req.operation is (FULLTEXT_ATTACHMENT | FULLTEXT_GET)
+      ) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
       guard instance is Some(id) && valid_record_instance(id) else {

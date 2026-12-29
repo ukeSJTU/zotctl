@@ -23,10 +23,12 @@ fn cell(text : String) -> String {
 }
 
 ///|
-fn terminal_text(text : String) -> String {
+fn terminal_text(text : String, preserve_layout~ : Bool = false) -> String {
   let out = StringBuilder()
   for c in text {
-    if c < ' ' ||
+    if preserve_layout && c is ('\n' | '\t') {
+      out.write_char(c)
+    } else if c < ' ' ||
       (c >= '\u007f' && c <= '\u009f') ||
       c == '\u2028' ||
       c == '\u2029' {

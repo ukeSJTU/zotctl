@@ -1411,6 +1411,53 @@ uses only synthetic loopback data:
 (cd examples/groups && moon test --target native --deny-warn . --filter '*follows typed notes*')
 ```
 
+## Read indexed attachment text
+
+```sh
+zotctl fulltext get ABCD2345
+zotctl fulltext get ABCD2345 --library group:7 --offset 0 --length 1000 --json
+```
+
+The key must identify an attachment in the selected library. The command reads
+its detail and then the locally indexed cache. It does not read files, download
+attachments, start indexing or request authorization. There is no key-list mode.
+
+Every call fetches the entire cached response and counts its Unicode scalar
+values locally; a small slice does not reduce transfer or scanning cost.
+Offsets are zero-based scalars, not bytes, UTF-16 code units or grapheme
+clusters. Omit `--length` for the rest of the text. Zero length and offsets at
+or past the end return an empty fragment without a next offset. Empty cached
+text is also a successful read. The default view includes the original index
+statistics and neutralizes terminal controls while retaining tabs and newlines.
+
+The v1 JSON `data` contains the exact `content` fragment, `total_scalars`,
+`offset`, `length` and `next_offset`, plus Zotero's unmodified `indexed_pages`,
+`total_pages`, `indexed_chars` and `total_chars`. Absent statistics and absent
+continuations are `null`; statistics describe the cache, not the returned
+fragment, and are not used to infer completeness. `meta` identifies the instance,
+library and attachment and includes separate `object_version` and
+`fulltext_version` values. Use a JSON parser that preserves 64-bit integers
+when you need exact versions or statistics.
+
+An **attachment detail** 404 from the selected instance is `ITEM_NOT_FOUND`.
+A **cache** 404 from that same instance is `FULLTEXT_UNAVAILABLE` (exit 1). Its
+JSON `error.details.reason` is `CACHE_MISS` for likely indexable file attachments,
+`NOT_APPLICABLE` for link-only or clearly unsupported file attachments, or
+`UNAVAILABLE` when the earlier record did not provide enough evidence. These
+are inferences from the earlier detail: the attachment may have changed before
+the cache request. Missing, blank or ambiguous instance identity returns
+`INVALID_RESPONSE`; a different instance returns `INSTANCE_CHANGED` (exit 4).
+Those errors retain HTTP 404 when applicable and never return partial content.
+
+The SDK's `library.fulltext().changes(since)` discovers cached attachment
+versions in the selected library (`0` includes the initial set, including
+version zero). It does not return a library version, and the largest observed
+version is not a reliable cursor. `fulltext.get(key, offset?, length?)` reads a
+fragment or returns a distinct unavailable result. Discovery and multiple reads
+are not snapshots: compare the fulltext versions before joining fragments, and
+restart at offset zero if the version changes. See the offline
+[Native SDK example](examples/groups/group_fulltext_test.mbt).
+
 ## Search across pages
 
 ```sh
@@ -1529,6 +1576,7 @@ moon test tests/item.mbtx --deny-warn
 moon test tests/children.mbtx --deny-warn  # direct children and synthetic attachment annotations
 moon test tests/attachment.mbtx --deny-warn  # synthetic service, temp files and POSIX launcher substitutes
 moon test tests/reading_records.mbtx --deny-warn  # typed reading commands against a synthetic service
+moon test tests/fulltext.mbtx --deny-warn  # indexed text, statistics and cache diagnostics using loopback
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn

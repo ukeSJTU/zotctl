@@ -55,6 +55,7 @@ fn command() -> @clap.Command {
   .subcommand(note_command())
   .subcommand(annotation_command())
   .subcommand(attachment_command())
+  .subcommand(fulltext_command())
   .subcommand(parent_open_command())
   .subcommand(
     @clap.Command::new("schema")
@@ -361,7 +362,13 @@ async fn main {
     if args[i - 1] == "--" {
       break
     }
-    if args[i - 1] is ("--timeout" | "--start" | "--limit" | "--since") &&
+    if args[i - 1]
+      is ("--timeout"
+      | "--start"
+      | "--limit"
+      | "--since"
+      | "--offset"
+      | "--length") &&
       negative_decimal(args[i]) {
       args[i - 1] = args[i - 1] + "=" + args[i]
       ignore(args.remove(i))
@@ -493,6 +500,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       }
     }
     Some(("attachment", options)) => run_attachment(options)
+    Some(("fulltext", options)) =>
+      run_fulltext_get(options.subcommand().unwrap().1)
     Some(("open", options)) => run_parent_open(options)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {

@@ -1,6 +1,11 @@
 ///|
 fn Request::requires_record_instance(self : Request) -> Bool {
-  self.operation is (GET_ATTACHMENT | LIST_ATTACHMENTS) ||
+  self.operation
+  is (GET_ATTACHMENT
+  | LIST_ATTACHMENTS
+  | FULLTEXT_CHANGES
+  | FULLTEXT_ATTACHMENT
+  | FULLTEXT_GET) ||
   is_reading_record_operation(self.operation)
 }
 
