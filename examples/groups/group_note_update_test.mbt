@@ -6,6 +6,8 @@ async test "independent Native SDK consumer previews changed and unchanged group
     (req, conn) => {
       assert_eq(req.path, path)
       assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+      assert_true(req.headers.get("Zotero-API-Key") is None)
+      assert_true(req.headers.get("If-Modified-Since-Version") is None)
       assert_eq(conn.read_all(), b"")
       conn.send_response(200, "OK", extra_headers={
         "Zotero-Server-ID": "group-replacement-example",

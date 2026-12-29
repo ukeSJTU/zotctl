@@ -369,6 +369,39 @@ recheck cannot rule out a change before dispatch.
   `error.details`. A matching candidate does not establish success. Check
   Zotero before trying again, even after an individual item failure.
 
+## Preview replacing an existing note from the terminal
+
+`note update KEY --dry-run` previews a full body replacement for one live
+note in the selected library. It never changes the note or its parent, uses
+saved credentials, or asks for permission. `--dry-run` is required; there
+is no CLI submission for replacements. Pass the key as the only positional
+argument, not via `--parent`, `--keys` or `--refs`.
+
+Use the same note input (`--text`, `--file` or `--stdin`), `--format`, and
+library precedence as for `note create`. For example, with `BASE` set to a
+**temporary synthetic loopback service** serving the example keys:
+
+```sh
+zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library personal --text 'Revised summary' --json
+printf '%s' 'A & B' | zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library group:7 --stdin --json
+```
+
+JSON reports `data.action` (`update`), `key`, the existing `parent` (or null),
+`version`, `before`, `after`, and `changed`. The metadata identifies the
+schema version, dry run, server instance and canonical library. `before` is
+exactly the stored HTML, including an empty body. `after` is the full proposed
+HTML; `changed` compares the strings, so whitespace differences count.
+Without `--json`, the same fields follow `Dry run: update note` with terminal
+and Unicode bidirectional controls reversibly escaped in the JSON. Both bodies
+may contain sensitive information; the old HTML is **not sanitized**. Do not
+log the preview or render untrusted HTML. The preview only observes the current
+version; it does not reserve it.
+
+The [independent group example](examples/groups/group_note_update_test.mbt)
+uses the SDK to preview the same operation against a synthetic loopback
+service. The CLI preview and its help are exercised offline with the isolated
+credential fixture in `tests/auth.mbtx`.
+
 ## Read back the new child
 
 Use only an isolated personal test library, not your everyday Zotero library.

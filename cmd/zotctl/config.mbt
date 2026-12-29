@@ -339,14 +339,22 @@ fn item_target(
   values : Map[String, ResolvedSetting],
   client? : @sdk.Client,
 ) -> (@sdk.Items, String) raise {
-  let target = parse_group_target(values["library"].value)
   let client = match client {
     Some(client) => client
     None => request_client(values)
   }
-  match target {
-    None => (client.personal_library().items(), "personal")
-    Some(id) => (client.group_library(id).items(), format_group_target(id))
+  let (library, name) = item_library(values, client)
+  (library.items(), name)
+}
+
+///|
+fn item_library(
+  values : Map[String, ResolvedSetting],
+  client : @sdk.Client,
+) -> (@sdk.Library, String) raise {
+  match parse_group_target(values["library"].value) {
+    None => (client.personal_library(), "personal")
+    Some(id) => (client.group_library(id), format_group_target(id))
   }
 }
 

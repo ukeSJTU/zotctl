@@ -369,13 +369,7 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
-        if is_note_command(args) {
-          @stdio.stderr.text.write(
-            "Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
-          )
-        } else {
-          @stdio.stderr.text.write(e.message())
-        }
+        @stdio.stderr.text.write(note_usage(args).unwrap_or(e.message()))
         @env.exit(e.exit_code())
       }
       @stdio.stdout.text.write(e.message())
@@ -469,7 +463,15 @@ async fn run_status(options : @clap.ArgMatches, action : StatusAction) -> Unit {
 ///|
 async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
   match matches.subcommand() {
-    Some(("note", note)) => run_note(note.subcommand().unwrap().1)
+    Some(("note", note)) =>
+      match note.subcommand() {
+        Some(("create", options)) => run_note_create(options)
+        Some(("update", options)) => run_note_update(options)
+        _ =>
+          @stdio.stdout.text.write(
+            cli.find_subcommand("note").unwrap().render_help(false),
+          )
+      }
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()

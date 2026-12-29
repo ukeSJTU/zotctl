@@ -1,7 +1,9 @@
 ///|
 /// Avoid echoing a note or path in parser diagnostics.
-fn is_note_command(args : Array[String]) -> Bool {
+fn note_usage(args : Array[String]) -> String? {
   let mut skip = false
+  let mut note = false
+  let mut action = ""
   for i in 1..<args.length() {
     if skip {
       skip = false
@@ -13,10 +15,28 @@ fn is_note_command(args : Array[String]) -> Bool {
       continue
     }
     if !arg.has_prefix("-") {
-      return arg == "note"
+      if note {
+        action = arg
+        break
+      }
+      if arg != "note" {
+        return None
+      }
+      note = true
     }
   }
-  false
+  if !note {
+    return None
+  }
+  Some(
+    match action {
+      "update" =>
+        "Usage: zotctl note update KEY --dry-run [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]\n"
+      "create" =>
+        "Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n"
+      _ => "Usage: zotctl note <COMMAND>\n"
+    },
+  )
 }
 
 ///|
@@ -25,28 +45,56 @@ fn note_command() -> @clap.Command {
   .about("Create or preview notes")
   .subcommand_required(true)
   .subcommand(
-    local_options(
+    note_body_options(
       @clap.Command::new("create").about(
         "Omitting --dry-run writes without confirmation to the selected library, including a group selected by environment or config. Permission does not prove the library is writable. Group notes are shared and may sync. On WRITE_UNKNOWN, do not retry blindly. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
       ),
-    )
-    .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
-    .arg(
-      @clap.Arg::new("library")
-      .long("library")
-      .help(
-        "Select personal (default) or group:<id>. Precedence: --library, ZOTCTL_LIBRARY, then config library.",
+    ).arg(@clap.Arg::new("parent").long("parent")),
+  )
+  .subcommand(
+    note_body_options(
+      @clap.Command::new("update").about(
+        "Preview replacing the body of an existing note in the selected library; --dry-run is required and no update is written. The old HTML is unsanitized and both bodies may be sensitive. A preview does not reserve the observed version. Use --stdin for sensitive input; arguments may appear in process lists.",
       ),
-    )
-    .arg(@clap.Arg::new("parent").long("parent"))
-    .arg(@clap.Arg::new("text").long("text"))
-    .arg(@clap.Arg::new("file").long("file"))
-    .arg(@clap.Arg::new("stdin").long("stdin").action(SetTrue))
-    .arg(
-      @clap.Arg::new("format")
-      .long("format")
-      .help("text or trusted html (default for .html and .htm files)"),
+    ).arg(
+      @clap.Arg::new("key")
+      .index(1)
+      .required(true)
+      .value_name("KEY")
+      .help("Key of the existing note; its parent is not changed"),
     ),
+  )
+}
+
+///|
+fn note_body_options(command : @clap.Command) -> @clap.Command {
+  local_options(command)
+  .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
+  .arg(
+    @clap.Arg::new("library")
+    .long("library")
+    .help(
+      "Select personal (default) or group:<id>. Precedence: --library, ZOTCTL_LIBRARY, then config library.",
+    ),
+  )
+  .arg(
+    @clap.Arg::new("text")
+    .long("text")
+    .help("Read the note body from an argument"),
+  )
+  .arg(
+    @clap.Arg::new("file").long("file").help("Read the note body from a file"),
+  )
+  .arg(
+    @clap.Arg::new("stdin")
+    .long("stdin")
+    .action(SetTrue)
+    .help("Read the note body from standard input"),
+  )
+  .arg(
+    @clap.Arg::new("format")
+    .long("format")
+    .help("text or trusted html (default for .html and .htm files)"),
   )
 }
 
@@ -74,7 +122,7 @@ fn valid_note_args() -> Bool {
 extern "c" fn read_note_file(path : Bytes) -> Bytes = "zotctl_read_note"
 
 ///|
-async fn run_note(options : @clap.ArgMatches) -> Unit {
+async fn note_source(options : @clap.ArgMatches) -> (String?, String?, String?) {
   let json = options.get_flag("json")
   let text = options.get_one("text")
   let file = options.get_one("file")
@@ -87,9 +135,15 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
       json, "INVALID_INPUT", "Use one note source and format text or html", 2,
     )
   }
-  let parent = options.get_one("parent").map(s => @sdk.ItemKey::parse(s)) catch {
-      _ => return report(json, "INVALID_INPUT", "Invalid parent key", 2)
-    }
+  (text, file, format)
+}
+
+///|
+async fn read_note_body(
+  source : (String?, String?, String?),
+  json : Bool,
+) -> @sdk.NoteBody {
+  let (text, file, format) = source
   let value = if text is Some(value) {
     value
   } else {
@@ -111,7 +165,21 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
   let name = file.unwrap_or("").to_lower()
   let html = format == Some("html") ||
     (format is None && (name.has_suffix(".html") || name.has_suffix(".htm")))
-  let body : @sdk.NoteBody = if html { Html(value) } else { Text(value) }
+  if html {
+    Html(value)
+  } else {
+    Text(value)
+  }
+}
+
+///|
+async fn run_note_create(options : @clap.ArgMatches) -> Unit {
+  let json = options.get_flag("json")
+  let source = note_source(options)
+  let parent = options.get_one("parent").map(s => @sdk.ItemKey::parse(s)) catch {
+      _ => return report(json, "INVALID_INPUT", "Invalid parent key", 2)
+    }
+  let body = read_note_body(source, json)
   let draft = @sdk.NewItem::note(body, parent?) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid note body", 2)
   }
@@ -134,19 +202,76 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
   if !dry_run {
     return submit_note(client, items, plan, draft, options)
   }
-  print_preview(plan, json)
+  print_create_preview(plan, json)
 }
 
 ///|
-fn terminal_json(value : Json) -> String {
+async fn run_note_update(options : @clap.ArgMatches) -> Unit {
+  let json = options.get_flag("json")
+  guard options.get_flag("dry-run") else {
+    return report(json, "INVALID_INPUT", "note update requires --dry-run", 2)
+  }
+  let key = @sdk.ItemKey::parse(options.get_one("key").unwrap()) catch {
+    _ => return report(json, "INVALID_INPUT", "Invalid note key", 2)
+  }
+  let body = read_note_body(note_source(options), json)
+  // Reject invalid input before opening the configuration; the SDK renders it.
+  let content = match body {
+    Text(value) | Html(value) => value
+  }
+  guard !content.contains("\u0000") &&
+    content.iter().any(c => !c.is_whitespace()) else {
+    return report(json, "INVALID_INPUT", "Invalid note body", 2)
+  }
+  let values = request_item_settings(options)
+  let (target, library) = item_library(values, request_client(values))
+  let plan = target.notes().preview_update(key, body) catch {
+      @sdk.ClientError(f) => return report_failure(json, f, library~)
+      e => raise e
+    }
+  let data : Json = {
+    "action": "update",
+    "key": plan.key.0,
+    "parent": match plan.parent {
+      Some(k) => Json::string(k.0)
+      None => null
+    },
+    "version": Json::number(
+      plan.version.0.to_double(),
+      repr=plan.version.0.to_string(),
+    ),
+    "before": plan.before,
+    "after": plan.after,
+    "changed": plan.changed,
+  }
+  print_note_preview(
+    data,
+    plan.server_id,
+    plan.library,
+    description="update note",
+    json~,
+    escape_bidi=true,
+  )
+}
+
+///|
+fn terminal_json(value : Json, escape_bidi~ : Bool = false) -> String {
   let out = StringBuilder()
   for c in value.stringify() {
-    if c is ('\u007f'..<='\u009f') {
-      out.write_string("\\u00" + c.to_int().to_byte().to_hex())
-    } else if c == '\u2028' {
-      out.write_string("\\u2028")
-    } else if c == '\u2029' {
-      out.write_string("\\u2029")
+    if c is ('\u007f'..<='\u009f' | '\u2028' | '\u2029') ||
+      (
+        escape_bidi &&
+        c
+        is ('\u061c'
+        | '\u200e'
+        | '\u200f'
+        | '\u202a'..<='\u202e'
+        | '\u2066'..<='\u2069')
+      ) {
+      let code = c.to_int()
+      out.write_string(
+        "\\u" + (code >> 8).to_byte().to_hex() + code.to_byte().to_hex(),
+      )
     } else {
       out.write_char(c)
     }
@@ -155,7 +280,7 @@ fn terminal_json(value : Json) -> String {
 }
 
 ///|
-async fn print_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
+async fn print_create_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
   let version : Json = match plan.parent_version {
     Some(v) => Json::number(v.0.to_double(), repr=v.0.to_string())
     None => null
@@ -166,20 +291,38 @@ async fn print_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
     "after": plan.after,
     "parent_version": version,
   }
+  let kind = if plan.parent is None { "standalone" } else { "child" }
+  print_note_preview(
+    data,
+    plan.server_id,
+    plan.library,
+    description="create " + kind + " note",
+    json~,
+  )
+}
+
+///|
+async fn print_note_preview(
+  data : Json,
+  server_id : @sdk.ServerId,
+  library : @sdk.LibraryId,
+  description~ : String,
+  json~ : Bool,
+  escape_bidi~ : Bool = false,
+) -> Unit {
   let result : Json = {
     "data": data,
     "meta": {
       "schema_version": 1,
       "dry_run": true,
-      "server_id": plan.server_id.0,
-      "library": note_library_name(plan.library),
+      "server_id": server_id.0,
+      "library": note_library_name(library),
     },
   }
-  let kind = if plan.parent is None { "standalone" } else { "child" }
   let output = if json {
     result.stringify()
   } else {
-    "Dry run: create " + kind + " note " + terminal_json(result)
+    "Dry run: " + description + " " + terminal_json(result, escape_bidi~)
   }
   @stdio.stdout.text.write(output + "\n")
 }

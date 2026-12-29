@@ -3257,3 +3257,405 @@ async fn check_group_note_submit(exe : String, home : String) -> Unit {
     assert_eq(final_files, files)
   })
 }
+
+///|
+priv enum NoteUpdateFault {
+  WrongGroupId
+  WrongLibraryType
+  MissingInstance
+  MalformedOldBody
+  NotANote
+  TrashedNote
+  ZeroObjectVersion
+  DetailHttpError(Int)
+  RootHttpError(Int)
+  DifferentInstance
+}
+
+///|
+async test "note update previews one strict snapshot without authorizing or writing" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let exe = fixture_build(root, "http://\{fallback.local_addr()}/api/")
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let connection = ["--base-url", "http://\{server.local_addr()}/api/"]
+  let base = ["note", "update"] + connection
+  let key = "ABCD2345"
+  let personal = "/api/users/0/items/" + key
+  let seven = "/api/groups/7/items/" + key
+  let large = "/api/groups/9007199254740993/items/" + key
+  let paths : Array[String] = []
+  let old = "<p>PriorHtmlMarker</p>"
+  let group_old = "<b>GroupPriorMarker</b>"
+  let new_text = "DraftBodyMarker 新 & <B>\r\n草稿"
+  let html_file = home + "/DraftPathMarker.html"
+  let config = home + "/ConfigPathMarker.toml"
+  let forbidden = [
+    "PriorHtmlMarker", "GroupPriorMarker", "DraftBodyMarker", "DraftPathMarker",
+    "ConfigPathMarker", "ServiceMessageMarker", "RestoredOnlyA", "TokenMarker", home,
+  ]
+  let both = { "FIXTURE_TERMINALS": "both" }
+  let saved = { "FIXTURE_TERMINALS": "both", "FIXTURE_LOAD": "A" }
+  let mut fault : NoteUpdateFault? = None
+  let mut root_instance = "A:1"
+  let mut stored_suffix = ""
+  let json = base + [key, "--dry-run", "--json", "--verbose"]
+  let text = ["--text", new_text]
+  fn expect_paths(expected : Array[String]) -> Unit raise {
+    assert_eq(paths, expected)
+    paths.clear()
+  }
+  fn expect_preview(
+    out : Bytes,
+    library : String,
+    parent : Json,
+    version : String,
+    before : String,
+    after : String,
+    changed : Bool,
+  ) -> Unit raise {
+    let object_version = @json.parse(version, preserve_number_repr=true)
+    let expected : Json = {
+      "data": {
+        "action": "update", "key": key, "parent": parent, "version": object_version,
+        "before": before, "after": after, "changed": changed,
+      },
+      "meta": { "schema_version": 1, "dry_run": true, "server_id": root_instance, "library": library },
+    }
+    assert_eq(out, @utf8.encode(expected.stringify() + "\n"))
+  }
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        safe(forbidden, req.path)
+        for
+          name in [
+            "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-None-Match", "If-Match", "If-Range",
+            "If-Modified-Since", "If-Unmodified-Since",
+          ] {
+          assert_true(req.headers.get(name) is None)
+        }
+        for name, value in req.headers {
+          safe(forbidden, name.to_string())
+          safe(forbidden, value)
+        }
+        paths.push(req.path)
+        if req.path == "/api/" {
+          let root_status = match fault {
+            Some(RootHttpError(status)) => status
+            _ => 200
+          }
+          assert_true(req.headers.get("Zotero-Server-ID") is None)
+          conn.send_response(root_status, "ServiceMessageMarker", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": root_instance,
+          })
+          conn.text.write("ServiceMessageMarker TokenMarker")
+        } else {
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some(root_instance))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          let (library, version, before, parent) = match req.path {
+            p if p == personal => (
+              "{\"type\":\"user\",\"id\":0}", "13", old, None,
+            )
+            p if p == seven => (
+              "{\"type\":\"group\",\"id\":7}", "15", group_old, Some("EFGH2345"),
+            )
+            p if p == large => (
+              "{\"type\":\"group\",\"id\":9007199254740993}", "9007199254740993", "", None,
+            )
+            _ => fail("unexpected update preview route")
+          }
+          let version = if fault is Some(ZeroObjectVersion) { "0" } else { version }
+          let library = match fault {
+            Some(WrongGroupId) => "{\"type\":\"group\",\"id\":8}"
+            Some(WrongLibraryType) => "{\"type\":\"user\",\"id\":7}"
+            _ => library
+          }
+          let headers : @http.Headers = { "Last-Modified-Version": version }
+          match fault {
+            Some(MissingInstance) => ()
+            Some(DifferentInstance) => headers["Zotero-Server-ID"] = "B:1"
+            _ => headers["Zotero-Server-ID"] = root_instance
+          }
+          let detail_status = match fault {
+            Some(DetailHttpError(status)) => status
+            _ => 200
+          }
+          conn.send_response(detail_status, "ServiceMessageMarker", extra_headers=headers)
+          let data : Map[String, Json] = { "itemType": "note", "note": before + stored_suffix }
+          if parent is Some(value) {
+            data["parentItem"] = Json::string(value)
+          }
+          match fault {
+            Some(MalformedOldBody) => {
+              data["note"] = Json::number(17)
+              data["marker"] = Json::string(before)
+            }
+            Some(NotANote) => {
+              data["itemType"] = Json::string("book")
+              data["title"] = Json::string(before)
+              data.remove("note")
+            }
+            Some(TrashedNote) => data["deleted"] = Json::boolean(true)
+            _ => ()
+          }
+          let data = Json::object(data).stringify()
+          if detail_status == 200 {
+            conn.text.write("{\"key\":\"\{key}\",\"library\":\{library},\"version\":\{version},\"data\":\{data}}")
+          } else {
+            conn.text.write("ServiceMessageMarker TokenMarker")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let after = "<p>DraftBodyMarker 新 &amp; &lt;B&gt;<br>草稿</p>"
+    for env in [saved, both] {
+      let preview = run_auth(exe, home, json + text, env~)
+      assert_eq(preview.exit_code, 0, msg=preview.stderr_text())
+      assert_eq(preview.stderr_text(), "")
+      expect_preview(preview.stdout_binary(), "personal", null, "13", old, after, true)
+      expect_paths(["/api/", personal])
+      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+    }
+    let file_setting = "library = 'group:0007'\n"
+    @fs.write_text(config, file_setting)
+    let html = "<em>DraftBodyMarker</em>\r\n"
+    @fs.write_text(html_file, html)
+    let configured = json + ["--config", config]
+    let file = ["--file", html_file]
+    for
+      (flags, settings, path, library, parent, version, before, expected) in [
+        (file, saved, seven, "group:7", Json::string("EFGH2345"), "15", group_old, html),
+        (file, { "FIXTURE_TERMINALS": "both", "ZOTCTL_LIBRARY": "group:09007199254740993" }, large, "group:9007199254740993", null, "9007199254740993", "", html),
+        (file + ["--library", "personal", "--format", "text"], { "FIXTURE_TERMINALS": "both", "ZOTCTL_LIBRARY": "group:9007199254740993" }, personal, "personal", null, "13", old, "<p>&lt;em&gt;DraftBodyMarker&lt;/em&gt;<br></p>"),
+        (["--library", "group:0007", "--text", group_old, "--format", "html"], both, seven, "group:7", Json::string("EFGH2345"), "15", group_old, group_old),
+        (["--library", "group:0007", "--text", group_old + " ", "--format", "html"], both, seven, "group:7", Json::string("EFGH2345"), "15", group_old, group_old + " "),
+      ] {
+      let preview = run_auth(exe, home, configured + flags, env=settings)
+      assert_eq(preview.exit_code, 0, msg=preview.stderr_text())
+      assert_eq(preview.stderr_binary(), b"")
+      expect_preview(preview.stdout_binary(), library, parent, version, before, expected, before != expected)
+      expect_paths(["/api/", path])
+      assert_eq(@fs.read_text(config), file_setting)
+      assert_eq(@fs.read_text(html_file), html)
+      assert_eq(@fs.readdir(home, include_hidden=true).length(), 2)
+    }
+    async fn spawn_stdin(args : Array[String]) -> @process.Process {
+      @process.Cmd(
+        exe, args, cwd=home, inherit_env=false,
+        extra_env={
+          "HOME": home, "USERPROFILE": home, "APPDATA": home, "XDG_CONFIG_HOME": home,
+          "FIXTURE_TERMINALS": "both", "FIXTURE_LOAD": "A",
+        },
+        accepted_exit_code=_ => true,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+    }
+    let child = spawn_stdin(json + ["--stdin", "--library", "group:0007"])
+    child.stdin.write(@utf8.encode("DraftBodyMarker && 第二行\nABCD9999"))
+    child.stdin.close()
+    assert_eq(child.wait(), 0)
+    assert_eq(child.stderr.read_all(), b"")
+    expect_preview(child.stdout.read_all(), "group:7", Json::string("EFGH2345"), "15", group_old, "<p>DraftBodyMarker &amp;&amp; 第二行<br>ABCD9999</p>", true)
+    expect_paths(["/api/", seven])
+    let bidi = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    let controls = "\u001b\u009b\u2028" + bidi
+    root_instance = "A:1" + controls
+    stored_suffix = controls
+    let replacement = "<b>DraftBodyMarker</b>" + controls
+    let terminal = base + [key, "--dry-run", "--format", "html", "--text", replacement]
+    let human = run_auth(exe, home, terminal + ["--verbose"], env=both)
+    let quiet = run_auth(exe, home, terminal + ["--quiet"], env=both)
+    assert_eq(human.exit_code, 0, msg=human.stderr_text())
+    assert_eq(quiet.exit_code, 0, msg=quiet.stderr_text())
+    assert_eq(human.stderr_text(), "note update: ok\n")
+    assert_eq(quiet.stderr_text(), "")
+    assert_eq(quiet.stdout_binary(), human.stdout_binary())
+    let expected_human =
+      #|Dry run: update note {"data":{"action":"update","key":"ABCD2345","parent":null,"version":13,"before":"<p>PriorHtmlMarker</p>\u001b\u009b\u2028\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069","after":"<b>DraftBodyMarker</b>\u001b\u009b\u2028\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069","changed":true},"meta":{"schema_version":1,"dry_run":true,"server_id":"A:1\u001b\u009b\u2028\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069","library":"personal"}}
+    assert_eq(human.stdout_text(), expected_human + "\n")
+    let machine = run_auth(exe, home, terminal + ["--json", "--verbose"], env=both)
+    assert_eq(machine.exit_code, 0, msg=machine.stderr_text())
+    assert_eq(machine.stderr_binary(), b"")
+    expect_preview(machine.stdout_binary(), "personal", null, "13", old + controls, replacement, true)
+    let prefix = "Dry run: update note "
+    guard human.stdout_text().strip_prefix(prefix) is Some(escaped) else {
+      fail("expected update preview prefix")
+    }
+    assert_eq(@json.parse(escaped.to_owned()), @json.parse(machine.stdout_text()))
+    expect_paths(["/api/", personal, "/api/", personal, "/api/", personal])
+    let create = run_auth(
+      exe, home,
+      ["note", "create", "--dry-run", "--format", "html", "--text", replacement] + connection,
+      env=both,
+    )
+    assert_eq(create.exit_code, 0, msg=create.stderr_text())
+    assert_eq(create.stderr_binary(), b"")
+    let legacy_body = "<b>DraftBodyMarker</b>\\u001b\\u009b\\u2028" + bidi
+    let legacy_instance = "A:1\\u001b\\u009b\\u2028" + bidi
+    assert_eq(create.stdout_text(), "Dry run: create standalone note {\"data\":{\"action\":\"create\",\"before\":null,\"after\":{\"itemType\":\"note\",\"note\":\"\{legacy_body}\"},\"parent_version\":null},\"meta\":{\"schema_version\":1,\"dry_run\":true,\"server_id\":\"\{legacy_instance}\",\"library\":\"personal\"}}\n")
+    expect_paths(["/api/"])
+    root_instance = "A:1"
+    stored_suffix = ""
+    let update_usage =
+      #|Usage: zotctl note update KEY --dry-run [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--format text|html]
+    for
+      flags in [
+        [], [key, "PrivateExtraArgument"], [key, "--parent", "PrivateExtraArgument"],
+        [key, "--keys", "PrivateExtraArgument"], [key, "--refs", "PrivateExtraArgument"],
+      ] {
+      let invalid = run_auth(
+        exe,
+        home,
+        base + ["--dry-run", "--json", "--verbose", "--text", "PrivateNewBody"] + flags,
+        env={ "FIXTURE_TERMINALS": "both" },
+      )
+      assert_eq(invalid.exit_code, 2)
+      assert_eq(invalid.stdout_binary(), b"")
+      assert_eq(invalid.stderr_text(), update_usage + "\n")
+      assert_true(paths.is_empty())
+    }
+    let create_usage =
+      #|Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]
+    for
+      (action, usage) in [
+        ("udpate", "Usage: zotctl note <COMMAND>"),
+        ("PrivateAction\u001b", "Usage: zotctl note <COMMAND>"),
+        ("create", create_usage),
+      ] {
+      let invalid = run_auth(
+        exe, home,
+        ["note", "--config", config, action, "--keys", "PrivateExtraArgument"] + connection,
+        env=both,
+      )
+      assert_eq(invalid.exit_code, 2)
+      assert_eq(invalid.stdout_binary(), b"")
+      assert_eq(invalid.stderr_text(), usage + "\n")
+      expect_paths([])
+    }
+    fn expect_failure(
+      out : Bytes,
+      err : Bytes,
+      code : String,
+      status : Int?,
+      missing_in : String?,
+    ) -> Unit raise {
+      assert_eq(out, b"")
+      let diagnostic = @utf8.decode(err)
+      safe(forbidden, diagnostic)
+      let doc = @json.parse(diagnostic) catch {
+        _ => fail("expected \{code} JSON, got \{diagnostic}")
+      }
+      assert_eq(diagnostic, doc.stringify() + "\n")
+      guard doc is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
+        fail("expected one versioned error document")
+      }
+      assert_eq(fields.get("code"), Some(Json::string(code)))
+      assert_eq(fields.get("http_status"), status.map(n => Json::number(n.to_double())))
+      if missing_in is Some(library) {
+        let details : Json = { "library": library, "key": key }
+        assert_eq(fields.get("details"), Some(details))
+      }
+    }
+    let help = run_auth(exe, home, base + ["--help"], env=both)
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_binary(), b"")
+    for word in ["KEY", "existing note", "--text", "--file", "--stdin", "--dry-run is required", "sensitive", "unsanitized"] {
+      assert_true(help.stdout_text().contains(word))
+    }
+    expect_paths([])
+    let bad_config = "ConfigPathMarker ="
+    @fs.write_text(config, bad_config)
+    let no_dry = base + [key, "--json", "--verbose"]
+    let invalid_key = base + ["bad", "--dry-run", "--json", "--verbose"]
+    for
+      (args, exit, code, settings) in [
+        (invalid_key + text, 2, "INVALID_INPUT", both),
+        (json, 2, "INVALID_INPUT", saved),
+        (json + text + file, 2, "INVALID_INPUT", both),
+        (configured + ["--text", " \r\n\t"], 2, "INVALID_INPUT", saved),
+        (json + text + ["--format", "DraftBodyMarker"], 2, "INVALID_INPUT", both),
+        (json + ["--file", html_file + ".missing"], 1, "IO_ERROR", saved),
+        (configured + text, 2, "INVALID_CONFIG", both),
+        (json + text + ["--library", "group:0"], 2, "INVALID_CONFIG", saved),
+        (json + text + ["--library", "personal"], 2, "INVALID_CONFIG", { "FIXTURE_TERMINALS": "both", "ZOTCTL_LIBRARY": "group:9223372036854775808" }),
+        (no_dry + file + ["--config", config], 2, "INVALID_INPUT", saved),
+        (["--config", config] + no_dry + ["--config", config, "--stdin"], 2, "INVALID_CONFIG", both),
+        (["--quiet"] + no_dry + ["--config", config, "--stdin"], 2, "INVALID_INPUT", both),
+      ] {
+      let result = run_auth(exe, home, args, env=settings)
+      assert_eq(result.exit_code, exit, msg=result.stderr_text())
+      expect_failure(result.stdout_binary(), result.stderr_binary(), code, None, None)
+      if args[0] == "--quiet" {
+        assert_true(result.stderr_text().contains("--quiet conflicts with --verbose"))
+      }
+      expect_paths([])
+    }
+    @async.with_timeout(5000, () => {
+      let unread = spawn_stdin(no_dry + ["--stdin", "--config", config])
+      // Leave the writer open until wait proves that --dry-run is checked before stdin.
+      assert_eq(unread.wait(), 2)
+      unread.stdin.close()
+      let err = unread.stderr.read_all()
+      expect_failure(unread.stdout.read_all(), err, "INVALID_INPUT", None, None)
+      assert_true(@utf8.decode(err).contains("note update requires --dry-run"))
+      let invalid_utf8 = spawn_stdin(configured + ["--stdin"])
+      invalid_utf8.stdin.write(b"DraftBodyMarker\xff")
+      invalid_utf8.stdin.close()
+      assert_eq(invalid_utf8.wait(), 2)
+      expect_failure(invalid_utf8.stdout.read_all(), invalid_utf8.stderr.read_all(), "INVALID_INPUT", None, None)
+    })
+    assert_eq(@fs.read_text(config), bad_config)
+    let out_of_bounds = "library = 'group:9223372036854775808'\n"
+    @fs.write_text(config, out_of_bounds)
+    let overridden = run_auth(exe, home, configured + text + ["--library", "personal"], env=both)
+    assert_eq(overridden.exit_code, 2)
+    expect_failure(overridden.stdout_binary(), overridden.stderr_binary(), "INVALID_CONFIG", None, None)
+    assert_eq(@fs.read_text(config), out_of_bounds)
+    expect_paths([])
+    // Failures use the same selected library, with exactly one synthetic fault at a time.
+    let group_update = json + ["--library", "group:0007"] + file
+    async fn expect_remote_failure(
+      scenario : NoteUpdateFault,
+      exit : Int,
+      code : String,
+      status : Int,
+    ) -> Unit {
+      fault = Some(scenario)
+      let result = run_auth(exe, home, group_update, env=both)
+      assert_eq(result.exit_code, exit, msg=result.stderr_text())
+      let missing_in = if scenario is DetailHttpError(404) { Some("group:7") } else { None }
+      expect_failure(result.stdout_binary(), result.stderr_binary(), code, Some(status), missing_in)
+      expect_paths(if scenario is RootHttpError(_) { ["/api/"] } else { ["/api/", seven] })
+    }
+    expect_remote_failure(WrongGroupId, 1, "INVALID_RESPONSE", 200)
+    expect_remote_failure(WrongLibraryType, 1, "INVALID_RESPONSE", 200)
+    expect_remote_failure(MissingInstance, 1, "INVALID_RESPONSE", 200)
+    expect_remote_failure(MalformedOldBody, 1, "INVALID_RESPONSE", 200)
+    expect_remote_failure(NotANote, 2, "INVALID_INPUT", 200)
+    expect_remote_failure(TrashedNote, 2, "INVALID_INPUT", 200)
+    expect_remote_failure(ZeroObjectVersion, 2, "INVALID_INPUT", 200)
+    expect_remote_failure(DetailHttpError(404), 1, "ITEM_NOT_FOUND", 404)
+    expect_remote_failure(DetailHttpError(401), 3, "AUTH_REQUIRED", 401)
+    expect_remote_failure(DetailHttpError(412), 4, "INSTANCE_CHANGED", 412)
+    expect_remote_failure(RootHttpError(403), 1, "API_DISABLED", 403)
+    expect_remote_failure(DifferentInstance, 4, "INSTANCE_CHANGED", 200)
+    assert_eq(@fs.read_text(config), out_of_bounds)
+    assert_eq(@fs.read_text(html_file), html)
+    assert_eq(@fs.readdir(home, include_hidden=true).length(), 2)
+  })
+}
