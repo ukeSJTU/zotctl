@@ -61,7 +61,7 @@ async fn fixture_build(root : String, fallback : String) -> String {
               #|///|
               #|fn main {
               #|  if @env.args() is ([_, "--fixture"] | [_, "--fixture", "--base-url", _]) {
-              #|    if fixture_id()==731 {println("isolated-731")}
+              #|    if fixture_id() == 731 { @stdio.stdout.text.write("isolated-731\n") }
               #|    return
               #|  }
             ),
