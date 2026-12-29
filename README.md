@@ -83,7 +83,7 @@ values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
 `note list/get` and `annotation list/get` accept a group target. Without `--dry-run`, `note create`,
-`note update`, `note append`, and `item create` can write to the effective library without
+`note update`, `note append`, `item create`, and `item update` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
 CLI safety notes for [creating](#preview-a-note-from-the-terminal),
@@ -263,6 +263,62 @@ Run the independent Native example against its own synthetic loopback service
 
 ```sh
 cd examples/bibliography_create
+moon run --target native --release --deny-warn .
+```
+
+### Update existing bibliographic items
+
+```sh
+zotctl item update ABCD2345 --clear doi --dry-run --json
+zotctl item update ABCD2345 EFGH2345 --title 'Revised title' --set volume=12
+zotctl search --tag 'to review' --all --refs | zotctl item update --stdin --clear doi --dry-run
+zotctl item update ABCD2345 --library group:7 --file fields.json --dry-run
+```
+
+Use `--title`, `--date`, `--doi`, `--url`, `--abstract`, repeatable
+`--set FIELD=VALUE`, or repeatable `--clear FIELD`. A regular UTF-8 JSON
+file is an alternative to these flags, not an additional source. Its fields
+are the changes, not a replacement item: `{"DOI":null,"creators":[]}`
+clears the DOI and the ordered creator list. To replace creators, provide a
+JSON array of Zotero creator objects. Missing fields are not sent. Extra,
+tags, collections, relations, item type, identity, and trash state are not
+patchable. A change can be blocked if Zotero could migrate nonempty Extra
+or discard existing data while applying the update. Zotero can reformat ISBNs
+while replaying existing fields. Because the SDK cannot verify that replay
+preserves the original spelling, an update is blocked if it would retain a
+nonempty ISBN without replacing or clearing it. A no-op is still allowed.
+
+`--stdin` reads a complete `--refs` document, not bare keys, and checks its
+instance and library before reading any target; it never switches libraries.
+Repeated keys retain their first input index. A stdin selection always emits
+a batch result, even for one item. `--dry-run` shows changes without looking
+up credentials; unchanged items also do not require authorization. Without
+`--dry-run`, the CLI submits without a confirmation step, including for a
+group from configuration. A pipe or `--non-interactive` cannot request a
+desktop grant. Preview output can contain private field values; use `--file`
+if they must not appear in command-line arguments.
+
+In the SDK, parse an immutable `ItemPatch` and pass it to
+`Items::preview_update` or `Items::preview_update_many`. Omission means
+unchanged, text or a creator array means set, and `null` means clear. Create
+an attempt with `preview.operation()`, then use `submit(grant=...)` or give
+it an explicit `authorize` callback for batches needing a new grant. Each
+POST contains at most 50 original keys, positive object versions, and actual
+field differences. It never switches to keyed PUT or PATCH, recreates missing
+items, or retries an ambiguous write. A preview does not reserve an object's
+version. Call `operation.report()` for the latest snapshot even after
+cancellation or a stopped batch. Read-only checks compare intent and retained
+data but do not attribute a conflicting or unknown result to this attempt.
+In particular, changing an NFC title to the equivalent decomposed sequence
+can authorize and send one POST; if the service reports unchanged and still
+returns NFC, the result stays unknown. ISBN reformatting is not inferred
+either. Do not retry a `WRITE_UNKNOWN` blindly.
+
+Run the [independent Native example](examples/bibliography_update/main.mbt)
+against its own synthetic service (no desktop or credential store):
+
+```sh
+cd examples/bibliography_update
 moon run --target native --release --deny-warn .
 ```
 
@@ -2176,6 +2232,7 @@ moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn
 moon test tests/library.mbtx --deny-warn  # library discovery and details against a synthetic service
 moon test tests/collections.mbtx --deny-warn  # isolated Release CLI with loopback and credential substitutes
+moon test tests/bibliography_update.mbtx --target native --deny-warn  # strict update CLI and independent SDK example
 moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 moon test tests/schema.mbtx --target native --deny-warn  # global schema directories and snapshot output
 ```

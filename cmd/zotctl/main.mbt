@@ -97,9 +97,10 @@ fn command() -> @clap.Command {
   )
   .subcommand(
     @clap.Command::new("item")
-    .about("Inspect or create items in a Zotero library")
+    .about("Inspect, create, or update items in a Zotero library")
     .subcommand_required(true)
     .subcommand(item_create_command())
+    .subcommand(item_update_command())
     .subcommand(list_command())
     .subcommand(children_command())
     .subcommand(
@@ -375,7 +376,13 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
-        if parsing_item_create(args) {
+        if parsing_item_action(args, "update") {
+          @stdio.stderr.text.write(
+            "Usage: zotctl item update [OPTIONS] [KEY]...; see zotctl item update --help\n",
+          )
+          @env.exit(2)
+        }
+        if parsing_item_action(args, "create") {
           let json = args
             .iter()
             .take_while(arg => arg != "--")
@@ -552,6 +559,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       let (action, options) = item.subcommand().unwrap()
       if action == "create" {
         return run_item_create(options)
+      }
+      if action == "update" {
+        return run_item_update(options)
       }
       if action == "list" {
         return run_list(options)

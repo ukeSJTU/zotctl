@@ -23,6 +23,21 @@ async fn note_authorization(
   options : @clap.ArgMatches,
 ) -> (@sdk.Authorization, String) {
   let json = options.get_flag("json")
+  let grant = write_authorization(client, options) catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+    e => raise e
+  }
+  guard grant is Some(grant) else {
+    return report(json, "AUTH_REQUIRED", "Write authorization required", 3)
+  }
+  grant
+}
+
+///|
+async fn write_authorization(
+  client : @sdk.Client,
+  options : @clap.ArgMatches,
+) -> (@sdk.Authorization, String)? {
   let mut missing = false
   let saved = client.restore_saved(
     @credential.reader(id => {
@@ -33,15 +48,12 @@ async fn note_authorization(
     }),
   )
   match saved {
-    Some(g) => (g, "restored")
+    Some(g) => Some((g, "restored"))
     None => {
       if options.get_flag("non-interactive") || terminal_pair() != 1 {
-        return report(json, "AUTH_REQUIRED", "Write authorization required", 3)
+        return None
       }
-      let g = client.authorize("Zotctl") catch {
-        @sdk.ClientError(f) => return report_failure(json, f)
-        e => raise e
-      }
+      let g = client.authorize("Zotctl")
       let state = if !g.remember {
         "single_use"
       } else if missing &&
@@ -56,7 +68,7 @@ async fn note_authorization(
       } else {
         "unavailable"
       }
-      (g, state)
+      Some((g, state))
     }
   }
 }

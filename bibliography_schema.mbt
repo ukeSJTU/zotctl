@@ -67,6 +67,17 @@ fn Schema::validate_bibliography(
   guard (classify(item_type, Map([])) catch { _ => Unknown }) is Bibliography(_) else {
     raise invalid
   }
+  let rules = self.bibliography_rules(item_type)
+  let content = fields.copy()
+  content.remove("itemType")
+  bibliography_draft(item_type, content, rules.fields, rules.roles)
+}
+
+///|
+fn Schema::bibliography_rules(
+  self : Schema,
+  item_type : String,
+) -> BibliographyRules raise ClientError {
   let schema = @json.parse(self.text, preserve_number_repr=true) catch {
     _ => panic()
   }
@@ -91,10 +102,10 @@ fn Schema::validate_bibliography(
       rules = Some(candidate)
     }
   }
-  guard rules is Some(rules) else { raise invalid }
-  let content = fields.copy()
-  content.remove("itemType")
-  bibliography_draft(item_type, content, rules.fields, rules.roles)
+  guard rules is Some(rules) else {
+    raise diagnostic(InputError, operation="new_bibliography.itemType")
+  }
+  rules
 }
 
 ///|

@@ -1,0 +1,637 @@
+///|
+/// Evidence for one original target. An unknown response does not establish
+/// that the update failed or authorize another attempt.
+///
+/// ```mbt check
+/// test {
+///   let saved = (outcome : @zotctl.ItemUpdateOutcome) => outcome is Updated(_)
+///   ignore(saved)
+/// }
+/// ```
+pub enum ItemUpdateOutcome {
+  Updated(ObjectVersion)
+  Unchanged
+  Missing(Failure)
+  Conflict(Failure)
+  Rejected(Failure)
+  NotAttempted
+  Unknown(Failure)
+}
+
+///|
+/// One result in the original selection order.
+///
+/// ```mbt check
+/// test {
+///   let key = (row : @zotctl.ItemUpdateResult) => row.key.0
+///   ignore(key)
+/// }
+/// ```
+pub struct ItemUpdateResult {
+  index : Int32
+  key : ItemKey
+  original_version : ObjectVersion?
+  outcome : ItemUpdateOutcome
+  check : ItemUpdateCheck
+}
+
+///|
+/// A snapshot of a strict update attempt. `dispatched` means at least one
+/// POST might have reached the service. `has_batch_results` distinguishes
+/// confirmed per-item results or possible writes from request-level refusals.
+/// Both can be false before submission.
+///
+/// ```mbt check
+/// test {
+///   let count = (report : @zotctl.ItemUpdateReport) => {
+///     if report.has_batch_results {
+///       report.entries.length()
+///     } else {
+///       0
+///     }
+///   }
+///   ignore(count)
+/// }
+/// ```
+pub struct ItemUpdateReport {
+  server_id : ServerId
+  library : LibraryId
+  dispatched : Bool
+  has_batch_results : Bool
+  entries : ReadOnlyArray[ItemUpdateResult]
+}
+
+///|
+/// A bound, one-shot strict update attempt.
+///
+/// ```mbt check
+/// test {
+///   let bind = (plan : @zotctl.ItemUpdatePreview) => plan.operation()
+///   ignore(bind)
+/// }
+/// ```
+struct ItemUpdateOperation {
+  plan : ItemUpdatePreview
+  outcomes : Array[ItemUpdateOutcome]
+  checks : Array[ItemUpdateCheck]
+  unchanged_receipts : Set[Int32]
+  mut started : Bool
+  mut dispatched : Bool
+  mut has_batch_results : Bool
+  mut highest_library_version : Int64
+}
+
+///|
+/// Prepare an attempt without sending requests or acquiring a grant.
+///
+/// ```mbt check
+/// test {
+///   let bind = (plan : @zotctl.ItemUpdatePreview) => plan.operation().report()
+///   ignore(bind)
+/// }
+/// ```
+pub fn ItemUpdatePreview::operation(
+  self : ItemUpdatePreview,
+) -> ItemUpdateOperation {
+  let outcomes : Array[ItemUpdateOutcome] = self.entries
+    .iter()
+    .map(entry => {
+      match entry.failure {
+        Some(f) if f.reason is NotFound => ItemUpdateOutcome::Missing(f)
+        Some(f) => ItemUpdateOutcome::Rejected(f)
+        None => ItemUpdateOutcome::NotAttempted
+      }
+    })
+    .to_array()
+  {
+    plan: self,
+    outcomes,
+    checks: self.rows.map(_ => NotChecked),
+    unchanged_receipts: Set([]),
+    started: false,
+    dispatched: false,
+    has_batch_results: false,
+    highest_library_version: 0L,
+  }
+}
+
+///|
+/// Query the latest evidence, including after cancellation. The returned
+/// snapshot does not change as the attempt progresses.
+///
+/// ```mbt check
+/// test {
+///   let query = (op : @zotctl.ItemUpdateOperation) => op.report()
+///   ignore(query)
+/// }
+/// ```
+pub fn ItemUpdateOperation::report(
+  self : ItemUpdateOperation,
+) -> ItemUpdateReport {
+  let entries = []
+  for position in 0..<self.plan.entries.length() {
+    let entry = self.plan.entries[position]
+    entries.push({
+      index: entry.index,
+      key: entry.key,
+      original_version: self.plan.rows[position].map(row => row.item.version),
+      outcome: self.outcomes[position],
+      check: self.checks[position],
+    })
+  }
+  {
+    server_id: self.plan.server_id,
+    library: self.plan.library,
+    dispatched: self.dispatched,
+    has_batch_results: self.has_batch_results,
+    entries: ReadOnlyArray::from_array(entries),
+  }
+}
+
+///|
+/// Revalidate and execute a preview with explicit authorization. Write
+/// requests are not retried after dispatch. A remembered grant can serve
+/// multiple batches. If a batch needs a fresh grant, only the caller's
+/// explicitly supplied callback may obtain it.
+///
+/// ```mbt check
+/// test {
+///   let send = async fn(
+///     op : @zotctl.ItemUpdateOperation,
+///     grant : @zotctl.Authorization,
+///   ) {
+///     op.submit(grant~)
+///   }
+///   ignore(send)
+/// }
+/// ```
+pub async fn ItemUpdateOperation::submit(
+  self : ItemUpdateOperation,
+  grant? : Authorization,
+  authorize? : async () -> Authorization,
+) -> ItemUpdateReport {
+  guard !self.started else {
+    raise diagnostic(InputError, operation=ITEM_UPDATE)
+  }
+  self.started = true
+  let pending = []
+  for position, row in self.plan.rows {
+    if row is Some(row) && !row.changed.is_empty() {
+      pending.push((position, row))
+    }
+  }
+  let mut available = grant
+  for start = 0; start < pending.length(); start = start + 50 {
+    self.invalidate_skipped_bibliography_evidence()
+    let batch = pending[start:(start + 50).min(pending.length())].to_owned()
+    let (ready, grant) = match available {
+      Some(grant) if !grant.used.val => (batch, grant)
+      _ => {
+        let (ready, blocked) = self.plan.revalidate_bibliography_rows(batch)
+        for (position, outcome) in blocked {
+          self.outcomes[position] = outcome
+        }
+        if ready.is_empty() {
+          self.check_bibliography_batch(batch)
+          if self.dispatched {
+            self.recheck_skipped_bibliographies()
+          }
+          continue
+        }
+        guard authorize is Some(acquire) else {
+          raise diagnostic(AuthRequired, operation=ITEM_UPDATE)
+        }
+        let grant = acquire()
+        available = Some(grant)
+        (ready, grant)
+      }
+    }
+    let interrupted = self.submit_bibliography_batch(ready, grant)
+    if @async.is_being_cancelled() {
+      @async.pause()
+    }
+    self.check_bibliography_batch(batch)
+    if interrupted is Err(f) {
+      raise ClientError(f)
+    }
+    for (position, _) in batch {
+      if self.outcomes[position]
+        is Rejected({ reason: AuthRequired | ReadOnly, .. } as f) {
+        raise ClientError(f)
+      }
+    }
+  }
+  if !self.dispatched {
+    self.invalidate_skipped_bibliography_evidence()
+    self.recheck_skipped_bibliographies()
+  }
+  self.report()
+}
+
+///|
+fn ItemUpdateOperation::invalidate_skipped_bibliography_evidence(
+  self : ItemUpdateOperation,
+) -> Unit {
+  // An earlier read cannot prove that a skip is safe in a new preflight.
+  for position, row in self.plan.rows {
+    guard row is Some(row) && row.changed.is_empty() else { continue }
+    self.outcomes[position] = NotAttempted
+    self.checks[position] = NotChecked
+  }
+}
+
+///|
+async fn ItemUpdateOperation::recheck_skipped_bibliographies(
+  self : ItemUpdateOperation,
+) -> Unit {
+  let plan = self.plan
+  let skipped = []
+  for position, row in plan.rows {
+    if row is Some(row) && row.changed.is_empty() {
+      skipped.push((position, row))
+    }
+  }
+  if skipped.is_empty() {
+    return
+  }
+  ignore(plan.items.library.client.attachment_write_server())
+  for (position, row) in skipped {
+    let key = row.item.key
+    self.outcomes[position] = try {
+      let current = plan.items.read_bibliography_target(
+        key,
+        actual_library?=plan.actual_library,
+      )
+      let intent = row.explicit_matches(current)
+      let retained = row.retained_matches(current)
+      self.checks[position] = Current(current.version, intent, retained)
+      if current.version.0 == row.item.version.0 && intent && retained {
+        Unchanged
+      } else {
+        let ClientError(f) = diagnostic(
+          VersionConflict,
+          operation=ITEM_UPDATE,
+          item_key=key,
+        )
+        Conflict(f)
+      }
+    } catch {
+      ClientError(f) if f.reason is NotFound => {
+        self.checks[position] = Absent
+        Missing(f)
+      }
+      e => raise e
+    }
+  }
+}
+
+///|
+async fn ItemUpdateOperation::submit_bibliography_batch(
+  self : ItemUpdateOperation,
+  pending : Array[(Int32, BibliographyUpdateRow)],
+  grant : Authorization,
+) -> Result[Unit, Failure] {
+  let plan = self.plan
+  let client = plan.items.library.client
+  let id = plan.server_id
+  guard grant.service == client.service && grant.server_id.0 == id.0 else {
+    raise diagnostic(InstanceChanged, operation=ITEM_UPDATE)
+  }
+  guard !grant.used.val else {
+    raise diagnostic(AuthRequired, operation=ITEM_UPDATE)
+  }
+  let path = plan.library.collection_api_path(plan.actual_library)
+  let request : Request = {
+    url: client.url + path + "/items",
+    operation: ITEM_UPDATE,
+    require_instance_on_success: true,
+    headers: {
+      "Zotero-Server-ID": id.0,
+      "Zotero-API-Version": "3",
+      "Zotero-API-Key": grant.key,
+      "Content-Type": "application/json",
+    },
+  }
+  client.dispatch(request, None, () => {
+    self.invalidate_skipped_bibliography_evidence()
+    with_submission_gate(id, gate => {
+      gate.lock.acquire()
+      let revision = gate.revision
+      gate.lock.release()
+      guard !id.0.contains(grant.key) &&
+        pending.iter().all(pair => !pair.1.item.key.0.contains(grant.key)) else {
+        raise diagnostic(InputError, operation=ITEM_UPDATE)
+      }
+      let (send, blocked) = plan.revalidate_bibliography_rows(pending)
+      self.recheck_skipped_bibliographies()
+      gate.lock.acquire()
+      defer gate.lock.release()
+      if gate.revision != revision || client.remaining() > 0 {
+        return None
+      }
+      for (position, outcome) in blocked {
+        self.outcomes[position] = outcome
+      }
+      if send.is_empty() {
+        return Some(Ok(()))
+      }
+      let bytes = update_batch_payload(send)
+      request.headers["Content-Length"] = bytes.length().to_string()
+      self.send_bibliography_batch(request, bytes, send, grant)
+    })
+  })
+}
+
+///|
+async fn ItemUpdatePreview::revalidate_bibliography_rows(
+  self : ItemUpdatePreview,
+  pending : Array[(Int32, BibliographyUpdateRow)],
+) -> (Array[(Int32, BibliographyUpdateRow)], Array[(Int32, ItemUpdateOutcome)]) {
+  let client = self.items.library.client
+  let schema = client.schema_at(client.attachment_write_server())
+  let send = []
+  let blocked : Array[(Int32, ItemUpdateOutcome)] = []
+  for (position, row) in pending {
+    let key = row.item.key
+    let now = self.items.read_bibliography_target(
+      key,
+      actual_library?=self.actual_library,
+    ) catch {
+      ClientError(f) if f.reason is NotFound => {
+        blocked.push((position, ItemUpdateOutcome::Missing(f)))
+        continue
+      }
+      e => raise e
+    }
+    let ClientError(conflict) = diagnostic(
+      VersionConflict,
+      operation=ITEM_UPDATE,
+      item_key=key,
+    )
+    if now.version.0 != row.item.version.0 ||
+      !row.retained_matches(now, include_explicit=true) {
+      blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
+      continue
+    }
+    let (_, revalidated) = preview_bibliography_row(now, self.patch, schema) catch {
+      ClientError(f) if f.reason is InputError => {
+        blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+        continue
+      }
+      e => raise e
+    }
+    if !same_update_json(
+        Json::object(row.changed),
+        Json::object(revalidated.changed),
+      ) ||
+      !same_update_json(
+        Json::object(row.explicit),
+        Json::object(revalidated.explicit),
+      ) {
+      blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
+      continue
+    }
+    send.push((position, row))
+  }
+  (send, blocked)
+}
+
+///|
+fn update_batch_payload(rows : Array[(Int32, BibliographyUpdateRow)]) -> Bytes {
+  @utf8.encode(
+    Json::array(
+      rows.map(pair => {
+        let (_, row) = pair
+        let data = row.changed.copy()
+        data["key"] = Json::string(row.item.key.0)
+        let v = row.item.version.0
+        data["version"] = Json::number(v.to_double(), repr=v.to_string())
+        Json::object(data)
+      }),
+    ).stringify(),
+  )
+}
+
+///|
+async fn ItemUpdateOperation::send_bibliography_batch(
+  self : ItemUpdateOperation,
+  request : Request,
+  bytes : Bytes,
+  pending : Array[(Int32, BibliographyUpdateRow)],
+  grant : Authorization,
+) -> Result[Unit, Failure]? {
+  let client = self.plan.items.library.client
+  let mut dispatched = false
+  let mut status = None
+  fn unknown(reason : Reason, delay : BigInt?) -> Failure {
+    let ClientError(failure) = diagnostic(
+      reason,
+      operation=ITEM_UPDATE,
+      status?,
+      delay?,
+    )
+    for (position, _) in pending {
+      self.outcomes[position] = Unknown(failure)
+    }
+    failure
+  }
+  @async.with_timeout(client.timeout, () => {
+    let wire = (client.open_creation)(client.service, request)
+    defer (wire.close)()
+    if client.remaining() > 0 {
+      return None
+    }
+    if @async.is_being_cancelled() {
+      @async.pause()
+    }
+    guard !grant.used.val else {
+      raise diagnostic(AuthRequired, operation=ITEM_UPDATE)
+    }
+    if !grant.remember {
+      grant.used.val = true
+    }
+    mark_submission_dispatched(self.plan.server_id)
+    dispatched = true
+    self.dispatched = true
+    let previous_batch_results = self.has_batch_results
+    self.has_batch_results = true
+    ignore(unknown(Connection, None))
+    (wire.start)()
+    (wire.write)(bytes)
+    let reply = (wire.response)()
+    status = Some(reply.status)
+    if reply.has_creation_report(self.plan.server_id) {
+      ignore(unknown(Connection, None))
+      let parsed = { ..reply, body: (wire.read)(), }
+      let invalid = unknown(InvalidResponse, None)
+      if !self.decode_bibliography_batch(parsed, pending) {
+        return Some(Err(invalid))
+      }
+    } else if reply.status is (401 | 403) &&
+      reply.headers.get("Zotero-Server-ID") == Some(self.plan.server_id.0) {
+      self.has_batch_results = previous_batch_results
+      let reason = if reply.status == 401 {
+        Reason::AuthRequired
+      } else {
+        Reason::ReadOnly
+      }
+      let ClientError(failure) = diagnostic(
+        reason,
+        operation=ITEM_UPDATE,
+        status?,
+      )
+      for (position, _) in pending {
+        self.outcomes[position] = Rejected(failure)
+      }
+    } else {
+      let delay = client.record_cooldown(reply)
+      let reason : Reason = match reply.headers.get("Zotero-Server-ID") {
+        Some(id) if id != self.plan.server_id.0 => InstanceChanged
+        _ if reply.status is (200..<300) => InvalidResponse
+        _ => HttpError
+      }
+      return Some(Err(unknown(reason, delay)))
+    }
+    Some(Ok(()))
+  }) catch {
+    e => {
+      if @async.is_being_cancelled() {
+        raise e
+      }
+      if e is ClientError(_) {
+        raise e
+      }
+      if !dispatched {
+        raise diagnostic(transport_reason(e), operation=ITEM_UPDATE, status?)
+      }
+      Some(Err(unknown(transport_reason(e), None)))
+    }
+  }
+}
+
+///|
+fn ItemUpdateOperation::decode_bibliography_batch(
+  self : ItemUpdateOperation,
+  reply : Reply,
+  pending : Array[(Int32, BibliographyUpdateRow)],
+) -> Bool {
+  let doc = parse_creation_report(reply.body) catch { _ => return false }
+  guard creation_report_maps(doc, reply) is Some(maps) else { return false }
+  let library_version = collection_version(reply, ITEM_UPDATE) catch {
+    _ => return false
+  }
+  guard library_version > 0L &&
+    pending.iter().all(pair => pair.1.item.version.0 <= library_version) else {
+    return false
+  }
+  if self.plan.library is Group(_) ||
+    (self.plan.actual_library is Some(user) && user > 0L) {
+    guard library_version >= self.highest_library_version else { return false }
+    self.highest_library_version = library_version
+  }
+  let disputed = disputed_bibliography_receipts(maps, pending)
+  for ordinal, pair in pending {
+    let (position, row) = pair
+    let i = ordinal.to_string()
+    if disputed.contains(row.item.key.0) {
+      continue
+    }
+    if maps.unchanged.get(i) is Some(claim) {
+      if claim == Json::string(row.item.key.0) &&
+        !maps.failed.contains(i) &&
+        !maps.success.contains(i) &&
+        !maps.successful.contains(i) {
+        self.unchanged_receipts.insert(position)
+      }
+      continue
+    }
+    if maps.failed.get(i) is Some(error) {
+      guard !maps.success.contains(i) &&
+        !maps.successful.contains(i) &&
+        error is { "key": String(key), "code": code, "message": String(_), .. } &&
+        key == row.item.key.0 &&
+        decimal(code.stringify()) is Some(status) &&
+        status is (400..<600) else {
+        continue
+      }
+      let reason : Reason = match status {
+        404 => NotFound
+        412 => VersionConflict
+        401 => AuthRequired
+        403 => ReadOnly
+        _ => HttpError
+      }
+      let ClientError(failure) = diagnostic(
+        reason,
+        status~,
+        operation=ITEM_UPDATE,
+        item_key=row.item.key,
+      )
+      self.outcomes[position] = match status {
+        404 => Missing(failure)
+        412 => Conflict(failure)
+        401 | 403 => Rejected(failure)
+        _ => Unknown(failure)
+      }
+      continue
+    }
+    guard maps.success.get(i) == Some(Json::string(row.item.key.0)) &&
+      maps.successful.get(i) is Some(raw) else {
+      continue
+    }
+    let now = decode_item(raw, self.plan.server_id, library=self.plan.library) catch {
+      _ => continue
+    }
+    guard now.key.0 == row.item.key.0 &&
+      now.record_library_id() == row.item.record_library_id() &&
+      now.version.0 > row.item.version.0 &&
+      now.version.0 <= library_version &&
+      row.explicit_matches(now) &&
+      row.retained_matches(now) else {
+      continue
+    }
+    self.outcomes[position] = Updated(now.version)
+  }
+  true
+}
+
+///|
+fn disputed_bibliography_receipts(
+  maps : CreationReportMaps,
+  pending : Array[(Int32, BibliographyUpdateRow)],
+) -> Set[String] {
+  let disputed : Set[String] = Set([])
+  for partition in [maps.successful, maps.success, maps.unchanged, maps.failed] {
+    for ordinal, claim in partition {
+      let expected = decimal(ordinal)
+        .bind(index => pending.get(index))
+        .map(pair => pair.1.item.key.0)
+      let claimed = match claim {
+        String(key) | { "key": String(key), .. } => Some(key)
+        _ => None
+      }
+      let canonical = decimal(ordinal).map(index => index.to_string()) ==
+        Some(ordinal)
+      if (!canonical || expected is None || claimed != expected) &&
+        claimed is Some(key) {
+        disputed.insert(key)
+      }
+      if (!canonical || claimed != expected) && expected is Some(key) {
+        disputed.insert(key)
+      }
+      if claim is { "data": { "key": nested, .. }, .. } &&
+        claimed.map(Json::string) != Some(nested) {
+        if nested is String(key) {
+          disputed.insert(key)
+        }
+        if claimed is Some(key) {
+          disputed.insert(key)
+        }
+        if expected is Some(key) {
+          disputed.insert(key)
+        }
+      }
+    }
+  }
+  disputed
+}

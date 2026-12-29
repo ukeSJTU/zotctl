@@ -1,0 +1,1133 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_update_dependencies(
+  source : String,
+  destination : String,
+) -> Unit {
+  @fs.mkdir(destination)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = destination + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_update_dependencies(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn update_release(root : String, base : String) -> String {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/reading"] {
+    @fs.mkdir(root + dir, recursive=true)
+  }
+  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+    for name in @fs.readdir(".." + dir) {
+      if name
+        is ("moon.pkg"
+        | "moon.mod"
+        | "stage.c"
+        | "note_file.c"
+        | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let source = @fs.read_text(".." + path).replace(
+          old="http://localhost:23119/api/",
+          new=base,
+        )
+        assert_false(source.contains(":23119/"))
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(
+    root + "/cmd/zotctl/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_update_dependencies("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+async fn update_process(
+  executable : String,
+  home : String,
+  args : Array[String],
+  stdin~ : @process.ProcessInput = Empty,
+  saved~ : Bool = true,
+  terminal~ : Bool = false,
+) -> @process.ProcessResult {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "FIXTURE_LOAD": if saved {
+      "A"
+    } else {
+      "missing"
+    },
+  }
+  if terminal {
+    env["FIXTURE_TERMINALS"] = "both"
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  @process.Cmd(
+    executable,
+    ["item", "update", ..args],
+    cwd=home,
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdin~, stdout=Collect, stderr=Collect)
+}
+
+///|
+async fn with_update_process(
+  respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  run : async (String, String, Array[String]) -> Unit,
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-update-home-")
+  defer @fs.remove(home, recursive=true)
+  let root = @fs.tmpdir(prefix="zotctl-update-release-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let executable = update_release(root, "http://\{server.local_addr()}/api/")
+  let paths = []
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever((req, conn) => {
+        paths.push(req.path)
+        if req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Server-ID": "A:1",
+            "Zotero-Schema-Version": "44",
+          })
+        } else {
+          respond(req, conn)
+        }
+        conn.end_response()
+      })
+    })
+    @async.with_timeout(10000, () => run(executable, home, paths))
+  })
+}
+
+///|
+async fn update_cli_schema(conn : @http.ServerConnection) -> Unit {
+  conn.send_response(200, "Schema", extra_headers={
+    "Zotero-Server-ID": "A:1",
+    "Zotero-Schema-Version": "44",
+  })
+  let schema =
+    #|{"version":44,"itemTypes":[{"itemType":"journalArticle","fields":[{"field":"title"},{"field":"DOI"}],"creatorTypes":[]}]}
+  conn.text.write(schema)
+}
+
+///|
+async test "item update writes with the isolated remembered credential then reads back the original personal key" {
+  let written = Ref(false)
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, "/api/users/0/items/ABCD2345")
+        | (Get, "/api/users/13/items/ABCD2345") => {
+          let version = if written.val { "8" } else { "7" }
+          let doi = if written.val { "" } else { "10/test" }
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": version,
+          })
+          let record =
+            $|{"key":"ABCD2345","version":\{version},"library":{"type":"user","id":13},"data":{"itemType":"journalArticle","title":"Original","DOI":"\{doi}"}}
+          conn.text.write(record)
+        }
+        (Post, "/api/users/13/items") => {
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          let payload = @json.parse(conn.text.read_all())
+          assert_eq(payload, [{ "key": "ABCD2345", "version": 7, "DOI": "" }])
+          written.val = true
+          conn.send_response(200, "Receipt", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "8",
+          })
+          let receipt =
+            #|{"successful":{"0":{"key":"ABCD2345","version":8,"library":{"type":"user","id":13},"data":{"itemType":"journalArticle","title":"Original"}}},"success":{"0":"ABCD2345"},"unchanged":{},"failed":{}}
+          conn.text.write(receipt)
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, paths) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "--clear", "doi", "--non-interactive", "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": { "key": "ABCD2345", "status": "updated", "version": 8, .. },
+          "meta": { "storage": "restored", .. },
+          ..
+        },
+      )
+      assert_false(result.stdout_text().contains("RestoredOnlyA"))
+      assert_eq(@fs.read_text(home + "/reads"), "r")
+      assert_true(written.val)
+      assert_false(paths.contains("/api/local/authorize"))
+      let check = @process.Cmd(
+        executable,
+        ["item", "get", "ABCD2345", "--json"],
+        cwd=home,
+        inherit_env=false,
+        extra_env={
+          "HOME": home,
+          "USERPROFILE": home,
+          "XDG_CONFIG_HOME": home,
+          "APPDATA": home,
+        },
+        accepted_exit_code=_ => true,
+      ).run(stdout=Collect, stderr=Collect)
+      assert_eq(check.exit_code, 0, msg=check.stderr_text())
+      assert_true(check.stdout_text().contains("Original"))
+      assert_false(check.stdout_text().contains("10/test"))
+    },
+  )
+}
+
+///|
+async test "item update --stdin consumes real group --refs output and remains a one-entry batch" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/groups/7/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let record =
+            #|{"key":"ABCD2345","version":7,"library":{"type":"group","id":7},"data":{"itemType":"journalArticle","DOI":"10/test"}}
+          conn.text.write(record)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let selection = @process.Cmd(
+        executable,
+        ["item", "get", "ABCD2345", "--library", "group:7", "--refs"],
+        cwd=home,
+        inherit_env=false,
+        extra_env={
+          "HOME": home,
+          "USERPROFILE": home,
+          "XDG_CONFIG_HOME": home,
+          "APPDATA": home,
+        },
+        accepted_exit_code=_ => true,
+      ).run(stdout=Collect, stderr=Collect)
+      assert_eq(selection.exit_code, 0, msg=selection.stderr_text())
+      let input = home + "/refs.json"
+      @fs.write_binary(input, selection.stdout_binary())
+      let result = update_process(
+        executable,
+        home,
+        [
+          "--stdin", "--library", "group:7", "--clear", "doi", "--dry-run", "--json",
+        ],
+        stdin=FromFile(input),
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": [{ "index": 0, "key": "ABCD2345", "action": "update", .. }],
+          "meta": { "library": "group:7", .. },
+          ..
+        },
+      )
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
+async test "item update --file reads a regular UTF-8 JSON field object" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let record =
+            #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":13},"data":{"itemType":"journalArticle","title":"Before","DOI":"10/test"}}
+          conn.text.write(record)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let file = home + "/fields 江.json"
+      @fs.write_text(file, "{\"title\":\"归档\",\"DOI\":null}")
+      let result = update_process(executable, home, [
+        "ABCD2345", "--file", file, "--dry-run", "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": {
+            "changes": {
+              "title": { "before": "Before", "after": "归档", .. },
+              "DOI": { "after": "", .. },
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "item update refuses nonregular update files and unsafe JSON before any service or credential access" {
+  with_update_process((_, _) => fail("invalid file requested service"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    let regular = home + "/fields.json"
+    if @env.get_env_var("OS") != Some("Windows_NT") {
+      let link = home + "/link.json"
+      let pipe = home + "/pipe"
+      @fs.write_text(regular, "{\"DOI\":null}")
+      @fs.symlink(target=regular, link)
+      ignore(@process.Cmd("mkfifo", [pipe]).run())
+      for path in [link, pipe] {
+        let result = update_process(executable, home, [
+          "ABCD2345", "--file", path, "--json",
+        ])
+        assert_eq(result.exit_code, 1, msg=result.stderr_text())
+        assert_true(result.stderr_text().contains("IO_ERROR"))
+        assert_eq(result.stdout_text(), "")
+      }
+    }
+    let directory = update_process(executable, home, [
+      "ABCD2345", "--file", home, "--json",
+    ])
+    assert_eq(directory.exit_code, 1)
+    assert_eq(directory.stdout_text(), "")
+    for
+      content in [
+        b"\xff", b"{\"title\":\"SENTINEL\",\"title\":null}", b"{\"title\":true}",
+        b"{\"DOI\":null}{}",
+      ] {
+      @fs.write_binary(regular, content)
+      let result = update_process(executable, home, [
+        "ABCD2345", "--file", regular, "--json",
+      ])
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_true(result.stderr_text().contains("INVALID_INPUT"))
+      assert_false(result.stderr_text().contains("SENTINEL"))
+      assert_eq(result.stdout_text(), "")
+    }
+    assert_true(paths.is_empty())
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "item update combines convenience flags with repeated --set for distinct fields" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let record =
+            #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":13},"data":{"itemType":"journalArticle","title":"Before","DOI":"10/test"}}
+          conn.text.write(record)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "--title", "After", "--set", "doi=10/new=value", "--dry-run",
+        "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": {
+            "changes": {
+              "title": { "after": "After", .. },
+              "DOI": { "after": "10/new=value", .. },
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "item update rejects malformed refs as a whole without metadata, detail or credential I/O" {
+  with_update_process(
+    (_, _) => fail("invalid selection requested library data"),
+    (executable, home, paths) => {
+      let path = home + "/stdin"
+      for
+        input in [
+          b"ABCD2345\n", b"  \n", b"\xff", b"{", b"{}{}", b"{\"data\":[\"ABCD2345\"],\"data\":[],\"meta\":{\"schema_version\":1,\"server_id\":\"A:1\",\"library\":\"personal\"}}",
+          b"{\"data\":[],\"meta\":{\"schema_version\":1.0,\"server_id\":\"A:1\",\"library\":\"personal\"}}",
+          b"{\"data\":[\"ABCD2345\",\"SECRET\"],\"meta\":{\"schema_version\":1,\"server_id\":\"A:1\",\"library\":\"personal\"}}",
+          b"{\"data\":[\"ABCD2345\",{\"key\":\"EFGH5678\",\"library\":\"group:7\"}],\"meta\":{\"schema_version\":1,\"server_id\":\"A:1\",\"library\":\"personal\"}}",
+        ] {
+        @fs.write_binary(path, input)
+        let result = update_process(
+          executable,
+          home,
+          ["--stdin", "--clear", "doi", "--json"],
+          stdin=FromFile(path),
+        )
+        assert_eq(result.exit_code, 2, msg=result.stderr_text())
+        assert_eq(result.stdout_text(), "")
+        assert_true(result.stderr_text().contains("INVALID_INPUT"))
+        assert_false(result.stderr_text().contains("SECRET"))
+      }
+      assert_true(paths.is_empty())
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
+async test "item update rejects competing target or patch inputs before accessing the service" {
+  with_update_process((_, _) => fail("conflicting options requested service"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    for
+      args in [
+        ["ABCD2345", "--stdin", "--clear", "doi"],
+        ["ABCD2345", "--file", "PRIVATE-PATH", "--clear", "doi"],
+        ["ABCD2345", "--doi", "PRIVATE-VALUE", "--clear", "DOI"],
+        ["ABCD2345", "--title", "PRIVATE-VALUE", "--set", "title=other"],
+        ["ABCD2345"],
+        ["ABCD2345", "PRIVATE-VALUE", "--clear", "doi"],
+      ] {
+      let result = update_process(executable, home, [..args, "--json"])
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_true(result.stderr_text().contains("INVALID_INPUT"))
+      assert_false(result.stderr_text().contains("PRIVATE-"))
+    }
+    assert_true(paths.is_empty())
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "item update empty stdin is a no-op, but an empty refs document must prove source" {
+  with_update_process(
+    (_, _) => fail("empty input requested schema, items or authorization"),
+    (executable, home, paths) => {
+      let args = ["--stdin", "--clear", "doi", "--json"]
+      let result = update_process(executable, home, args)
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(@json.parse(result.stdout_text()) is { "data": [], .. })
+      assert_true(paths.is_empty())
+      let path = home + "/refs.json"
+      @fs.write_text(
+        path, "{\"data\":[],\"meta\":{\"schema_version\":1,\"server_id\":\"A:1\",\"library\":\"personal\"}}",
+      )
+      let result = update_process(executable, home, args, stdin=FromFile(path))
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is { "data": [], "meta": { "server_id": "A:1", .. }, .. },
+      )
+      assert_eq(paths, ["/api/"])
+      @fs.write_text(
+        path, "{\"data\":[],\"meta\":{\"schema_version\":1,\"server_id\":\"B:2\",\"library\":\"personal\"}}",
+      )
+      let result = update_process(executable, home, args, stdin=FromFile(path))
+      assert_eq(result.exit_code, 4)
+      assert_eq(result.stdout_text(), "")
+      assert_true(result.stderr_text().contains("INSTANCE_CHANGED"))
+      @fs.write_text(
+        path, "{\"data\":[],\"meta\":{\"schema_version\":1,\"server_id\":\"A:1\",\"library\":\"group:7\"}}",
+      )
+      let result = update_process(executable, home, args, stdin=FromFile(path))
+      assert_eq(result.exit_code, 2)
+      assert_eq(result.stdout_text(), "")
+      assert_true(result.stderr_text().contains("LIBRARY_MISMATCH"))
+      assert_eq(paths, ["/api/", "/api/"])
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
+async test "item update help works offline even with broken configuration" {
+  with_update_process((_, _) => fail("help requested service"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    let config = home + "/invalid.toml"
+    @fs.write_text(config, "[[[broken")
+    let result = update_process(executable, home, ["--config", config, "--help"])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    for
+      name in [
+        "--stdin", "--file", "--clear", "--set", "--dry-run", "--library", "--non-interactive",
+        "--json",
+      ] {
+      assert_true(result.stdout_text().contains(name), msg=name)
+    }
+    assert_true(paths.is_empty())
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "item update parser diagnostics never echo invalid option content" {
+  with_update_process((_, _) => fail("invalid options sent API request"), (
+    executable,
+    home,
+    paths,
+  ) => {
+    let result = update_process(executable, home, [
+      "ABCD2345", "--PRIVATE-SENTINEL", "--json",
+    ])
+    assert_eq(result.exit_code, 2)
+    assert_eq(result.stdout_text(), "")
+    assert_true(result.stderr_text().contains("Usage: zotctl item update"))
+    assert_false(result.stderr_text().contains("PRIVATE-SENTINEL"))
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "item update reports a dispatched foreign-instance receipt as unknown on stderr without recovery or replay" {
+  let dispatched = Ref(false)
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, "/api/users/0/items/ABCD2345")
+        | (Get, "/api/users/13/items/ABCD2345") => {
+          assert_false(dispatched.val)
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.write(
+            b"{\"key\":\"ABCD2345\",\"version\":7,\"library\":{\"type\":\"user\",\"id\":13},\"data\":{\"itemType\":\"journalArticle\",\"DOI\":\"10/test\"}}",
+          )
+        }
+        (Post, "/api/users/13/items") => {
+          assert_false(dispatched.val)
+          dispatched.val = true
+          ignore(conn.read_all())
+          conn.send_response(200, "Fixture", extra_headers={
+            "Zotero-Server-ID": "B:2",
+          })
+          conn.write(b"SENSITIVE-FIXTURE-BODY")
+        }
+        _ => fail("unexpected outbound request")
+      }
+    },
+    (executable, home, paths) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "--clear", "doi", "--json",
+      ])
+      assert_eq(result.exit_code, 5, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_true(
+        @json.parse(result.stderr_text())
+        is {
+          "error": {
+            "code": "WRITE_UNKNOWN",
+            "details": {
+              "server_id": "A:1",
+              "key": "ABCD2345",
+              "original_version": 7,
+              ..
+            },
+            ..
+          },
+          ..
+        },
+      )
+      assert_false(result.stderr_text().contains("SENSITIVE-FIXTURE-BODY"))
+      assert_eq(paths.last(), Some("/api/users/13/items"))
+    },
+  )
+}
+
+///|
+async test "the independent Native SDK example updates and reads back the same bibliography" {
+  let result = @process.Cmd(
+    "moon",
+    ["run", ".", "--target", "native", "--release", "--deny-warn"],
+    cwd="../examples/bibliography_update",
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(result.exit_code, 0, msg=result.stderr_text())
+  assert_true(
+    result.stdout_text().contains("Updated and read back ABCD2345 at version 8"),
+  )
+}
+
+///|
+async test "item update no-op rereads the fixed personal route without even loading saved credentials" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" | "/api/users/13/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.write(
+            b"{\"key\":\"ABCD2345\",\"library\":{\"type\":\"user\",\"id\":13},\"version\":7,\"data\":{\"itemType\":\"journalArticle\"}}",
+          )
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, paths) => {
+      let result = update_process(
+        executable,
+        home,
+        ["ABCD2345", "--clear", "doi", "--json"],
+        terminal=true,
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is { "data": { "status": "unchanged", .. }, .. },
+      )
+      assert_true(paths.contains("/api/users/13/items/ABCD2345"))
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
+async test "item update uses the configured group for strict writes and does not fall back to personal" {
+  let writes = Ref(0)
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, "/api/groups/7/items/ABCD2345") => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.write(
+            b"{\"key\":\"ABCD2345\",\"library\":{\"type\":\"group\",\"id\":7},\"version\":7,\"data\":{\"itemType\":\"journalArticle\",\"title\":\"Original\"}}",
+          )
+        }
+        (Post, "/api/groups/7/items") => {
+          writes.val += 1
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          assert_eq(@json.parse(conn.text.read_all()), [
+            { "key": "ABCD2345", "version": 7, "title": "Revised" },
+          ])
+          conn.send_response(200, "Receipt", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "8",
+          })
+          conn.write(
+            b"{\"successful\":{\"0\":{\"key\":\"ABCD2345\",\"library\":{\"type\":\"group\",\"id\":7},\"version\":8,\"data\":{\"itemType\":\"journalArticle\",\"title\":\"Revised\"}}},\"success\":{\"0\":\"ABCD2345\"},\"unchanged\":{},\"failed\":{}}",
+          )
+        }
+        _ => fail("unexpected group request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let config = home + "/target.toml"
+      @fs.write_text(config, "library = \"group:7\"\n")
+      let result = update_process(executable, home, [
+        "ABCD2345", "--title", "Revised", "--config", config, "--non-interactive",
+        "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": { "status": "updated", .. },
+          "meta": { "library": "group:7", .. },
+          ..
+        },
+      )
+      assert_eq(writes.val, 1)
+    },
+  )
+}
+
+///|
+async test "item update never opens an authorization prompt without an interactive terminal or when disabled" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" | "/api/users/13/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.write(
+            b"{\"key\":\"ABCD2345\",\"library\":{\"type\":\"user\",\"id\":13},\"version\":7,\"data\":{\"itemType\":\"journalArticle\",\"DOI\":\"10/example\"}}",
+          )
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, paths) => {
+      for terminal in [false, true] {
+        let flags = if terminal { ["--non-interactive"] } else { [] }
+        let result = update_process(
+          executable,
+          home,
+          ["ABCD2345", "--clear", "doi", "--json", ..flags],
+          saved=false,
+          terminal~,
+        )
+        assert_eq(result.exit_code, 3, msg=result.stderr_text())
+        assert_eq(result.stdout_text(), "")
+        assert_true(result.stderr_text().contains("AUTH_REQUIRED"))
+      }
+      assert_false(paths.contains("/api/local/authorize"))
+      assert_eq(@fs.read_text(home + "/reads"), "rr")
+    },
+  )
+}
+
+///|
+async test "item update explains unsafe retained ISBN in single and batch diagnostics without echoing the value" {
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => {
+          conn.send_response(200, "Schema", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Zotero-Schema-Version": "44",
+          })
+          conn.write(
+            b"{\"version\":44,\"itemTypes\":[{\"itemType\":\"book\",\"fields\":[{\"field\":\"title\"},{\"field\":\"ISBN\"}],\"creatorTypes\":[]}]}",
+          )
+        }
+        (Get, path) if path.has_prefix("/api/users/0/items/") => {
+          let key = path[path.length() - 8:].to_owned()
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let row : Json = {
+            "key": key,
+            "version": 7,
+            "library": { "type": "user", "id": 13 },
+            "data": {
+              "itemType": "book",
+              "title": "Old",
+              "ISBN": "9780306406157",
+            },
+          }
+          conn.text.write(row.stringify())
+        }
+        _ => fail("unsafe ISBN requested write or credentials")
+      }
+    },
+    (executable, home, _) => {
+      for flags in [[], ["--dry-run"]] {
+        let single = update_process(
+          executable,
+          home,
+          ["ABCD2345", "--title", "New", "--json", ..flags],
+        )
+        assert_eq(single.exit_code, 2, msg=single.stderr_text())
+        assert_eq(single.stdout_text(), "")
+        let batch = update_process(
+          executable,
+          home,
+          ["ABCD2345", "EFGH2345", "--title", "New", "--json", ..flags],
+        )
+        assert_eq(batch.exit_code, 5, msg=batch.stderr_text())
+        assert_eq(batch.stderr_text(), "")
+        let explanation = "Zotero may reformat a retained ISBN"
+        assert_true(
+          single.stderr_text().contains(explanation),
+          msg=single.stderr_text(),
+        )
+        assert_true(
+          @json.parse(batch.stdout_text())
+          is {
+            "data": [
+              {
+                "error": {
+                  "code": "INVALID_INPUT",
+                  "message": String(first),
+                  ..
+                },
+                ..
+              },
+              {
+                "error": {
+                  "code": "INVALID_INPUT",
+                  "message": String(second),
+                  ..
+                },
+                ..
+              },
+            ],
+            ..
+          } &&
+          first.contains(explanation) &&
+          second == first,
+        )
+        assert_false(single.stderr_text().contains("9780306406157"))
+        assert_false(batch.stdout_text().contains("9780306406157"))
+      }
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}
+
+///|
+async test "item update reports a first request-level permission rejection on stderr only" {
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, path) if path.has_prefix("/api/users/0/items/") ||
+          path.has_prefix("/api/users/13/items/") => {
+          let key = path[path.length() - 8:].to_owned()
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let row : Json = {
+            "key": key,
+            "version": 7,
+            "library": { "type": "user", "id": 13 },
+            "data": { "itemType": "journalArticle", "title": "Old" },
+          }
+          conn.text.write(row.stringify())
+        }
+        (Post, "/api/users/13/items") => {
+          ignore(conn.read_all())
+          conn.send_response(403, "Denied", extra_headers={
+            "Zotero-Server-ID": "A:1",
+          })
+          conn.write(b"RAW-SENTINEL")
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, _) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "EFGH2345", "--title", "New", "--json",
+      ])
+      assert_eq(result.exit_code, 3, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "code": "READ_ONLY", "http_status": 403, .. }, .. },
+      )
+      assert_false(result.stderr_text().contains("RAW-SENTINEL"))
+    },
+  )
+}
+
+///|
+async test "item update reports a redacted item-level 404 with its HTTP code and an independent success" {
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, path) if path.has_prefix("/api/users/0/items/") ||
+          path.has_prefix("/api/users/13/items/") => {
+          let key = path[path.length() - 8:].to_owned()
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let row : Json = {
+            "key": key,
+            "library": { "type": "user", "id": 13 },
+            "version": 7,
+            "data": { "itemType": "journalArticle", "title": "Old" },
+          }
+          conn.text.write(row.stringify())
+        }
+        (Post, "/api/users/13/items") => {
+          ignore(conn.read_all())
+          conn.send_response(200, "Mixed", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "8",
+          })
+          conn.write(
+            b"{\"successful\":{\"1\":{\"key\":\"EFGH2345\",\"version\":8,\"library\":{\"type\":\"user\",\"id\":13},\"data\":{\"itemType\":\"journalArticle\",\"title\":\"New\"}}},\"success\":{\"1\":\"EFGH2345\"},\"failed\":{\"0\":{\"key\":\"ABCD2345\",\"code\":404,\"message\":\"RAW-SENTINEL\"}},\"unchanged\":{}}",
+          )
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, _) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "EFGH2345", "--title", "New", "--json",
+      ])
+      assert_eq(result.exit_code, 5)
+      assert_eq(result.stderr_text(), "")
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": [
+            {
+              "index": 0,
+              "status": "missing",
+              "error": { "code": "ITEM_NOT_FOUND", "http_status": 404, .. },
+              ..
+            },
+            { "index": 1, "status": "updated", .. },
+          ],
+          ..
+        },
+      )
+      assert_false(result.stdout_text().contains("RAW-SENTINEL"))
+    },
+  )
+}
+
+///|
+async test "item update rechecks a mixed batch skip after authorization and keeps original indices and streams" {
+  let authorized = Ref(false)
+  let writes = Ref(0)
+  with_update_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/schema") => update_cli_schema(conn)
+        (Get, path) if path.has_prefix("/api/users/0/items/") ||
+          path.has_prefix("/api/users/13/items/") => {
+          let key = path[path.length() - 8:].to_owned()
+          let changed = key == "ABCD2345" && authorized.val
+          let version = if changed { 8 } else { 7 }
+          let doi = if key == "EFGH2345" {
+            "10/old"
+          } else if changed {
+            "10/concurrent"
+          } else {
+            ""
+          }
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": version.to_string(),
+          })
+          let row : Json = {
+            "key": key,
+            "version": Json::number(version.to_double()),
+            "library": { "type": "user", "id": 13 },
+            "data": { "itemType": "journalArticle", "DOI": doi },
+          }
+          conn.text.write(row.stringify())
+        }
+        (Post, "/api/local/authorize") => {
+          assert_false(authorized.val)
+          authorized.val = true
+          ignore(conn.read_all())
+          conn.send_response(200, "Permission", extra_headers={
+            "Zotero-Server-ID": "A:1",
+          })
+          conn.write(b"{\"key\":\"MixedGrantSentinel\",\"remember\":false}")
+        }
+        (Post, "/api/users/13/items") => {
+          writes.val += 1
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("MixedGrantSentinel"),
+          )
+          assert_eq(@json.parse(conn.text.read_all()), [
+            { "key": "EFGH2345", "version": 7, "DOI": "" },
+          ])
+          conn.send_response(200, "Receipt", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "9",
+          })
+          let reply =
+            #|{"successful":{"0":{"key":"EFGH2345","version":9,"library":{"type":"user","id":13},"data":{"itemType":"journalArticle"}}},"success":{"0":"EFGH2345"},"unchanged":{},"failed":{}}
+          conn.text.write(reply)
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let result = update_process(
+        executable,
+        home,
+        ["ABCD2345", "ABCD2345", "EFGH2345", "--clear", "doi", "--json"],
+        saved=false,
+        terminal=true,
+      )
+      assert_eq(result.exit_code, 5, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": [
+            {
+              "index": 0,
+              "key": "ABCD2345",
+              "status": "conflict",
+              "error": { "code": "VERSION_CONFLICT", .. },
+              ..
+            },
+            {
+              "index": 2,
+              "key": "EFGH2345",
+              "status": "updated",
+              "version": 9,
+              ..
+            },
+          ],
+          ..
+        },
+      )
+      assert_eq(result.stderr_text(), "")
+      assert_false(result.stdout_text().contains("MixedGrantSentinel"))
+      assert_eq(writes.val, 1)
+    },
+  )
+}
+
+///|
+async test "item update human preview shows action and safely escapes terminal controls in field differences" {
+  with_update_process(
+    (req, conn) => {
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.write(
+            b"{\"key\":\"ABCD2345\",\"library\":{\"type\":\"user\",\"id\":13},\"version\":7,\"data\":{\"itemType\":\"journalArticle\",\"title\":\"Old\\u001b[31m\\u202e\"}}",
+          )
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, _) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "--title", "New", "--dry-run",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      let output = result.stdout_text()
+      assert_true(output.contains("ABCD2345"))
+      assert_true(output.contains("update"))
+      assert_false(output.has_prefix("{"))
+      assert_false(output.contains("\u001b"))
+      assert_false(output.contains("\u202e"))
+      assert_true(output.contains("before") && output.contains("after"))
+    },
+  )
+}
+
+///|
+async test "item update --clear doi --dry-run previews before and after without credentials" {
+  with_update_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      assert_eq(req.headers.get("Zotero-API-Key"), None)
+      match req.path {
+        "/api/schema" => update_cli_schema(conn)
+        "/api/users/0/items/ABCD2345" => {
+          conn.send_response(200, "Item", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let raw =
+            #|{"key":"ABCD2345","version":7,"library":{"type":"user","id":13},"data":{"itemType":"journalArticle","title":"Original","DOI":"10/test"}}
+          conn.text.write(raw)
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (executable, home, paths) => {
+      let result = update_process(executable, home, [
+        "ABCD2345", "--clear", "doi", "--dry-run", "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "meta": { "dry_run": true, "library": "personal", .. },
+          "data": {
+            "key": "ABCD2345",
+            "action": "update",
+            "changes": { "DOI": { "before": "10/test", "after": "", .. }, .. },
+            ..
+          },
+          ..
+        },
+      )
+      assert_eq(paths, ["/api/", "/api/schema", "/api/users/0/items/ABCD2345"])
+      assert_false(@fs.readdir(home).contains("reads"))
+    },
+  )
+}

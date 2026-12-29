@@ -543,6 +543,9 @@ pub enum ItemData {
 pub struct ItemKey(String)
 pub fn ItemKey::parse(String) -> Self raise ClientError
 
+type ItemPatch
+pub fn ItemPatch::parse(String) -> Self raise ClientError
+
 pub(all) struct ItemQuery {
   author : String?
   year : String?
@@ -553,6 +556,58 @@ pub(all) struct ItemQuery {
   include_children : Bool
 }
 pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
+
+pub enum ItemUpdateCheck {
+  NotChecked
+  Current(ObjectVersion, Bool, Bool)
+  Absent
+  CheckFailed(Failure)
+}
+
+pub struct ItemUpdateEntry {
+  index : Int32
+  key : ItemKey
+  changes : @json.Json
+  failure : Failure?
+}
+
+type ItemUpdateOperation
+pub fn ItemUpdateOperation::report(Self) -> ItemUpdateReport
+pub async fn ItemUpdateOperation::submit(Self, grant? : Authorization, authorize? : async () -> Authorization) -> ItemUpdateReport
+
+pub enum ItemUpdateOutcome {
+  Updated(ObjectVersion)
+  Unchanged
+  Missing(Failure)
+  Conflict(Failure)
+  Rejected(Failure)
+  NotAttempted
+  Unknown(Failure)
+}
+
+pub struct ItemUpdatePreview {
+  entries : ReadOnlyArray[ItemUpdateEntry]
+  server_id : ServerId
+  library : LibraryId
+  // private fields
+}
+pub fn ItemUpdatePreview::operation(Self) -> ItemUpdateOperation
+
+pub struct ItemUpdateReport {
+  server_id : ServerId
+  library : LibraryId
+  dispatched : Bool
+  has_batch_results : Bool
+  entries : ReadOnlyArray[ItemUpdateResult]
+}
+
+pub struct ItemUpdateResult {
+  index : Int32
+  key : ItemKey
+  original_version : ObjectVersion?
+  outcome : ItemUpdateOutcome
+  check : ItemUpdateCheck
+}
 
 type Items
 pub async fn Items::children(Self, ItemKey, start? : Int32, limit? : Int32, all? : Bool, sort? : String, direction? : String, since? : Int64) -> Page[Item]
@@ -567,6 +622,8 @@ pub async fn Items::get_many(Self, Array[String]) -> LookupReport
 pub async fn Items::list(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> Page[Item]
 pub async fn Items::list_if_modified(Self, Page[Item], start? : Int32, limit? : Int32, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> ConditionalRead[Page[Item]]
 pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
+pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePreview
+pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch) -> ItemUpdatePreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 
 type Library

@@ -142,7 +142,7 @@ fn valid_note_args() -> Bool {
 
 ///|
 #borrow(path)
-extern "c" fn read_note_file(path : Bytes) -> Bytes = "zotctl_read_note"
+extern "c" fn read_regular_file(path : Bytes) -> Bytes = "zotctl_read_note"
 
 ///|
 async fn note_source(options : @clap.ArgMatches) -> (String?, String?, String?) {
@@ -172,7 +172,7 @@ async fn read_note_body(
   } else {
     let bytes = try {
       if file is Some(path) {
-        let packet = read_note_file(@utf8.encode(path))
+        let packet = read_regular_file(@utf8.encode(path))
         guard !packet.is_empty() else { fail("not a readable regular file") }
         packet[1:].to_owned()
       } else {

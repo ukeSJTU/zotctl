@@ -1,0 +1,478 @@
+///|
+fn item_update_command() -> @clap.Command {
+  local_options(
+    @clap.Command::new("update").about(
+      "Strictly update existing bibliographic items in the selected library. Use --dry-run to preview without authorizing. Do not retry a WRITE_UNKNOWN blindly.",
+    ),
+  )
+  .arg(@clap.Arg::new("key").index(1).num_args(@clap.ValueRange::at_least(1)))
+  .arg(
+    @clap.Arg::new("stdin")
+    .long("stdin")
+    .action(SetTrue)
+    .help("Read one structured --refs document instead of keys"),
+  )
+  .arg(@clap.Arg::new("library").long("library").value_name("TARGET"))
+  .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
+  .arg(@clap.Arg::new("title").long("title"))
+  .arg(@clap.Arg::new("date").long("date"))
+  .arg(@clap.Arg::new("doi").long("doi"))
+  .arg(@clap.Arg::new("url").long("url"))
+  .arg(@clap.Arg::new("abstract").long("abstract"))
+  .arg(
+    @clap.Arg::new("set").long("set").action(Append).value_name("FIELD=VALUE"),
+  )
+  .arg(@clap.Arg::new("clear").long("clear").action(Append).value_name("FIELD"))
+  .arg(
+    @clap.Arg::new("file")
+    .long("file")
+    .value_name("PATH")
+    .help("Read a regular UTF-8 JSON field object; null clears a field"),
+  )
+}
+
+///|
+async fn run_item_update(options : @clap.ArgMatches) -> Unit {
+  let json = options.get_flag("json")
+  guard valid_note_args() else {
+    return report(json, "INVALID_INPUT", "Options must be valid UTF-8", 2)
+  }
+  let positional = options.get_many("key").unwrap_or([])
+  let use_stdin = options.get_flag("stdin")
+  guard positional.is_empty() == use_stdin else {
+    return report(
+      json, "INVALID_INPUT", "Specify item keys or --stdin, but not both", 2,
+    )
+  }
+  let (input, source) = if use_stdin {
+    read_item_update_refs(json)
+  } else {
+    (positional, None)
+  }
+  let keys = input.map(@sdk.ItemKey::parse) catch {
+    _ => return report(json, "INVALID_INPUT", "Invalid item key", 2)
+  }
+  let patch = read_item_update_patch(options, json)
+  let settings = request_item_settings(options)
+  let client = request_client(settings)
+  let (items, library) = item_target(settings, client~)
+  if source is Some(source) {
+    guard source.library == library else {
+      return report(
+        json, "LIBRARY_MISMATCH", "Selection belongs to a different library", 2,
+      )
+    }
+    let info = client.server_info() catch {
+      @sdk.ClientError(f) => return report_failure(json, f, library~)
+      e => raise e
+    }
+    guard info.server_id.0 == source.server_id else {
+      return report(
+        json, "INSTANCE_CHANGED", "Selection belongs to a different instance", 4,
+      )
+    }
+  }
+  if keys.is_empty() {
+    let meta : Map[String, Json] = {
+      "schema_version": 1,
+      "library": library,
+      "dry_run": Json::boolean(options.get_flag("dry-run")),
+    }
+    if source is Some(source) {
+      meta["server_id"] = Json::string(source.server_id)
+    }
+    return print_item_update_rows([], true, json, Json::object(meta))
+  }
+  let plan = items.preview_update_many(keys, patch) catch {
+    @sdk.ClientError(f) => return report_update_failure(json, f, library)
+    e => raise e
+  }
+  let batch = use_stdin || keys.length() != 1
+  if options.get_flag("dry-run") {
+    return print_item_update_preview(plan, batch, json, library)
+  }
+  submit_item_update(client, plan, options, batch, library)
+}
+
+///|
+async fn read_item_update_patch(
+  options : @clap.ArgMatches,
+  json : Bool,
+) -> @sdk.ItemPatch {
+  let clears = options.get_many("clear").unwrap_or([])
+  let sets = options.get_many("set").unwrap_or([])
+  let fields : Map[String, Json] = Map([])
+  for
+    (option, field) in [
+      ("title", "title"),
+      ("date", "date"),
+      ("doi", "DOI"),
+      ("url", "url"),
+      ("abstract", "abstractNote"),
+    ] {
+    if options.get_one(option) is Some(value) {
+      fields[field] = Json::string(value)
+    }
+  }
+  let text = if options.get_one("file") is Some(path) {
+    guard clears.is_empty() && sets.is_empty() && fields.is_empty() else {
+      return report(
+        json, "INVALID_INPUT", "--file cannot be combined with update fields", 2,
+      )
+    }
+    let packet = read_regular_file(@utf8.encode(path))
+    guard !packet.is_empty() else {
+      return report(json, "IO_ERROR", "Cannot read a regular update file", 1)
+    }
+    @utf8.decode(packet[1:]) catch {
+      _ => return report(json, "INVALID_INPUT", "Invalid UTF-8 update file", 2)
+    }
+  } else {
+    for assignment in sets {
+      guard assignment[:].split_once("=") is Some((name, value)) else {
+        return report(json, "INVALID_INPUT", "Expected --set FIELD=VALUE", 2)
+      }
+      let field = if name == "doi" { "DOI" } else { name.to_owned() }
+      guard !fields.contains(field) else {
+        return report(json, "INVALID_INPUT", "Repeated update field", 2)
+      }
+      fields[field] = Json::string(value.to_owned())
+    }
+    for name in clears {
+      let field = if name == "doi" { "DOI" } else { name }
+      guard !fields.contains(field) else {
+        return report(json, "INVALID_INPUT", "Repeated update field", 2)
+      }
+      fields[field] = null
+    }
+    Json::object(fields).stringify()
+  }
+  @sdk.ItemPatch::parse(text) catch {
+    @sdk.ClientError(f) => return report_failure(json, f)
+  }
+}
+
+///|
+async fn read_item_update_refs(
+  json : Bool,
+) -> (Array[String], SelectionSource?) {
+  let bytes = @stdio.stdin.read_all() catch {
+    _ => return report(json, "IO_ERROR", "Could not read item selection", 1)
+  }
+  if bytes.is_empty() {
+    return ([], None)
+  }
+  let value = @json.parse(
+    @utf8.decode(bytes),
+    preserve_number_repr=true,
+    reject_duplicate_keys=true,
+  ) catch {
+    _ =>
+      return report(
+        json, "INVALID_INPUT", "Expected a UTF-8 --refs selection", 2,
+      )
+  }
+  guard value
+    is {
+      "data": Array(rows),
+      "meta": {
+        "schema_version": Number(_, ..) as version,
+        "server_id": String(server_id),
+        "library": String(target),
+        ..
+      },
+      ..
+    } &&
+    version.stringify() == "1" &&
+    !server_id.trim().is_empty() else {
+    return report(json, "INVALID_INPUT", "Invalid --refs selection metadata", 2)
+  }
+  let group = parse_group_target(target) catch {
+    _ =>
+      return report(
+        json, "INVALID_INPUT", "Invalid --refs selection library", 2,
+      )
+  }
+  let library = group.map(format_group_target).unwrap_or("personal")
+  let keys = []
+  for row in rows {
+    guard row is String(key) else {
+      return report(json, "INVALID_INPUT", "Invalid --refs selection key", 2)
+    }
+    keys.push(key)
+  }
+  (keys, Some({ server_id, library, }))
+}
+
+///|
+priv suberror ItemUpdateAuthorizationRequired
+
+///|
+async fn submit_item_update(
+  client : @sdk.Client,
+  plan : @sdk.ItemUpdatePreview,
+  options : @clap.ArgMatches,
+  batch : Bool,
+  library : String,
+) -> Unit {
+  let json = options.get_flag("json")
+  let op = plan.operation()
+  let mut storage = None
+  let result = op.submit(authorize=() => {
+    guard write_authorization(client, options) is Some((grant, state)) else {
+      raise ItemUpdateAuthorizationRequired
+    }
+    storage = Some(state)
+    grant
+  }) catch {
+    ItemUpdateAuthorizationRequired => {
+      let snapshot = op.report()
+      if batch && snapshot.has_batch_results {
+        ignore(
+          print_item_update_result(snapshot, batch, json, library, storage),
+        )
+        return report(
+          json, "AUTH_REQUIRED", "Write authorization required for remaining batches",
+          5,
+        )
+      }
+      return report(json, "AUTH_REQUIRED", "Write authorization required", 3)
+    }
+    @sdk.ClientError(f) => {
+      let snapshot = op.report()
+      if snapshot.has_batch_results &&
+        (batch || snapshot.entries[0].outcome is Unknown(_)) {
+        ignore(
+          print_item_update_result(snapshot, batch, json, library, storage),
+        )
+        let (code, message, _) = failure_label(f)
+        return report(json, code, message, 5, status?=f.http_status)
+      }
+      return report_update_failure(json, f, library)
+    }
+    e => raise e
+  }
+  if print_item_update_result(result, batch, json, library, storage) {
+    @env.exit(5)
+  }
+}
+
+///|
+async fn print_item_update_result(
+  result : @sdk.ItemUpdateReport,
+  batch : Bool,
+  json : Bool,
+  library : String,
+  storage : String?,
+) -> Bool {
+  let meta : Map[String, Json] = {
+    "schema_version": 1,
+    "server_id": result.server_id.0,
+    "library": library,
+  }
+  if storage is Some(state) {
+    meta["storage"] = Json::string(state)
+  }
+  let rows = []
+  let mut failed = false
+  for entry in result.entries {
+    let row : Map[String, Json] = {
+      "index": Json::number(entry.index.to_double()),
+      "key": Json::string(entry.key.0),
+      "original_version": entry.original_version
+      .map(note_version_json)
+      .unwrap_or(null),
+    }
+    let (status, failure) = match entry.outcome {
+      Updated(version) => {
+        row["version"] = note_version_json(version)
+        ("updated", None)
+      }
+      Unchanged => ("unchanged", None)
+      Missing(f) => ("missing", Some(f))
+      Conflict(f) => ("conflict", Some(f))
+      Rejected(f) => ("rejected", Some(f))
+      Unknown(f) => ("unknown", Some(f))
+      NotAttempted => ("not_attempted", None)
+    }
+    row["status"] = Json::string(status)
+    if entry.check is Current(version, matches, retained) {
+      row["check"] = {
+        "version": note_version_json(version),
+        "matches_intent": Json::boolean(matches),
+        "matches_retained": Json::boolean(retained),
+      }
+    } else if entry.check is Absent {
+      row["check"] = { "status": "missing" }
+    } else if entry.check is CheckFailed(f) {
+      row["check"] = { "status": "failed", "error": update_error_json(f) }
+    }
+    if failure is Some(f) {
+      let unknown = entry.outcome is Unknown(_)
+      row["error"] = update_error_json(f, unknown~)
+      if !batch {
+        if unknown || entry.outcome is Conflict(_) {
+          let (code, message, exit) = if unknown {
+            ("WRITE_UNKNOWN", "Write unknown; do not retry blindly", 5)
+          } else {
+            failure_label(f)
+          }
+          row["server_id"] = Json::string(result.server_id.0)
+          row["library"] = Json::string(library)
+          return report(
+            json,
+            code,
+            message,
+            exit,
+            status?=f.http_status,
+            details=row,
+            storage?,
+          )
+        }
+        return report_update_failure(json, f, library)
+      }
+    }
+    if !(entry.outcome is (Updated(_) | Unchanged)) {
+      failed = true
+    }
+    rows.push(Json::object(row))
+  }
+  print_item_update_rows(rows, batch, json, Json::object(meta))
+  failed
+}
+
+///|
+async fn[T] report_update_failure(
+  json : Bool,
+  f : @sdk.Failure,
+  library : String,
+) -> T {
+  if unsafe_item_update_message(f) is Some(message) {
+    return report(json, "INVALID_INPUT", message, 2)
+  }
+  report_failure(json, f, library~)
+}
+
+///|
+fn unsafe_item_update_message(f : @sdk.Failure) -> String? {
+  match f.operation {
+    "items.update.unsafe_extra" =>
+      Some(
+        "Cannot safely update this item: nonempty Extra could change other fields",
+      )
+    "items.update.unsafe_isbn" =>
+      Some("Zotero may reformat a retained ISBN; update blocked")
+    _ => None
+  }
+}
+
+///|
+fn update_error_json(f : @sdk.Failure, unknown~ : Bool = false) -> Json {
+  let (code, message, _) = failure_label(f)
+  let fields : Map[String, Json] = if unknown {
+    {
+      "code": "WRITE_UNKNOWN",
+      "message": "Write unknown; do not retry blindly",
+      "reason": Json::string(code),
+    }
+  } else {
+    {
+      "code": Json::string(code),
+      "message": Json::string(unsafe_item_update_message(f).unwrap_or(message)),
+    }
+  }
+  if f.http_status is Some(status) {
+    fields["http_status"] = Json::number(status.to_double())
+  }
+  Json::object(fields)
+}
+
+///|
+async fn print_item_update_preview(
+  plan : @sdk.ItemUpdatePreview,
+  batch : Bool,
+  json : Bool,
+  library : String,
+) -> Unit {
+  if !batch && plan.entries[0].failure is Some(f) {
+    return report_update_failure(json, f, library)
+  }
+  let rows = plan.entries
+    .iter()
+    .map(entry => {
+      let action = match entry.changes {
+        Object(changes) if !changes.is_empty() => "update"
+        _ if entry.failure is Some(_) => "skip"
+        _ => "unchanged"
+      }
+      let row : Map[String, Json] = {
+        "index": Json::number(entry.index.to_double()),
+        "key": Json::string(entry.key.0),
+        "action": Json::string(action),
+        "status": Json::string(
+          if entry.failure is Some(_) {
+            "failed"
+          } else {
+            action
+          },
+        ),
+        "changes": entry.changes,
+      }
+      if entry.failure is Some(f) {
+        row["error"] = update_error_json(f)
+      } else if action == "unchanged" {
+        row["reason"] = Json::string("Already satisfies the requested fields")
+      }
+      Json::object(row)
+    })
+    .to_array()
+  print_item_update_rows(rows, batch, json, {
+    "schema_version": 1,
+    "dry_run": true,
+    "server_id": plan.server_id.0,
+    "library": library,
+  })
+  if plan.entries.iter().any(entry => entry.failure is Some(_)) {
+    @env.exit(5)
+  }
+}
+
+///|
+async fn print_item_update_rows(
+  rows : Array[Json],
+  batch : Bool,
+  json : Bool,
+  meta : Json,
+) -> Unit {
+  if json {
+    let doc : Json = {
+      "data": if batch {
+        Json::array(rows)
+      } else {
+        rows[0]
+      },
+      "meta": meta,
+    }
+    @stdio.stdout.text.write(terminal_json(doc, escape_bidi=true) + "\n")
+  } else {
+    for row in rows {
+      guard row
+        is { "index": index, "key": String(key), "status": String(status), .. } else {
+        continue
+      }
+      let details = match row {
+        { "changes": Object(changes), .. } if !changes.is_empty() =>
+          ": " + terminal_json(Json::object(changes), escape_bidi=true)
+        {
+          "error": { "code": String(code), "message": String(message), .. },
+          ..
+        } => ": \{code}: \{message}"
+        { "reason": String(reason), .. } => ": " + reason
+        { "version": version, .. } => ": version " + version.stringify()
+        _ => ""
+      }
+      let prefix = if batch { index.stringify() + " " } else { "" }
+      @stdio.stdout.text.write("\{prefix}\{key} \{status}\{details}\n")
+    }
+  }
+}

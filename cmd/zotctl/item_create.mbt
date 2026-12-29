@@ -1,5 +1,5 @@
 ///|
-fn parsing_item_create(args : Array[String]) -> Bool {
+fn parsing_item_action(args : Array[String], action : String) -> Bool {
   let mut skip = false
   let mut item = false
   for arg in args[1:] {
@@ -18,7 +18,7 @@ fn parsing_item_create(args : Array[String]) -> Bool {
       continue
     }
     if item {
-      return arg == "create"
+      return arg == action
     }
     if arg != "item" {
       return false
