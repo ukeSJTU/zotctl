@@ -1,1 +1,21 @@
+import {
+  "ukeSJTU/zotctl/internal/credential",
+  "moonbitlang/core/env",
+  "moonbitlang/core/random",
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/string",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+}
+
+import {
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/debug",
+} for "test"
+
 supported_targets = "+native"
+
+options(
+  "allow-experimental-packages": true,
+)

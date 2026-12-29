@@ -1,0 +1,1317 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(
+  args : Array[String],
+  env_library? : String,
+  config_text? : String,
+  stdin~ : @process.ProcessInput = Empty,
+) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-home-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if env_library is Some(value) {
+    env["ZOTCTL_LIBRARY"] = value
+  }
+  let flags = if config_text is Some(text) {
+    let path = home + "/settings.toml"
+    @fs.write_text(path, text)
+    ["--config", path]
+  } else {
+    []
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    [..args, ..flags],
+    accepted_exit_code=_ => true,
+    inherit_env=false,
+    extra_env=env,
+  ).run(stdin~, stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+async fn run_items_cli(
+  args : Array[String],
+  failure~ : Int32 = 0,
+  list~ : Bool = false,
+  ancestor_status~ : Int32 = 404,
+  missing~ : Bool = false,
+  changed~ : Bool = false,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(
+          req.headers.get("Authorization") is None &&
+          req.headers.get("Zotero-API-Key") is None,
+        )
+        if req.path != "/api/" {
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+        }
+        if req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else if !list && req.path.contains("items/") {
+          conn.send_response(ancestor_status, "Test")
+        } else {
+          let first = req.path.contains("start=0")
+          if !first && failure > 0 {
+            conn.send_response(failure, "Test")
+            if failure != 304 {
+              conn.write(b"SENSITIVE")
+            }
+          } else {
+            let headers = service_headers()
+            headers["Total-Results"] = "4"
+            headers["Last-Modified-Version"] = if changed && !first {
+              "10"
+            } else {
+              "9"
+            }
+            conn.send_response(200, "OK", extra_headers=headers)
+            let note : Json = {
+              "key": "NATE2222",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "note",
+                "parentItem": if missing {
+                  "ZZZZ2222"
+                } else {
+                  "ABCD2345"
+                },
+              },
+            }
+            let file : Json = {
+              "key": "FILE2222",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": { "itemType": "attachment", "title": "Document.pdf" },
+            }
+            let a : Json = {
+              "key": "ABCD2345",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "book",
+                "date": "May 2024",
+                "title": "A\nB\u001b[0m",
+                "creators": [{ "creatorType": "author", "name": "Smith\tLab" }],
+              },
+            }
+            let b : Json = {
+              "key": "EFGH5678",
+              "version": 1,
+              "library": { "type": "user", "id": 0 },
+              "data": {
+                "itemType": "book",
+                "date": "2024",
+                "title": "Second",
+                "creators": [{ "creatorType": "author", "lastName": "Smith" }],
+                "DOI": "10.1/second",
+              },
+            }
+            let body : Json = if req.path.contains("start=9&") {
+              []
+            } else if list && req.path.contains("limit=1&") {
+              [a]
+            } else if first {
+              if req.path.contains("/top?") {
+                [a, file]
+              } else {
+                [note, file]
+              }
+            } else {
+              [b, a]
+            }
+            conn.text.write(body.stringify())
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          ..if list {
+            ["item", "list"]
+          } else {
+            ["search"]
+          },
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+          ..args,
+        ],
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "search JSON contains final page and sources" {
+  let (r, paths) = run_items_cli([
+    "C++", "--author", "Smith", "--year", "2024", "--limit", "1", "--json",
+  ])
+  assert_eq(r.stderr_text(), "")
+  assert_eq(r.exit_code, 0)
+  assert_eq(paths.length(), 3)
+  assert_true(paths[1].contains("q=C%2B%2B"))
+  assert_true(r.stdout_text().has_suffix("\n"))
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        { "key": "ABCD2345", "data": { "title": "A\nB\u001b[0m", .. }, .. },
+      ],
+      "meta": {
+        "total": 2,
+        "start": 0,
+        "limit": 1,
+        "next_start": 1,
+        "server_id": "fixture-01",
+        "library": "personal",
+        "schema_version": 1,
+        "library_version": 9,
+        "sources": { "ABCD2345": ["NATE2222", "ABCD2345"], .. },
+        "warnings": [],
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "all matches and explicit offsets, with changes" {
+  let (all, paths) = run_items_cli(
+    [
+      "topic", "--all", "--fulltext", "--include-children", "--sort", "title", "--direction",
+      "desc", "--json",
+    ],
+    changed=true,
+  )
+  assert_eq(all.exit_code, 0)
+  assert_eq(paths.length(), 3)
+  assert_true(
+    paths[1].contains("qmode=everything") &&
+    paths[1].contains("sort=title") &&
+    paths[1].contains("direction=desc"),
+  )
+  assert_true(
+    @json.parse(all.stdout_text())
+    is {
+      "meta": {
+        "total": 4,
+        "start": 0,
+        "limit": Null,
+        "next_start": Null,
+        "library_version": 10,
+        "warnings": ["LIBRARY_CHANGED"],
+        ..
+      },
+      ..
+    },
+  )
+  let (second, _) = run_items_cli(["--start", "1", "--limit", "1", "--json"])
+  assert_true(
+    @json.parse(second.stdout_text())
+    is {
+      "data": [{ "key": "EFGH5678", .. }],
+      "meta": { "start": 1, "total": 2, "next_start": Null, .. },
+      ..
+    },
+  )
+  let (empty, _) = run_items_cli(["--year", "1999", "--json"])
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is { "data": [], "meta": { "total": 0, "server_id": "fixture-01", .. }, .. },
+  )
+}
+
+///|
+fn check_error(
+  result : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+  status : Int32?,
+) -> Unit raise {
+  assert_eq(result.exit_code, exit)
+  assert_eq(result.stdout_text(), "")
+  let err = result.stderr_text()
+  assert_true(err.has_suffix("\n") && !err.contains("SENSITIVE"))
+  let doc = @json.parse(err)
+  guard doc
+    is { "error": Object(fields), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(err)
+  }
+  assert_true(
+    fields.get("message") is Some(String(message)) && !message.is_empty(),
+  )
+  assert_eq(fields.get("code"), Some(Json::string(code)))
+  assert_eq(
+    fields.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+}
+
+///|
+async test "bad search arguments do not contact Zotero" {
+  for
+    args in [
+      ["--year", "202X"],
+      ["--start", "-1"],
+      ["--start", "-1", "--limit", "-2"],
+      ["--limit", "0"],
+      ["--limit", "bad"],
+      ["--limit", "-3"],
+      ["--author", " "],
+      ["--all", "--limit", "1"],
+      ["--all", "--start", "0"],
+    ] {
+    let (r, paths) = run_items_cli(["SENSITIVE", "--verbose", "--json", ..args])
+    assert_eq(paths, [])
+    check_error(r, "INVALID_INPUT", 2, None)
+  }
+}
+
+///|
+async test "no partial output for failed scans or ancestor lookups" {
+  let args = ["SENSITIVE", "--json", "--verbose"]
+  for
+    (status, code) in [
+      (404, "HTTP_ERROR"),
+      (304, "INVALID_RESPONSE"),
+      (412, "INSTANCE_CHANGED"),
+    ] {
+    let (r, paths) = run_items_cli(args, failure=status)
+    assert_eq(paths.length(), 3)
+    check_error(r, code, if status == 412 { 4 } else { 1 }, Some(status))
+  }
+  let (missing, _) = run_items_cli(args, missing=true)
+  check_error(missing, "ITEM_NOT_FOUND", 1, Some(404))
+  assert_true(
+    @json.parse(missing.stderr_text())
+    is {
+      "error": {
+        "details": { "library": "personal", "key": "ZZZZ2222", .. },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "table shows bibliography fields without terminal control injection" {
+  let (r, _) = run_items_cli(["--all"], changed=true)
+  assert_eq(r.exit_code, 0)
+  assert_true(r.stderr_text().contains("LIBRARY_CHANGED"))
+  let output = r.stdout_text()
+  for
+    part in [
+      "personal", "ABCD2345", "A B [0m", "Smith Lab", "2024", "(missing)", "EFGH5678",
+      "10.1/second",
+    ] {
+    assert_true(output.contains(part))
+  }
+  assert_false(output.contains("\u001b") || output.contains("\t"))
+}
+
+///|
+async test "child rows show titles or explicit missing fields" {
+  let (r, _) = run_items_cli(["--include-children"])
+  assert_eq(r.exit_code, 0)
+  let out = r.stdout_text()
+  assert_true(out.contains("Document.pdf"))
+  assert_false(out.contains("attachment") || out.contains("note"))
+}
+
+///|
+async test "ancestor failures retain HTTP stage and never leak partial results" {
+  for
+    (status, code, exit) in [
+      (304, "INVALID_RESPONSE", 1),
+      (412, "INSTANCE_CHANGED", 4),
+    ] {
+    let (r, paths) = run_items_cli(
+      ["--json", "--verbose"],
+      missing=true,
+      ancestor_status=status,
+    )
+    check_error(r, code, exit, Some(status))
+    assert_eq(paths.last(), Some("/api/users/0/items/ZZZZ2222"))
+  }
+}
+
+///|
+async test "end of options preserves positional usage errors" {
+  let (r, paths) = run_items_cli(["--json", "--", "--limit", "-2"])
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_text(), "")
+  assert_true(r.stderr_text().contains("Usage:"))
+  assert_true(paths.is_empty())
+}
+
+///|
+async test "Z023 top list returns raw protocol metadata and mixed types" {
+  let (r, paths) = run_items_cli(
+    [
+      "--top", "--keyword", "C++", "--since", "4294967296", "--json", "--sort", "title",
+      "--direction", "desc", "--limit", "3",
+    ],
+    list=true,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_eq(paths.length(), 2)
+  for
+    field in [
+      "items/top?", "start=0", "limit=3", "q=C%2B%2B", "sort=title", "direction=desc",
+      "since=4294967296",
+    ] {
+    assert_true(paths[1].contains(field))
+  }
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [{ "key": "ABCD2345", .. }, { "key": "FILE2222", .. }],
+      "meta": {
+        "total": 4,
+        "start": 0,
+        "limit": 3,
+        "next_start": 2,
+        "library": "personal",
+        "library_version": 9,
+        "server_id": "fixture-01",
+        "sources": Object(s),
+        "warnings": [],
+        ..
+      },
+      ..
+    } &&
+    s.is_empty(),
+  )
+}
+
+///|
+async test "Z017 list table shows item type and version, warns only on stderr" {
+  let (r, _) = run_items_cli(["--all"], list=true, changed=true)
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "LIBRARY_CHANGED\n")
+  let out = r.stdout_text()
+  for
+    field in [
+      "personal", "NATE2222", "Type", "Version", "attachment", "(missing)", "Document.pdf",
+      "A B",
+    ] {
+    assert_true(out.contains(field))
+  }
+  assert_false(out.contains("\u001b") || out.contains("LIBRARY_CHANGED"))
+}
+
+///|
+async test "Z017 list rejects invalid flags before discovery" {
+  for
+    args in [
+      ["--since", "-1"],
+      ["--since", "9223372036854775808"],
+      ["--all", "--limit", "20"],
+      ["--sort", "bad"],
+      ["--start", "-1"],
+      ["--limit", "0"],
+    ] {
+    let (r, paths) = run_items_cli(["--json", ..args], list=true)
+    check_error(r, "INVALID_INPUT", 2, None)
+    assert_true(paths.is_empty())
+  }
+}
+
+///|
+async test "Z017 list all exposes change metadata but never partial output on failure" {
+  let (ok, _) = run_items_cli(["--all", "--json"], list=true, changed=true)
+  assert_eq(ok.stderr_text(), "")
+  assert_true(
+    @json.parse(ok.stdout_text())
+    is {
+      "meta": { "total": 4, "limit": Null, "warnings": ["LIBRARY_CHANGED"], .. },
+      ..
+    },
+  )
+  for
+    (failure, code, exit) in [
+      (304, "INVALID_RESPONSE", 1),
+      (404, "HTTP_ERROR", 1),
+      (412, "INSTANCE_CHANGED", 4),
+    ] {
+    let (r, _) = run_items_cli(
+      ["--json", "--all", "--keyword", "SECRET_QUERY", "--verbose"],
+      list=true,
+      failure~,
+    )
+    check_error(r, code, exit, Some(failure))
+    assert_false(r.stderr_text().contains("SECRET_QUERY"))
+  }
+}
+
+///|
+async test "Z017 item list beyond last page returns JSON empty array" {
+  let (r, _) = run_items_cli(["--start", "9", "--json"], list=true)
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [],
+      "meta": { "total": 4, "start": 9, "next_start": Null, .. },
+      ..
+    },
+  )
+}
+
+///|
+async test "selections follow the final page and preserve empty identity" {
+  let (r, _) = run_items_cli(["--keys", "--start", "1", "--limit", "1"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stdout_text(), "EFGH5678\n")
+  let (all, _) = run_items_cli(["--refs", "--all"], changed=true)
+  assert_eq(all.stderr_text(), "LIBRARY_CHANGED\n")
+  assert_true(
+    @json.parse(all.stdout_text())
+    is {
+      "data": ["ABCD2345", "EFGH5678"],
+      "meta": {
+        "schema_version": 1,
+        "server_id": "fixture-01",
+        "library": "personal",
+        ..
+      },
+      ..
+    },
+  )
+  let (empty, _) = run_items_cli(["--refs", "--year", "1999"])
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is { "data": [], "meta": { "server_id": "fixture-01", .. }, .. },
+  )
+  let (list, _) = run_items_cli(["--keys"], list=true)
+  assert_eq(list.stdout_text(), "NATE2222\nFILE2222\n")
+}
+
+///|
+async test "conflicting selection formats are usage errors" {
+  for args in [["--keys", "--refs"], ["--json", "--refs"], ["--keys", "--json"]] {
+    let (r, paths) = run_items_cli(args)
+    assert_true(
+      paths.is_empty() && r.exit_code == 2 && r.stderr_text().contains("Usage:"),
+    )
+  }
+}
+
+///|
+async test "empty keys and failed scans emit zero bytes" {
+  let (empty, _) = run_items_cli(["--year", "1999", "--keys"])
+  assert_eq(empty.stdout_text(), "")
+  assert_eq(empty.exit_code, 0)
+  let (failed, _) = run_items_cli(["--refs"], failure=412)
+  assert_eq(failed.stdout_text(), "")
+  assert_eq(failed.exit_code, 4)
+}
+
+///|
+async test "configured limits apply to search and list but not all" {
+  let dir = @fs.tmpdir(prefix="zotctl-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/settings"
+  @fs.write_text(path, "library='group:3'\nlimit=1")
+  for list in [false, true] {
+    let args = ["--config", path, "--library", "personal"]
+    let (r, paths) = run_items_cli([..args, "--json"], list~)
+    assert_eq(r.stderr_text(), "")
+    assert_true(
+      @json.parse(r.stdout_text()) is { "meta": { "limit": 1, .. }, .. },
+    )
+    if list {
+      assert_true(paths.get(1) is Some(p) && p.contains("limit=1&"))
+    }
+    let (all, _) = run_items_cli([..args, "--all", "--json"], list~)
+    assert_eq(all.stderr_text(), "")
+    assert_true(
+      @json.parse(all.stdout_text()) is { "meta": { "limit": Null, .. }, .. },
+    )
+    let (over, _) = run_items_cli([..args, "--limit", "2", "--json"], list~)
+    assert_eq(over.stderr_text(), "")
+    assert_true(
+      @json.parse(over.stdout_text()) is { "meta": { "limit": 2, .. }, .. },
+    )
+  }
+  let (r, _) = run_items_cli([
+    "--config", path, "--library", "personal", "--keys",
+  ])
+  assert_eq(r.stdout_text().trim().split("\n").count(), 1)
+}
+
+///|
+async test "quiet suppresses only warnings; verbose reports completion after warnings" {
+  let (quiet, _) = run_items_cli(["--all", "--quiet", "--keys"], changed=true)
+  assert_eq(quiet.exit_code, 0)
+  assert_eq(quiet.stderr_text(), "")
+  let (verbose, _) = run_items_cli(
+    ["--all", "--verbose", "--keys"],
+    changed=true,
+  )
+  assert_eq(verbose.stdout_text(), quiet.stdout_text())
+  assert_eq(verbose.stderr_text(), "LIBRARY_CHANGED\nsearch: ok\n")
+  let (json, _) = run_items_cli(
+    ["--all", "--quiet", "--json"],
+    changed=true,
+    list=true,
+  )
+  assert_true(
+    @json.parse(json.stdout_text())
+    is { "meta": { "warnings": ["LIBRARY_CHANGED"], .. }, .. },
+  )
+}
+
+///|
+async test "display switches after the terminator remain literal search terms" {
+  let (r, paths) = run_items_cli(["--", "--verbose"])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_text(), "")
+  assert_true(paths.get(1) is Some(p) && p.contains("q=--verbose"))
+  let (refs, _) = run_items_cli(["--refs", "--verbose"], list=true)
+  assert_eq(refs.stderr_text(), "item list: ok\n")
+  assert_true(@json.parse(refs.stdout_text()) is { "data": Array(_), .. })
+}
+
+///|
+struct SearchReply {
+  status : Int32
+  total : Int32
+  version : String
+  body : String
+}
+
+///|
+fn search_reply(
+  body : String,
+  total~ : Int32 = 1,
+  version~ : String = "9007199254740995",
+  status~ : Int32 = 200,
+) -> SearchReply {
+  { status, total, version, body, }
+}
+
+///|
+async fn search_requests(
+  args : Array[String],
+  replies : Array[SearchReply],
+  env_library? : String,
+  config_text? : String,
+  command~ : Array[String] = ["search"],
+  stdin~ : @process.ProcessInput = Empty,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-None-Match", "If-Match", "If-Range",
+            "If-Modified-Since", "If-Unmodified-Since",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else {
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          if replies.get(paths.length() - 2) is Some(reply) {
+            let headers = service_headers()
+            headers["Total-Results"] = reply.total.to_string()
+            headers["Last-Modified-Version"] = reply.version
+            headers["Link"] = "</api/unexpected>; rel=\"next\""
+            conn.send_response(reply.status, "Fixture", extra_headers=headers)
+            conn.text.write(reply.body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let url = "http://\{server.local_addr()}/api/"
+    result = Some(
+      cli(
+        [..command, "--base-url", url, ..args],
+        env_library?,
+        config_text?,
+        stdin~,
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+fn search_item(id : String, key : String, data : String) -> String {
+  let kind = if id == "0" { "user" } else { "group" }
+  let item =
+    $|{"key":"\{key}","version":9007199254740993,"library":{"type":"\{kind}","id":\{id}},"data":{\{data}},"future":9007199254740997}
+  item
+}
+
+///|
+async test "search selects CLI then environment then file then personal" {
+  for
+    (id, route, flags, env_library, config_text) in [
+      ("0", "users/0", [], None, None),
+      ("7", "groups/7", [], None, Some("library='group:0007'")),
+      ("9", "groups/9", [], Some("group:09"), Some("library='group:0007'")),
+      (
+        "9007199254740993",
+        "groups/9007199254740993",
+        ["--library", "group:9007199254740993"],
+        Some("group:09"),
+        Some("library='group:0007'"),
+      ),
+      (
+        "0",
+        "users/0",
+        ["--library", "personal"],
+        Some("group:09"),
+        Some("library='group:0007'"),
+      ),
+    ] {
+    let item = search_item(
+      id, "ABCD2345", "\"itemType\":\"book\",\"title\":\"Selected\"",
+    )
+    let (r, paths) = search_requests(
+      [..flags, "--refs"],
+      [search_reply("[" + item + "]")],
+      env_library?,
+      config_text?,
+    )
+    let library = if id == "0" { "personal" } else { "group:\{id}" }
+    assert_eq(r.exit_code, 0, msg=r.stderr_text())
+    assert_eq(r.stderr_binary(), b"")
+    assert_eq(paths, [
+      "/api/",
+      "/api/\{route}/items?start=0&limit=100&sort=dateModified&direction=desc",
+    ])
+    assert_true(
+      @json.parse(r.stdout_text())
+      is { "data": ["ABCD2345"], "meta": { "library": String(target), .. }, .. } &&
+      target == library,
+    )
+  }
+}
+
+///|
+const GROUP_SEARCH_CONFIG = "library='group:0007'\nlimit=1"
+
+///|
+const GROUP_PARENT = "/api/groups/7/items/ABCD2345"
+
+///|
+const GROUP_PARENT_BODY_MARKER = "ANCESTOR_BODY_ONLY"
+
+///|
+fn group_book(
+  key : String,
+  title : String,
+  author : String,
+  year : String,
+  id~ : String = "7",
+) -> String {
+  let title = Json::string(title).stringify()
+  let data =
+    $|"itemType":"book","title":\{title},"date":"May \{year}","creators":[{"creatorType":"author","name":"\{author}"}]
+  search_item(id, key, data)
+}
+
+///|
+fn group_note(key : String, parent : String) -> String {
+  let title = Json::string("Child\t\u001b[0m").stringify()
+  let data =
+    $|"itemType":"note","title":\{title},"parentItem":"\{parent}"
+  search_item("7", key, data)
+}
+
+///|
+fn group_parent_reply(id~ : String = "7") -> SearchReply {
+  search_reply(
+    group_book(
+      "ABCD2345",
+      "A\nB\u001b[0m \{GROUP_PARENT_BODY_MARKER}",
+      "Smith",
+      "2024",
+      id~,
+    ),
+    version="9007199254740993",
+  )
+}
+
+///|
+fn group_candidates() -> Array[SearchReply] {
+  let first_note = group_note("NATE2222", "ABCD2345")
+  let second = group_book("EFGH5678", "Second", "Smith Lab", "2024")
+  let file = search_item(
+    "7", "FILE2222", "\"itemType\":\"attachment\",\"title\":\"Independent.pdf\"",
+  )
+  let first = [first_note, second, file]
+  let middle = [
+    group_note("NATE3333", "EFGH5678"),
+    group_book("AAAA2222", "Wrong author", "Jones", "2024"),
+  ]
+  let last = [group_book("AAAA3333", "Wrong year", "Smith", "2023"), first_note]
+  [
+    search_reply("[" + first.join(",") + "]", total=7),
+    search_reply(
+      "[" + middle.join(",") + "]",
+      total=50,
+      version="9007199254740996",
+    ),
+    search_reply(
+      "[" + last.join(",") + "]",
+      total=50,
+      version="9007199254740997",
+    ),
+    group_parent_reply(),
+  ]
+}
+
+///|
+fn group_scan_paths(
+  query : String,
+  sort~ : String = "dateModified&direction=desc",
+) -> Array[String] {
+  [
+    "/api/",
+    "/api/groups/7/items?start=0&limit=100&sort=\{sort}\{query}",
+    "/api/groups/7/items?start=3&limit=4&sort=\{sort}\{query}",
+    "/api/groups/7/items?start=5&limit=2&sort=\{sort}\{query}",
+    GROUP_PARENT,
+  ]
+}
+
+///|
+fn single_document(text : String) -> Json raise {
+  guard text.strip_suffix("\n") is Some(doc) && !doc.contains("\n") else {
+    fail("expected one LF-terminated JSON document")
+  }
+  @json.parse(doc, preserve_number_repr=true)
+}
+
+///|
+async test "group search scans candidates before merging filtering and slicing the final page" {
+  let args = [
+    "--author", "Smith", "--year", "2024..2025", "--sort", "title", "--direction",
+    "desc", "--json",
+  ]
+  let (first, paths) = search_requests(
+    ["林 +&%?/#", ..args],
+    group_candidates(),
+    config_text=GROUP_SEARCH_CONFIG,
+  )
+  let q = "&q=%E6%9E%97%20%2B%26%25%3F%2F%23&qmode="
+  assert_eq(
+    paths,
+    group_scan_paths(q + "titleCreatorYear", sort="title&direction=desc"),
+  )
+  assert_eq(first.exit_code, 0, msg=first.stderr_text())
+  assert_eq(first.stderr_binary(), b"")
+  guard single_document(first.stdout_text())
+    is {
+      "data": [raw],
+      "meta": {
+        "schema_version": 1,
+        "library": "group:7",
+        "server_id": "fixture-01",
+        "library_version": Number(_, repr=version),
+        "total": 2,
+        "start": 0,
+        "limit": 1,
+        "next_start": 1,
+        "sources": sources,
+        "warnings": ["LIBRARY_CHANGED"],
+        ..
+      },
+      ..
+    } else {
+    fail(first.stdout_text())
+  }
+  assert_eq(sources, { "ABCD2345": ["NATE2222"] })
+  assert_eq(version, Some("9007199254740997"))
+  assert_eq(raw.stringify(), group_parent_reply().body)
+
+  let (second, paths) = search_requests(
+    ["林 +&%?/#", ..args, "--fulltext", "--start", "1", "--limit", "1"],
+    group_candidates(),
+    config_text=GROUP_SEARCH_CONFIG,
+  )
+  assert_eq(
+    paths,
+    group_scan_paths(q + "everything", sort="title&direction=desc"),
+  )
+  assert_eq(second.exit_code, 0)
+  assert_eq(second.stderr_binary(), b"")
+  assert_true(
+    single_document(second.stdout_text())
+    is {
+      "data": [{ "key": "EFGH5678", .. }],
+      "meta": {
+        "total": 2,
+        "start": 1,
+        "limit": 1,
+        "next_start": Null,
+        "sources": sources,
+        ..
+      },
+      ..
+    } &&
+    sources == { "EFGH5678": ["EFGH5678", "NATE3333"] },
+  )
+
+  for
+    (flags, expected_limit) in [
+      (["--limit", "2"], Json::number(2)),
+      (["--all"], Json::null()),
+    ] {
+    let (both, paths) = search_requests(
+      [..args, ..flags],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths("", sort="title&direction=desc"))
+    assert_eq(both.exit_code, 0)
+    assert_eq(both.stderr_binary(), b"")
+    assert_true(
+      single_document(both.stdout_text())
+      is {
+        "data": [{ "key": "ABCD2345", .. }, { "key": "EFGH5678", .. }],
+        "meta": {
+          "total": 2,
+          "start": 0,
+          "limit": actual,
+          "next_start": Null,
+          ..
+        },
+        ..
+      } &&
+      actual == expected_limit,
+    )
+  }
+}
+
+///|
+async test "group search child matches use their parent filters and render the selected library" {
+  let args = ["--author", "Smith", "--year", "2024", "--all"]
+  let (children, paths) = search_requests(
+    [..args, "--include-children", "--json"],
+    group_candidates(),
+    config_text=GROUP_SEARCH_CONFIG,
+  )
+  assert_eq(paths, group_scan_paths(""))
+  assert_eq(children.exit_code, 0, msg=children.stderr_text())
+  assert_eq(children.stderr_binary(), b"")
+  assert_true(
+    single_document(children.stdout_text())
+    is {
+      "data": [
+        { "key": "NATE2222", .. },
+        { "key": "EFGH5678", .. },
+        { "key": "NATE3333", .. },
+      ],
+      "meta": { "total": 3, "sources": sources, .. },
+      ..
+    } &&
+    sources ==
+    {
+      "NATE2222": ["NATE2222"],
+      "EFGH5678": ["EFGH5678"],
+      "NATE3333": ["NATE3333"],
+    },
+  )
+  for
+    (flags, rows) in [
+      ([], [("ABCD2345", "A B [0m"), ("EFGH5678", "Second")]),
+      (
+        ["--include-children"],
+        [
+          ("NATE2222", "Child  [0m"),
+          ("EFGH5678", "Second"),
+          ("NATE3333", "Child  [0m"),
+        ],
+      ),
+    ] {
+    let (table, paths) = search_requests(
+      [..args, ..flags],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths(""))
+    assert_eq(table.exit_code, 0)
+    let out = table.stdout_text()
+    assert_false(
+      out.contains("personal") || out.contains("\u001b") || out.contains("\t"),
+    )
+    for (key, title) in rows {
+      assert_true(
+        out
+        .split("\n")
+        .any(row => {
+          row.contains(key) && row.contains(title) && row.contains("group:7")
+        }),
+        msg=out,
+      )
+    }
+  }
+}
+
+///|
+async test "unfiltered group search keeps standalone attachments only with include-children" {
+  for
+    (flags, keys, file_sources) in [
+      ([], ["ABCD2345", "EFGH5678", "AAAA2222", "AAAA3333"], None),
+      (
+        ["--include-children"],
+        ["NATE2222", "EFGH5678", "FILE2222", "NATE3333", "AAAA2222", "AAAA3333"],
+        Some(Json::array([Json::string("FILE2222")])),
+      ),
+    ] {
+    let (r, paths) = search_requests(
+      ["--all", "--json", ..flags],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths(""))
+    assert_eq(r.exit_code, 0, msg=r.stderr_text())
+    assert_eq(r.stderr_binary(), b"")
+    guard single_document(r.stdout_text())
+      is { "data": Array(data), "meta": { "sources": Object(sources), .. }, .. } else {
+      fail(r.stdout_text())
+    }
+    assert_eq(
+      data.map(item => {
+        guard item is { "key": String(key), .. } else { fail(item.stringify()) }
+        key
+      }),
+      keys,
+    )
+    assert_eq(sources.get("FILE2222"), file_sources)
+  }
+}
+
+///|
+async test "group search reports resource failures without fallback or partial output" {
+  let direct = group_book("EFGH5678", "First match", "Smith", "2024")
+  let note = group_note("NATE2222", "ABCD2345")
+  let first = search_reply("[\{direct}]", total=2)
+  let second = search_reply("[\{note}]", total=2)
+  let query = "&q=SENSITIVE&qmode=titleCreatorYear"
+  let initial = "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc" +
+    query
+  let later = "/api/groups/7/items?start=1&limit=1&sort=dateModified&direction=desc" +
+    query
+  for
+    (replies, trail, code, human, status, exit) in [
+      (
+        [search_reply("SENSITIVE", status=404)],
+        [initial],
+        "HTTP_ERROR",
+        "Local API request failed\n",
+        404,
+        1,
+      ),
+      (
+        [first, search_reply("SENSITIVE", status=412)],
+        [initial, later],
+        "INSTANCE_CHANGED",
+        "Zotero instance changed\n",
+        412,
+        4,
+      ),
+      (
+        [first, second, search_reply("SENSITIVE", status=404)],
+        [initial, later, GROUP_PARENT],
+        "ITEM_NOT_FOUND",
+        "Item not found\n",
+        404,
+        1,
+      ),
+      (
+        [first, second, group_parent_reply(id="9")],
+        [initial, later, GROUP_PARENT],
+        "INVALID_RESPONSE",
+        "Invalid Zotero response\n",
+        200,
+        1,
+      ),
+    ] {
+    for format in ["--json", "--keys", "--refs"] {
+      let display = if format == "--keys" { "--quiet" } else { "--verbose" }
+      let (r, paths) = search_requests(
+        ["SENSITIVE", format, display],
+        replies,
+        config_text=GROUP_SEARCH_CONFIG,
+      )
+      assert_eq(paths, ["/api/", ..trail])
+      assert_eq(r.exit_code, exit)
+      assert_eq(r.stdout_binary(), b"")
+      if format == "--json" {
+        check_error(r, code, exit, Some(status))
+        assert_false(r.stderr_text().contains(GROUP_PARENT_BODY_MARKER))
+        guard single_document(r.stderr_text())
+          is { "error": Object(fields), .. } else {
+          fail(r.stderr_text())
+        }
+        assert_eq(
+          fields.get("details"),
+          if code == "ITEM_NOT_FOUND" {
+            Some({ "library": "group:7", "key": "ABCD2345" })
+          } else {
+            None
+          },
+        )
+      } else {
+        assert_eq(r.stderr_text(), human)
+      }
+    }
+  }
+}
+
+///|
+async test "group search checks every configured library source before discovery" {
+  for value in ["group:9223372036854775808", "group:000"] {
+    for
+      (flags, env_library, config_text) in [
+        (["--library", value], None, None),
+        (["--library", "personal"], Some(value), None),
+        (["--library", "personal"], Some("group:7"), Some("library='\{value}'")),
+      ] {
+      let (r, paths) = search_requests(
+        [..flags, "--json", "--verbose"],
+        [],
+        env_library?,
+        config_text?,
+      )
+      assert_eq(paths, [])
+      check_error(r, "INVALID_CONFIG", 2, None)
+      assert_false(r.stderr_text().contains(value))
+    }
+  }
+}
+
+///|
+fn check_group_refs(
+  r : @process.ProcessResult,
+  keys : Array[Json],
+) -> Unit raise {
+  assert_eq(r.exit_code, 0)
+  assert_eq(single_document(r.stdout_text()), {
+    "data": Json::array(keys),
+    "meta": {
+      "schema_version": 1,
+      "library": "group:7",
+      "server_id": "fixture-01",
+    },
+  })
+}
+
+///|
+async test "group search selections carry final ordered keys and cannot redirect personal export" {
+  let args = ["--author", "Smith", "--year", "2024"]
+  let mut selection = b""
+  for
+    (flags, keys, lines) in [
+      (
+        ["--start", "1", "--limit", "1"],
+        [Json::string("EFGH5678")],
+        b"EFGH5678\n",
+      ),
+      (
+        ["--all"],
+        [Json::string("ABCD2345"), Json::string("EFGH5678")],
+        b"ABCD2345\nEFGH5678\n",
+      ),
+    ] {
+    let (refs, paths) = search_requests(
+      [..args, ..flags, "--refs", "--verbose"],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths(""))
+    check_group_refs(refs, keys)
+    assert_eq(refs.stderr_binary(), b"LIBRARY_CHANGED\nsearch: ok\n")
+    selection = refs.stdout_binary()
+    let (bare, paths) = search_requests(
+      [..args, ..flags, "--keys", "--quiet"],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths(""))
+    assert_eq(bare.exit_code, 0)
+    assert_eq(bare.stderr_binary(), b"")
+    assert_eq(bare.stdout_binary(), lines)
+  }
+  let dir = @fs.tmpdir(prefix="zotctl-selection-")
+  defer @fs.remove(dir, recursive=true)
+  let path = dir + "/selection"
+  @fs.write_binary(path, selection)
+  let (exported, paths) = search_requests(
+    ["--library", "personal", "--stdin", "--verbose"],
+    [],
+    command=["export"],
+    stdin=FromFile(path[:]),
+  )
+  assert_eq(paths, [])
+  assert_eq(exported.exit_code, 2)
+  assert_eq(exported.stdout_binary(), b"")
+  assert_true(exported.stderr_text().has_prefix("LIBRARY_MISMATCH:"))
+  assert_false(exported.stderr_text().contains("export: ok"))
+}
+
+///|
+async test "empty group search preserves identity and reports version changes only once" {
+  for display in ["--quiet", "--verbose"] {
+    let (r, paths) = search_requests(
+      ["--year", "1999", "--json", display],
+      group_candidates(),
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, group_scan_paths(""))
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_binary(), b"")
+    assert_true(
+      single_document(r.stdout_text())
+      is {
+        "data": [],
+        "meta": {
+          "schema_version": 1,
+          "library": "group:7",
+          "server_id": "fixture-01",
+          "library_version": Number(_, repr=version),
+          "total": 0,
+          "start": 0,
+          "limit": 1,
+          "next_start": Null,
+          "sources": sources,
+          "warnings": ["LIBRARY_CHANGED"],
+          ..
+        },
+        ..
+      } &&
+      version == Some("9007199254740997") &&
+      sources == Json::object({}),
+    )
+  }
+  for format in ["--keys", "--refs"] {
+    let (r, paths) = search_requests(
+      ["--all", format],
+      [search_reply("[]", total=0)],
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, [
+      "/api/", "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc",
+    ])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_binary(), b"")
+    if format == "--refs" {
+      check_group_refs(r, [])
+    } else {
+      assert_eq(r.stdout_binary(), b"")
+    }
+  }
+}
+
+///|
+async test "group search rejects conflicting output formats before discovery" {
+  for
+    flags in [["--keys", "--refs"], ["--refs", "--json"], ["--keys", "--json"]] {
+    let (r, paths) = search_requests(flags, [], config_text=GROUP_SEARCH_CONFIG)
+    assert_eq(paths, [])
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(r.stderr_text().contains("Usage:"))
+  }
+}
+
+///|
+async test "group search rejects invalid filters sorts and page bounds before discovery" {
+  for
+    flags in [
+      ["--year", "202X"],
+      ["--author", " \t "],
+      ["--sort", "SENSITIVE"],
+      ["--all", "--limit", "1"],
+      ["--all", "--start", "0"],
+    ] {
+    let (r, paths) = search_requests(
+      ["SENSITIVE", ..flags, "--json", "--verbose"],
+      [],
+      config_text=GROUP_SEARCH_CONFIG,
+    )
+    assert_eq(paths, [])
+    check_error(r, "INVALID_INPUT", 2, None)
+  }
+}
+
+///|
+async test "search help explains library selection without discovery" {
+  let (r, paths) = search_requests(["--help"], [])
+  assert_eq(paths, [])
+  assert_eq(r.exit_code, 0)
+  for
+    label in [
+      "personal", "group:<id>", "--library", "ZOTCTL_LIBRARY", "config library",
+    ] {
+    assert_true(r.stdout_text().contains(label), msg=label)
+  }
+}

@@ -5,9 +5,12 @@
 Zotctl is an independent command-line tool and MoonBit SDK in development for
 [Zotero’s local API](https://www.zotero.org/support/dev/web_api/v3/local_api).
 
-**Current status** — The CLI runs an offline demo that prints its version and
-the operating system. The SDK currently exposes only the version. No commands
-connect to Zotero, read credentials or modify a library.
+The SDK and CLI can identify a local Zotero service. Use `library list` to
+discover local library targets and `library get` to inspect one without reading
+its contents. The offline demo does not require Zotero. In a personal or group
+library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
+and `search` to read items, or `export` to produce BibTeX.
+Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
 
@@ -29,6 +32,1350 @@ On macOS, the last command prints one JSON object on stdout.
 {"name":"zotctl","version":"0.1.0","platform":"macOS"}
 ```
 
+## Try the writing workflow offline
+
+After preparing dependencies, run these commands from the checkout:
+
+```sh
+moon build --target native --release
+(cd examples/writing && moon build --target native --release --deny-warn .)
+moon test tests/writing.mbtx --deny-warn
+```
+
+The [example module](examples/writing/main.mbt) uses a local MoonBit workspace
+to import the SDK from this checkout. The test supplies the fixture address;
+do not point the example at a personal library. It compares search pages,
+details, export errors and bibliography bytes, then connects two Native
+processes directly: `search --author Smith --year 2024 --all --refs` feeds
+`export --stdin -o references.bib`. Both use a temporary loopback server.
+The [LaTeX example](examples/writing/paper.tex) uses the same synthetic
+bibliography. Compiling it is separate from the offline test.
+
+## Control diagnostics
+
+Use `--quiet` to suppress library-change warnings on stderr, or
+`--verbose` to print the command name after success (for example,
+`item list: ok`). The two switches conflict. Neither hides errors or
+changes the result. JSON mode keeps warnings in the document and omits
+the success line. `--no-color` keeps CLI messages plain, as they are by
+default. You can place these options before or after the command.
+Help and version queries work offline, even with a broken configuration.
+Conflicting switches at the same level are syntax errors. A conflict
+across command levels is checked after parsing and reports `INVALID_INPUT`
+(in JSON when requested).
+
+```sh
+zotctl --verbose demo
+zotctl --quiet --no-color config list --json
+```
+
+## Manage user settings
+
+```sh
+zotctl config path
+zotctl config list --json
+zotctl --config settings.toml config get limit --limit 30
+```
+
+The inspection commands show values and sources in precedence order:
+command options, environment, UTF-8 TOML, then defaults. All supplied
+values must be valid, even when overridden. No configuration is needed to
+run the demo. Status and auth use the connection settings without selecting
+a library. `library get`, `item get`, `item list`, `item children`, `search`
+and `export` accept a group target. Without `--dry-run`, `note create`,
+`note update` and `note append` can write to the effective library without
+confirmation, including a shared group selected by the environment or
+configuration file. They do not fall back to the personal library. See the
+CLI safety notes for [creating](#preview-a-note-from-the-terminal),
+[replacing](#replace-an-existing-note-from-the-terminal) and
+[appending](#append-to-an-existing-note-from-the-terminal).
+CLI export supports BibTeX only. Use `--all` to ignore the configured page
+size, not an explicit `--limit`.
+
+### Apply settings to local requests
+
+These examples require the local Zotero service:
+
+```sh
+zotctl --config settings.toml item list --library personal --json
+ZOTCTL_LIMIT=5 zotctl search "transformer" --keys
+```
+
+Export rejects an output path matching the selected configuration file.
+An explicit `--format` takes precedence over a recognized output suffix,
+then the environment, file setting and finally BibTeX. Suffixes are
+case-insensitive: `.bib` selects BibTeX and `.json` selects Zotero JSON.
+Zotero JSON is not available yet, so an inferred JSON export fails before
+contacting Zotero or changing the file. For example, this still writes BibTeX:
+
+```sh
+ZOTCTL_EXPORT_FORMAT=csv zotctl export ABCD2345 -o refs.bib
+```
+
+The default location is `$XDG_CONFIG_HOME/zotctl/config.toml` or
+`~/.config/zotctl/config.toml` on Unix and
+`%APPDATA%\\zotctl\\config.toml` on Windows. An explicit file replaces it.
+Project files are not searched. Never put credentials in this file.
+
+| Field | Environment | Option | Default |
+| --- | --- | --- | --- |
+| library | ZOTCTL_LIBRARY | --library | personal |
+| base_url | ZOTCTL_BASE_URL | --base-url | http://localhost:23119/api/ |
+| timeout_ms | ZOTCTL_TIMEOUT_MS | --timeout | 10000 |
+| limit | ZOTCTL_LIMIT | --limit | 20 |
+| export.format | ZOTCTL_EXPORT_FORMAT | --format | bibtex |
+| citation.style | ZOTCTL_CITATION_STYLE | --style | chicago-shortened-notes-bibliography |
+| citation.locale | ZOTCTL_CITATION_LOCALE | --locale | en-US |
+
+### Save and unset values
+
+```sh
+zotctl config set limit 30
+zotctl config unset limit
+```
+
+Only values from the selected file are saved, never environment overrides.
+A changed file is rewritten as canonical TOML **without comments**. An
+unchanged file is left untouched. The default file can be created by
+`set`; an explicit `--config` file must already exist. Use regular files,
+not symlinks. Changes use the same exclusive staging and replacement as
+exports. Avoid editing the same file concurrently.
+
+## Prepare a note offline
+
+`NewItem::note(Text("A & B"), parent~)` creates a draft for an
+`ItemKey`. Omit the parent for a standalone note. Text is escaped inside
+a paragraph, with CRLF, CR and LF converted to `<br>`. Use `Html` only
+for trusted markup: it is copied without sanitizing. Both forms reject
+empty, all-whitespace and NUL-containing input.
+
+`draft.to_json()` gives you a fresh copy of the creation fields. Neither
+step checks the parent in Zotero or writes to a library. Run the offline
+example with `moon test --target native .` in `examples/writing`.
+
+To check the target, call `items.preview_create(draft)` on the selected
+personal or group library. Each call checks the service and, for a child note,
+reads only the requested parent from that library. The parent must be a known
+top-level bibliographic item outside the trash. The preview reports the
+instance, selected library, optional parent key and version, and a fresh
+`after` with only the proposed note fields. A standalone preview only checks
+the service; it does not establish that a group exists. A parent read accepts
+a missing response instance header, as `Items::get` does; this is not proof
+of origin. Preview does not request permission, write, reserve the target, or
+guarantee that a subsequent write will succeed. The SDK can create group
+notes individually or in successive batches. It can also preview and strictly
+replace existing notes in the same group with explicit authorization.
+The CLI can [create](#preview-a-note-from-the-terminal) or
+[replace](#replace-an-existing-note-from-the-terminal) notes in either library.
+Without `--dry-run`, it can write to a group selected by the environment or
+configuration file.
+
+For a personal-library example using a synthetic loopback service, run
+`moon test --target native ./preview` from `examples/writing`. See also the
+[independent group child-note preview example](examples/groups/groups_test.mbt).
+
+## Preview replacing an existing note from the SDK
+
+Use `client.personal_library().notes()` or `client.group_library(id).notes()`,
+then call `notes.preview_update(key, Text("Revised summary"))` from an async
+function. Each call rediscovers the service and reads only that note in the
+selected library. It must be a live note with a positive object version.
+Unlike an ordinary `Items::get`, a successful detail response must include a
+matching `Zotero-Server-ID`. The preview reports the observed instance,
+library, key, parent (if any), and version. It does not move the note,
+request permission, or write. It is not a reservation, authorization, or
+guarantee of the note's later state.
+
+`before` is the exact stored HTML, even when empty. `after` is the escaped
+`Text` or the exact `Html` you supplied. `changed` compares the two strings,
+not their appearance. Only pass `Html` you already trust. Both fields are
+sensitive and unsanitized HTML: do not log them or render them without
+checking trust.
+
+Run the [personal loopback example](examples/writing/preview/note_update_test.mbt)
+from `examples/writing` with
+`moon test --target native ./preview --filter 'preview unchanged and changed note bodies without writing'`.
+Run the [group loopback example](examples/groups/group_note_update_test.mbt)
+from `examples/groups` with
+`moon test --target native . --filter '*previews changed and unchanged group note replacements'`.
+
+## Replace a previewed note from the SDK
+
+```moonbit
+async fn revise(client : @sdk.Client, key : @sdk.ItemKey) -> Unit {
+  let notes = client.personal_library().notes()
+  let preview = notes.preview_update(key, Text("Revised summary"))
+  if !preview.changed { return }
+  let operation = notes.update(preview)
+  let grant = client.authorize("Reading notes")
+  ignore(operation.submit(grant)) catch {
+    @sdk.ClientError(_) as error =>
+      if !(operation.outcome() is Some(Rejected(_))) { raise error }
+    error => raise error
+  }
+  match operation.outcome() {
+    Some(Updated(version)) => println(version.0)
+    Some(Unchanged) => println("No change")
+    Some(VersionConflict(_) | NotFound) => println("The target changed or is gone")
+    Some(Unknown(_)) => println("Unconfirmed: do not replay")
+    Some(Failed(_)) => println("The note update failed")
+    Some(Rejected(_)) => println("The service rejected the request")
+    None => ()
+  }
+}
+```
+
+`notes.update(preview)` is offline and works with personal and group libraries.
+Before any request, `submit` rejects a preview from any other library with
+`LibraryMismatch`, without spending the grant or changing the operation's
+outcome. A preview never switches the target library. Call `submit` with
+explicit authorization for the same service and instance; a grant does not
+establish that the target is editable. Submission reads only the original note
+again and changes only its body at the original positive version. This does not
+reserve the note or close the race with another writer: Zotero can reject
+it as changed or deleted, and zotctl will never recreate it. A confirmed
+`Updated` reports the new object version, not a guarantee of byte-for-byte
+HTML preservation. Keep both preview bodies out of logs.
+
+Keep the operation handle when handling errors or cancellation. A whole-request
+refusal raises `ClientError` and leaves `Some(Rejected(failure))` in
+`operation.outcome()`. `None` means the operation never reached a possible
+send and has no terminal result. A one-shot grant is treated as spent once
+the request might have been sent. Do not replay `Unknown`: its read-back
+can describe the current note, but a matching body does not prove that
+this operation wrote it. In a conflict or unknown result, `Missing` means only
+that the original detail path returned 404 with the matching instance header.
+For a group, the group itself may be missing; this does not prove the note was
+deleted or change the original conflict or unknown outcome. Inspect current
+state before deciding whether to make a fresh preview. For the corresponding
+CLI workflow, see [Replace an existing note from the terminal](#replace-an-existing-note-from-the-terminal).
+
+Run the [independent loopback example](examples/writing/preview/note_submit_test.mbt)
+from `examples/writing` with
+`moon test --target native ./preview --filter 'explicitly authorize and submit a previewed replacement'`.
+Run the [independent group replacement example](examples/groups/group_note_update_test.mbt)
+from `examples/groups` with
+`moon test --target native . --filter '*submits a previewed group note replacement'`.
+
+## Append to an existing note from the SDK
+
+Call `notes.preview_append(key, Text("Next steps"))` on a personal or group
+`Notes` handle. It uses the same strict read as a replacement preview: without
+retries, one service discovery GET and one target detail GET. A successful
+preview requires a matching instance header, a live note and a positive
+version. The returned `NoteUpdatePreview`
+contains the complete original and proposed bodies and the original parent and
+version. Previewing does not authorize or write. `Text` is escaped; `Html` must
+already be trusted. Both bodies are sensitive and unsanitized: keep them out
+of logs and check trust before rendering.
+
+Inspect `after`, then use the same `notes.update(preview)` and explicit grant
+as for [replacement](#replace-a-previewed-note-from-the-sdk). The operation
+sends `after` unchanged at the original version; the service may normalize the
+HTML it saves. The SDK does not append to a newer body, even if that body
+already contains the same fragment. The pre-read
+does not eliminate version races. Do not replay `Unknown`, even if read-back
+matches `after`. There is no automatic separator or deduplication.
+
+### Supported HTML for append
+
+Both the stored body and the rendered addition must be balanced fragments in
+this limited subset. An ordinary body receives the addition at its end. When
+its sole root is a lowercase `div` with `data-schema-version="9"` (or another
+nonempty string of ASCII digits) as the first attribute, the SDK inserts just
+before the outer `</div>`. It preserves every original character, including
+citation attributes, nested `div`s and surrounding HTML ASCII whitespace
+(space, tab, LF, FF and CR). Only the stored body can have this attribute, and
+only on that root in the stated spelling and double-quoted form. Text and other
+attribute values mentioning the name do not count as markers.
+
+- Tags are lowercase and paired with exact closing tags, except `br`, `img`,
+  `hr` and `col`, which are void and may end in `/>`. Attribute names start with
+  an ASCII letter and may then include ASCII letters, digits, `-`, `_` and `:`.
+  Separate attributes with HTML ASCII whitespace and use `name="value"` or
+  `name='value'` without spaces around `=`. Names may not repeat irrespective of
+  ASCII case. Values may contain `>` but not a bare `<`. Text may not contain
+  a bare `<`; entities are not decoded.
+- Inline elements (`span`, `a`, `strong`, `b`, `em`, `i`, `u`, `s`, `strike`,
+  `del`, `ins`, `sup`, `sub`, `code`, `mark`, `small`, `br`, `img`), `p`, `pre`
+  and `h1`–`h6` only accept text and inline children when non-void. Links may
+  not nest, even through another element.
+- The top level and `div`, `blockquote`, `li`, `th`, `td`, `figure`, `figcaption`
+  accept text, inline elements and the blocks `div`, `p`, `pre`, `blockquote`,
+  `ul`, `ol`, `h1`–`h6`, `table`, `figure` and `hr`. `figcaption` is only
+  allowed directly inside `figure`.
+- `ul` and `ol` accept only `li`; `table` accepts only `thead`, `tbody`, `tfoot`,
+  `colgroup` and `tr`; `thead`, `tbody` and `tfoot` accept only `tr`; `tr` accepts
+  only `th` and `td`; `colgroup` accepts only `col`. These structural parents
+  permit only HTML ASCII whitespace as direct text.
+
+Unsupported or ambiguous markup (including comments, declarations, raw-text
+and unbalanced tags) returns `InputError` with the note key after a successful
+snapshot. Zotctl does not repair HTML, validate attribute safety, or guarantee
+how Zotero renders old or appended content. The same subset applies to
+[`note append`](#append-to-an-existing-note-from-the-terminal).
+
+The [independent group append example](examples/groups/group_note_append_test.mbt)
+previews and explicitly authorizes one append against a synthetic loopback
+service. Run it from `examples/groups` with
+`moon test --target native . --filter '*previewed group append*'`.
+
+## Preview a note from the terminal
+
+```sh
+zotctl note create --dry-run --parent ABCD2345 --file summary.html
+zotctl note create --dry-run --library group:7 --parent ABCD2345 --file summary.html
+printf '%s' 'A & B' | zotctl note create --dry-run --library group:7 --stdin --json
+```
+
+Choose exactly one of `--text VALUE`, `--file PATH` (a regular file,
+not a symlink), or `--stdin` (UTF-8 through EOF, not a key selection).
+Arguments can appear in process listings. Prefer stdin for sensitive
+notes. Use `--format text` or `--format html` to override the default:
+files ending in `.html` or `.htm` are treated as trusted HTML, everything
+else as text. HTML is **not sanitized**.
+
+Select `personal` or `group:<id>` using `--library`, then `ZOTCTL_LIBRARY`,
+then the TOML `library` setting, in that order. The default is `personal`.
+Every supplied value must be valid, even if overridden. Group IDs are
+positive 64-bit integers; leading zeros are removed from the reported target.
+A child preview reads the parent only from the selected library. A standalone
+preview checks the service but does not prove the group exists or is writable.
+A parent 404 does not distinguish a missing parent from a missing group.
+
+With `--dry-run`, the command does not access saved credentials, request
+permission, or write. JSON reports `meta.dry_run`, the canonical target in
+`meta.library`, the instance in `meta.server_id`, the intended `data.after`,
+and the observed `data.parent_version` (null for standalone notes).
+
+**Omitting `--dry-run` attempts to write to the selected library without confirmation.**
+A group selected by the environment or configuration file is a write target
+even without `--library`. An explicit `--library personal` overrides either.
+Group notes are shared with group members and may sync beyond this device.
+Permission is tied to the instance, not the library, and does not prove the
+group is writable. Use only a trusted local endpoint: an instance ID selects
+a saved grant, not an authenticated server. Before sending one note, the
+command rechecks the instance and any parent in the same library. The
+recheck cannot rule out a change before dispatch.
+
+- A usable saved grant takes priority (`restored`). Otherwise Zotctl can
+  request permission only with terminal stdin and stderr and without
+  `--non-interactive`. A pipe needs a saved grant.
+- New permission can be `single_use`, `saved`, or `unavailable` for reuse.
+  Automatic saving requires an explicitly absent entry on both checks;
+  a concurrent change between the last check and save is not excluded.
+  Use `auth request` explicitly to replace a stale grant.
+- Success returns the new key, object version, parent (or null), and the
+  canonical `meta.library` and `meta.storage`. This is a submission report,
+  not an independent read-back. Inspect the new key in the same library.
+- No write is retried. On `WRITE_UNKNOWN` (exit 5), inspect the original
+  library and instance, response keys, candidates and scan completeness in
+  `error.details`. A matching candidate does not establish success. Check
+  Zotero before trying again, even after an individual item failure.
+
+## Replace an existing note from the terminal
+
+`note update KEY` replaces the full body of one existing live note without
+moving its parent or creating an item. **Omitting `--dry-run` can write
+without confirmation.** Even without `--library`, the environment or config
+can select a group; group notes are shared and may sync. Use an explicit
+`--library personal` if you intend to target your personal library. Pass the
+key as the only positional argument, not via `--parent`, `--keys` or `--refs`.
+
+Add `--dry-run` to preview the replacement without writing, looking up saved
+credentials, or requesting permission. A preview does not reserve the version
+across calls; each submission starts with a fresh preview in that process.
+
+Use the same note input (`--text`, `--file` or `--stdin`), `--format`, and
+library precedence as for `note create`. For example, with `BASE` set to a
+**temporary synthetic loopback service** serving the example keys:
+
+```sh
+zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library personal --text 'Revised summary' --json
+printf '%s' 'A & B' | zotctl note update ABCD2345 --dry-run --base-url "$BASE" --library group:7 --stdin --json
+```
+
+Preview JSON reports `data.action` (`update`), `key`, the existing `parent` (or null),
+`version`, `before`, `after`, and `changed`. The metadata identifies the
+schema version, dry run, server instance and canonical library. `before` is
+exactly the stored HTML, including an empty body. `after` is the full proposed
+HTML; `changed` compares the strings, so whitespace differences count.
+Without `--json`, the same fields follow `Dry run: update note` with terminal
+and Unicode bidirectional controls reversibly escaped in the JSON. Both bodies
+may contain sensitive information; the old HTML is **not sanitized**. Do not
+log the preview or render untrusted HTML.
+
+On submission, no change means success without accessing credentials or writing.
+For a change, the command uses the same saved-credential and interactive
+authorization policy as `note create`. It then checks the original instance,
+library and note snapshot again and, if still current, submits one strict
+update using the original key and object version. It does not retry the write.
+For example, only against the temporary synthetic service with a synthetic
+saved grant:
+
+```sh
+printf '%s' 'New summary' | zotctl note update ABCD2345 --base-url "$BASE" --library personal --stdin --non-interactive --json
+```
+
+Submission JSON reports `action`, `key`, `status` (`updated` or `unchanged`),
+`original_version` and `version`. `version` is null for `unchanged`: neither a
+local no-op nor an unchanged server report confirms a new version. `meta`
+identifies the schema version, server instance and library, plus `storage` if
+permission was obtained. Submission output does not show either body or the
+parent key.
+
+`VERSION_CONFLICT` (exit 4) or `WRITE_UNKNOWN` (exit 5) means you should inspect
+current state and decide what to do, not retry blindly. The diagnostic gives
+the original target/version and available read-only comparison: `current`
+includes the current version and whether the parent and bodies match the
+original or proposed state; `not_checked` means no reliable comparison was
+available. `missing` means the original detail path returned a 404 from the
+same instance. It does not prove the note was deleted (the group itself may be
+missing). Even if the body matches the proposal, that does not turn an unknown
+outcome into a confirmed update.
+
+The [independent group example](examples/groups/group_note_update_test.mbt)
+uses the SDK to preview and submit a replacement against a synthetic loopback
+service. CLI preview, submission and help are exercised offline with the
+isolated credential fixture in `tests/auth.mbtx`.
+
+## Append to an existing note from the terminal
+
+`note append KEY` adds one fragment to an existing live note without changing
+its parent. Use one of `--text`, `--stdin` or `--file`, as for `note update`.
+Plain text is escaped; use `--format html` or an `.html`/`.htm` file only for
+trusted HTML. Both bodies must fit the [supported HTML subset](#supported-html-for-append).
+Append inserts inside a recognized Zotero schema container, or at the end of an
+ordinary body, without adding a separator or deduplicating repeated fragments.
+
+**Without `--dry-run`, append writes without confirmation.** The effective
+library can be a shared group selected by `ZOTCTL_LIBRARY` or config even when
+`--library` is omitted. Group notes are shared and may sync. Use only a
+trusted endpoint. With `BASE` set to your temporary synthetic service, preview
+the full result without accessing credentials or writing:
+
+```sh
+printf '%s' 'Follow-up & next steps' | zotctl note append ABCD2345 --base-url "$BASE" --library personal --dry-run --stdin --json
+zotctl note append ABCD2345 --base-url "$BASE" --library group:7 --dry-run --file follow-up.html
+```
+
+Preview JSON has the same fields as replacement with `data.action: "append"`:
+`before` and `after` are the complete original and merged HTML. Human-readable
+preview starts with `Dry run: append note` followed by terminal-safe JSON.
+Both bodies are sensitive and unsanitized: do not log them or render untrusted
+HTML. Use `--stdin` for sensitive input instead of exposing it in process
+arguments. Actual submission output omits both bodies and the parent key.
+
+A preview does not lock the version across calls. On submission the command
+reads the note again, obtains permission as for replacement, then checks its
+snapshot before sending the full merged body at the original object version.
+It does not reapply the fragment to a newer body. Submission JSON uses
+`data.action: "append"`; for an `unchanged` server report, `version` is null.
+
+On `VERSION_CONFLICT` or `WRITE_UNKNOWN`, **do not append again blindly**:
+inspect the current note before deciding what to do. A body matching the
+proposal does not confirm that your write succeeded. `missing` does not prove
+deletion; it can also mean the group is missing. If Zotctl reports a wait,
+wait before checking current state, not before sending the append again.
+
+## Read back the new child
+
+Use only an isolated personal test library, not your everyday Zotero library.
+In separate invocations at the same trusted address, set `BASE` to the isolated
+instance's local API URL and keep the JSON from each step:
+
+1. Preview with `zotctl note create --base-url "$BASE" --library personal --dry-run --parent ABCD2345 --format text --file summary.txt --json`.
+   Check the instance, library, parent and intended HTML.
+2. **Only to write to the isolated test library**, run `zotctl note create --base-url "$BASE" --library personal --parent ABCD2345 --format text --file summary.txt --json`.
+   Keep the successful receipt, especially `meta.server_id`, `meta.library` and `data.key`.
+3. Run `zotctl item get NEW_KEY --base-url "$BASE" --library personal --json`, replacing NEW_KEY with that
+   returned key. Verify all three instance IDs and libraries agree.
+   Check `data.key`, then `data.data.itemType`, `parentItem` and `note`
+   against the intended child.
+
+A preview cannot pin the target across processes. Comparing receipts can
+detect a switch only after it happens. If a check fails, keep the creation
+receipt and inspect the library; do not create again. Zotero may normalize
+HTML, so a difference alone does not mean the write failed.
+
+For synthetic examples that do not access your library or credential
+store, run `moon test tests/auth.mbtx --filter 'read back*'` in this
+repository and `moon test --target native ./preview --filter 'read back*'`
+in `examples/writing`. Both compare the old notes before and after the
+write, and check a hand-derived HTML example.
+
+## Submit one note with the SDK
+
+Use a trusted, controlled loopback endpoint and select the personal library
+or one group with `client.group_library(id).items()`. Prepare a standalone or
+child note, check `items.preview_create(draft)`, and explicitly obtain a grant
+with `client.authorize(app_name)`. Keep the operation returned by
+`items.create(draft)` and call `op.submit(grant)`. This last call **writes**.
+It checks the instance and reads any parent again in the selected library,
+with no fallback. Neither discovery nor the grant proves that the group
+exists or that the service will allow edits. A check cannot prevent a change
+between discovery and delivery.
+
+A grant is scoped to its service and instance. A single-use grant is consumed
+at possible dispatch and cannot then be used in any library. Preflight failure
+does not consume it. A group write is refused before preflight, without
+consuming the grant, if its canonical group ID, parent key, or instance ID
+exactly equals the grant key.
+
+- `Created(key, version)` reports the new object's identity, not a read-back.
+- `Failed(code)` is the service's per-item failure, not proof of rollback.
+- A request rejection raises a client error and records `Rejected`.
+- `Unknown` always names the requested library. Response keys are hints,
+  even if they came from a wrong-library report; they are not used to fetch
+  details or switch libraries. The read-only check, when possible, scans only
+  the requested library on the same instance for live notes with the same
+  parent and exact HTML. Even one match does not prove creation.
+  Check `checked_complete` before interpreting an empty scan.
+
+After cancellation or an error, inspect `op.outcome()`. Only an operation
+that finished without dispatch (`None`) can be submitted again. Never
+blindly start a new operation: it uses a new write token. The SDK does
+not persist operations. Run the synthetic examples in
+`examples/writing/preview/create_test.mbt` for personal notes or
+[`examples/groups/group_create_test.mbt`](examples/groups/group_create_test.mbt)
+for a group child note.
+
+## Submit a batch of notes with the SDK
+
+Use `items.create_batch(drafts)` to prepare 1–50 standalone or child notes
+as one operation in the selected personal or group library. It copies the
+ordered draft array without contacting Zotero. Identical drafts remain
+separate entries. Pass an explicit grant from `client.authorize(app_name)` to
+`batch.submit(grant)` to **write** to a trusted, controlled loopback service.
+Each attempt rediscovers the instance and checks each distinct parent in the
+selected library before sending one POST to that library. An exact match
+between a credential or write token and the instance ID, a parent key, or
+the canonical group ID returns `InputError` before any request and does not
+spend the grant. A shared substring is not a collision. If a parent read
+succeeds after waiting for a retry or cooldown, discovery and all parent
+checks restart once. If a parent read succeeds after another such wait,
+submission stops with `InputError`; fresh preflight is needed. If the read
+fails, its original error is returned. Preflight is not a reservation.
+
+Results are indexed by the original draft positions. Keep each
+`Created(key, version)` even if other positions are `Failed(code)` or
+`Unknown`. A failure code does not guarantee rollback. An explicit request
+rejection raises a client error and records `Rejected` at every position.
+After the previous `submit` call has ended, inspect `batch.outcomes()`.
+Retry the same operation only if it returns `None`, meaning nothing was
+dispatched. A single-use grant is spent once dispatch begins. Neither a
+repeated-token response nor a matching note proves that a write succeeded.
+The read-only check shares one scan of the requested library on the original
+instance across uncertain positions, retaining each position's response keys
+and candidates separately. A wrong-library receipt cannot change what is
+scanned. Never blindly resubmit the batch or start a replacement batch.
+
+Run the offline personal mixed-result example from `examples/writing`, or the
+[offline group batch example](examples/groups/group_create_batch_test.mbt)
+from `examples/groups`:
+
+```sh
+# From examples/writing:
+moon test --target native ./preview --filter 'submit a mixed note batch*'
+# From examples/groups:
+moon test --target native . --filter '*submits a mixed batch*'
+```
+
+## Submit successive batches of notes with the SDK
+
+`items.create_many(drafts)` prepares any number of standalone or child notes,
+including zero. It copies the drafts without making requests. It keeps the
+original order and splits the inputs into consecutive batches of up to 50;
+51 drafts require two separate `submit_next` calls. Every batch uses the
+same client, selected personal or group library, and fixed service and
+database instance.
+
+Use an explicit grant to **write** to a trusted, controlled loopback service.
+After local validation, `op.submit_next(grant)` rediscovers the instance,
+checks only the distinct parents in the next batch, and dispatches at most
+one POST. A remembered grant can be reused; supply a fresh grant for each
+batch if using single-use grants. Nothing requests permission or submits
+another batch automatically.
+
+Local rejections do not rediscover the instance or add secrets to the
+operation's history. Secrets are retained only once an attempt passes local
+validation, even if it later fails before dispatch. Exact collisions with
+the instance ID, canonical group ID, or current parent keys are rejected
+locally, and matching response keys or recovery candidates are not exposed.
+
+```moonbit
+// Given an operation and an explicitly obtained remembered grant:
+while op.next_index() is Some(_) {
+  op.submit_next(grant)
+  if op.outcomes().iter().any(out => out is Some(Failed(_) | Rejected(_) | Unknown(_))) {
+    break  // Review these outcomes before making another call.
+  }
+}
+```
+
+Wait for each call to finish. If it raises or is cancelled, inspect
+`op.outcomes()` before deciding whether to continue. Each entry corresponds
+to an original draft: `None` means it was not dispatched, and any
+`Unknown.index` is also in the original array. `op.next_index()` gives the
+first undispatched position; `None` does not mean all writes succeeded.
+If the last attempt ended before dispatch, the same position remains next.
+After dispatch, another call only sends the remaining drafts. It does not
+resume or retry a batch that reported `Failed`, `Rejected`, or `Unknown`.
+
+Batches are not atomic together, and operations are not persisted. Matching
+notes are only clues, and the same key reported in two batches does not
+prove idempotence. Verify questionable outcomes manually before attempting
+any replacement write.
+
+Run the synthetic 51-note examples for the
+[personal library](examples/writing/preview/create_many_test.mbt) or a
+[group library](examples/groups/group_create_many_test.mbt):
+
+```sh
+(cd examples/writing && moon test --target native ./preview --filter 'submit 51 notes*')
+(cd examples/groups && moon test --target native . --filter '*submits 51 notes*')
+```
+
+## Inspect the global schema
+
+`zotctl schema get` prints the full JSON document. With `--json` it appears
+under `data`; `meta.zotero_schema_version` identifies the Zotero schema,
+not the CLI envelope version. No library selection or permission is needed.
+
+In the SDK, `let snapshot = client.schema()` in an async function returns
+the document as `snapshot.raw`. Each call checks the instance and version
+at the service root. The same client can reuse a matching download without
+sharing mutable JSON between results. Failed discovery never falls back
+to cached data. A changed instance raises `InstanceChanged`; inconsistent
+schema versions raise `InvalidResponse`.
+
+## Request permission from the CLI
+
+Run `zotctl auth request` only against a trusted local Zotero service.
+Both stdin and stderr must be terminals. Redirecting stdout for `--json`
+is fine. Configuration is validated first (`INVALID_CONFIG`, exit 2).
+With valid settings, `--non-interactive` or either missing terminal
+results in `AUTH_REQUIRED` (exit 3) without contacting Zotero. A desktop
+denial returns `AUTH_DENIED` (exit 3).
+
+Permission applies to editable libraries on that instance. It does not
+guarantee that a particular write will succeed. A successful request
+reports `data.remember` and `data.storage` in JSON:
+
+- `single_use` (false): nothing is saved. Zotero consumes the grant on the
+  first successful write authentication. Zotctl cannot reuse it after the
+  command exits.
+- `saved` (true): the system store confirmed the new credential.
+- `unavailable` (true): saving could not be confirmed. Do not rely on the
+  new credential or assume the old one is unchanged.
+
+There is no plaintext fallback. A single-use grant does not replace an
+existing saved credential. Revoke remembered permissions in Zotero.
+
+## Check for a saved credential
+
+`zotctl auth status --json` identifies the local instance, then checks only
+its entry in the macOS Keychain, Windows Credential Manager or Linux
+Secret Service (requires libsecret). It does not request permission, write
+anything, or test whether the credential still works. Ordinary `status`
+does not consult a credential store. On Windows, the native lookup also
+returns the credential blob. Zotctl clears it before releasing the entry
+and never copies it into the CLI result.
+
+`data.credential_status` is `saved`, `missing` or `unavailable`. All three
+are successful checks (exit 0); `unavailable` means that presence could not
+be determined, including when the server ID exceeds 256 UTF-8 bytes.
+`meta.server_id` identifies the database. Service and configuration errors
+use the same diagnostics as `status`. Use `zotctl auth clear` only with a trusted local service: its reported
+database ID selects the credential to remove. This command forgets the
+local entry, **not** the permission in Zotero. Repeating it when nothing
+is saved succeeds. With `--json`, success reports `missing`. If removal
+cannot be confirmed, it exits 1 with `IO_ERROR`; check the state again.
+Revoke remembered permissions in Zotero itself.
+
+The offline `moon test tests/auth.mbtx --deny-warn` suite builds a separate
+executable with a synthetic provider instead of the OS adapter. It checks
+the fixture identity before using the command. It requires the checkout's
+dependencies to be installed, as for a normal build.
+
+## Request local write permission from the SDK
+
+`client.authorize("Example")` explicitly requests a desktop prompt for
+the bound database. It does not run during reads. The authorization POST
+waits up to 120 seconds and is never automatically retried. The returned
+grant exposes only `server_id` and `remember`, not the key. Zotero consumes
+single-use permission when it authenticates a write, even if it later rejects
+the data. The SDK treats a single-use grant as spent once a write may have
+been dispatched, even if it cannot confirm that Zotero received or
+authenticated the request. Remembered grants can be revoked in Zotero.
+This call does not save keys or establish that any particular library is writable.
+
+Local API reads share four in-flight slots across clients and endpoints in
+one process. Queueing and retry delays do not consume the per-attempt
+transport timeout. An authorization prompt does not occupy a read slot;
+its initial service discovery does.
+
+Within a process, clients sharing a local endpoint respect the longest
+active `Retry-After` from a 429, 502, 503 or 504, including authorization
+responses. Both reads and prompts wait before sending. A wait exceeding
+30 seconds for one dispatch fails with the remaining seconds instead.
+A blocked first attempt has no HTTP status. Decimal seconds and all three
+HTTP date formats are recognized. Cooldowns do not persist across CLI runs.
+
+## Identify a local service
+
+Enable communication with other applications in Zotero's advanced settings.
+Run `zotctl status` for details or use JSON in scripts:
+
+```sh
+moon run cmd/zotctl -- status --json --timeout 10000 --base-url http://localhost:23119/api/
+```
+
+Example response (synthetic):
+
+```json
+{"data":{"desktop_version":"10.0.11","api_version":3,"zotero_schema_version":44,"server_id":"fixture-01"},"meta":{"schema_version":1}}
+```
+
+The defaults above use IPv4 loopback for localhost. Explicit HTTP endpoints
+accept 127.x.x.x or [::1] and the /api/ path. No proxies or redirects are
+used. Transient failures may be retried twice; timeout is per attempt in ms.
+A server delay over 30 seconds stops the command instead.
+
+Success exits 0. With `--json`, runtime errors go to stderr as a single
+document with `error.code`, `error.message` and, when available,
+`error.http_status`. Exit 1 distinguishes `API_DISABLED`, `CONNECTION_FAILED`,
+`TIMEOUT`, `UNSUPPORTED_VERSION`, `INVALID_RESPONSE` and `HTTP_ERROR` by code.
+Invalid settings exit 2; invalid syntax prints usage instead of JSON.
+HTTP 401 exits 3.
+
+Import `"ukeSJTU/zotctl" @sdk` in a Native package. Construction is offline.
+Only the async call contacts the service. Catch `@sdk.ClientError(failure)`
+to inspect the operation, reason, HTTP status and optional retry delay.
+Reuse a client to detect an instance change. Zotero 10 with API v3 is
+required; the reference version is 10.0.11.
+
+```moonbit
+fn main {
+  let client = @sdk.Client::new()
+  let info = client.server_info()
+  println(info.desktop_version)
+}
+```
+
+## Discover library targets
+
+```sh
+zotctl library list
+zotctl library list --start 0 --limit 10 --json
+zotctl library list --all --json
+# On the same Zotero instance, use an exact target returned by the list:
+zotctl library get --library group:7 --json
+```
+
+`library list` starts with `personal`, then lists local groups in service
+order. Group names are not unique: copy the `group:<id>` target, not the
+name. The table shows each group's metadata version and leaves it blank for
+`personal`. These are selectable targets, not a guarantee of read or write
+access. A group's metadata version is not a library version or write condition.
+
+JSON preserves each complete raw group object (including numeric IDs and
+versions) under `data[].group`; for `personal` this value is `null`. Use
+`data[].library` directly in `--library`, especially in runtimes whose JSON
+numbers cannot represent large integers exactly. `meta.server_id` identifies
+the bound instance. The list has no single target and isn't an item selection
+for `--stdin`. `library list` does not accept `--library`; it validates
+configured library targets for syntax only and does not filter the list.
+
+Offsets count `personal` as entry 0. Pass `meta.next_start` as `--start` to
+continue with the same page size. The default size is 20; CLI settings may
+change it. `--all` ignores the configured page size and cannot be combined
+with an explicit `--start` or `--limit`. A full scan keeps the first record
+per group ID and reports the resulting count. It is not a snapshot: groups
+can be skipped or repeated as pages change. If any page fails or the instance
+changes, `--all` emits no partial results.
+
+Native SDK callers use `Client::list_libraries` with the same logical
+pagination or `all=true`. Match `LibraryEntry::Personal` or
+`LibraryEntry::Group(group)` and use the same client to select `personal_library()`
+or `group_library(group.id)` without fetching contents. See the independent
+[Native SDK example](examples/groups/groups_test.mbt).
+
+## Inspect the selected library
+
+```sh
+zotctl library get
+zotctl library get --library personal --json
+zotctl library get --library group:9007199254740993 --json
+```
+
+`library get` uses `--library`, then `ZOTCTL_LIBRARY`, then the config file's
+`library`, and finally `personal`. A group ID must be a positive signed 64-bit
+integer; leading zeros are accepted and removed in output. Each supplied
+value must be valid even if overridden. There is no positional target or
+support for pagination, `--all`, `--keys`, or `--refs`.
+
+The command first identifies the Zotero 10 / Local API v3 instance. For
+`personal`, it only reports the target and server ID; it does not read
+account information. For a group, it reads the metadata directly from
+`GET /api/groups/{id}` on that instance. It does not inspect contents,
+check permissions, access stored credentials, authorize, or fall back to
+another library or endpoint. A group 404 is `HTTP_ERROR`, not `ITEM_NOT_FOUND`.
+An explicit instance change is `INSTANCE_CHANGED` (exit 4).
+
+JSON `data` has the same shape as a `library list` row: `library` is the
+canonical target and `group` is either `null` or the complete raw group metadata.
+The two commands do not share a snapshot; group metadata can change between
+calls. `meta` contains `schema_version`, `server_id` and `library`, not
+pagination or a library version. This output is not an item selection.
+The human-readable group detail also shows the name and sync metadata version;
+that version is not a library version or a write condition, and even a listed
+or readable target does not establish read or write access to its contents.
+
+A target string does not carry an instance ID. When reusing a target across
+processes, compare the JSON `meta.server_id` values and only reuse it on the
+same instance. If the group detail response omits its instance header, the
+CLI reports the instance bound by discovery and sent with the request; the
+detail response does not independently prove its source.
+
+## Read local groups from the SDK
+
+`Client::list_groups` reads one page on Zotero 10 with API v3. It defaults to
+`start=0, limit=20`. Reuse the same client and pass `next_start` to request
+another page. The SDK does not follow response links or scan automatically.
+Offset pagination is not a snapshot: edits between requests can repeat or skip
+groups. An empty page is valid; a malformed page returns an error, not partial
+results.
+
+```moonbit
+async fn read_groups(client : @sdk.Client) -> Unit {
+  let page = client.list_groups(limit=10)
+  for group in page.entries {
+    let id : @sdk.GroupId = group.id
+    println("\{group.server_id.0} / \{id.0}: \{group.name}")
+  }
+  if page.next_start is Some(start) {
+    let next = client.list_groups(start~, limit=10)
+    println("Next page has \{next.entries.length()} groups")
+  }
+}
+```
+
+Names are not unique. `GroupId::parse` accepts canonical positive decimal IDs
+through the signed Int64 maximum. Each entry keeps its raw JSON and the bound
+server ID, even when the page omits the instance header. A different instance
+is an error. The read does not use credentials. A group's `version` tracks
+synced group metadata only: it is not a library version, does not indicate
+access permissions, and cannot be used as a write condition. Group listing has
+no `since` filter or conditional-read variant.
+
+When you already know a group ID, use `Client::get_group` with an ID parsed
+from text or taken from a list entry. It reads one group directly without
+scanning pages. A `GroupId` does not carry its source, so use a client bound
+to the intended Zotero instance.
+
+```moonbit
+async fn read_group(client : @sdk.Client) -> @sdk.Group {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  client.get_group(id)
+}
+```
+
+To select a group library, use `Client::group_library(id)`. This is offline,
+shares the same instance binding and cooldown as the client, and leaves any
+personal-library handle unchanged. Use `Library::notes` to preview and strictly
+replace an existing note in that group with explicit authorization.
+`Library::group_info` uses the shorthand
+`GET /api/groups/{id}` and does not fall back to another route. It rejects a
+personal-library handle with `InputError` before contacting Zotero.
+
+```moonbit
+async fn read_group_library(client : @sdk.Client) -> @sdk.Group {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let library = client.group_library(id)
+  library.group_info()
+}
+```
+
+Either metadata detail response must match the requested ID and report the same sync
+metadata version in its JSON and `Last-Modified-Version` header. As with
+listing, this is not a library version, a write condition, or proof of
+permissions. A detectable instance mismatch is `InstanceChanged`; otherwise
+HTTP 404 is `HttpError` with status 404, not `NotFound`. A 404 without a
+response instance header proves neither which instance answered nor that the
+group is absent from the intended instance.
+
+### Read and revalidate one group item
+
+Use `client.group_library(id).items().get(key)` directly; you don't need to
+read group metadata first. The item identifies its source with `server_id`
+and `library` (`Group(id)` for a group, `Personal` for the personal library).
+The same key can refer to different items in different libraries.
+
+```moonbit
+async fn read_group_item(client : @sdk.Client) -> Unit {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let items = client.group_library(id).items()
+  let cached = items.get(@sdk.ItemKey::parse("ABCD2345"))
+  let current = if cached.version.0 == 0L {
+    cached
+  } else {
+    match items.get_if_modified(cached.key, cached) {
+      NotModified => cached // HTTP 304: keep the cached item
+      Modified(item) => item
+    }
+  }
+  match current.library {
+    Group(group) => println("\{current.server_id.0} / group \{group.0}: \{current.key.0}")
+    Personal => fail("expected a group item")
+  }
+}
+```
+
+Revalidation checks the key and object version first: a different key or a
+nonpositive version returns `InputError`. A different library then returns
+`LibraryMismatch`. Neither check contacts Zotero. The instance is checked
+last; a mismatch returns `InstanceChanged`. Changes to `item.raw` don't change
+the cache identity. In exhaustive matches, handle the new `LibraryId::Group` and
+`Reason::LibraryMismatch` variants. The shared CLI error mapping for the latter
+is `LIBRARY_MISMATCH` (exit 2). For reads and exports, the CLI accepts a group target for
+[`item get`](#read-an-item-by-key), [`item list`](#browse-library-items),
+[`item children`](#read-direct-item-children), [`search`](#search-across-pages)
+and [`export`](#export-selected-books-and-articles). For writes, see the CLI
+warnings for [`note create`](#preview-a-note-from-the-terminal),
+[`note update`](#replace-an-existing-note-from-the-terminal) and
+[`note append`](#append-to-an-existing-note-from-the-terminal). Without
+`--dry-run`, a configured group can be written without confirmation.
+
+A group item detail 404 returns `NotFound` with the requested key; it does not
+distinguish a missing group from a missing item. Without a response instance
+header, a 404 is not proof of which instance answered. Neither read falls
+back to the personal library.
+
+### List group items and revalidate a page
+
+Use `items.list()` for a raw group item page or `items.list(top=true)` for
+only the top-level route. Raw pages keep the server order and duplicate
+entries; `top` still includes independent attachments. Each entry identifies
+its group and instance. `since` filters changed objects, not deletions; a 200
+empty page is a valid result with its own library version. Use `all=true` to
+keep the first occurrence of each key across pages. This is not a snapshot:
+concurrent changes can skip items, and a changed page version adds the
+`LIBRARY_CHANGED` warning. The aggregate is not a reusable page cache.
+
+```moonbit
+async fn check_group_page(client : @sdk.Client) -> @sdk.Page[@sdk.Item] {
+  let id = @sdk.GroupId::parse("9007199254740993")
+  let items = client.group_library(id).items()
+  let cached = items.list(top=true, limit=10)
+  if cached.version.0 <= 0L {
+    return cached
+  }
+  match items.list_if_modified(cached, top=true, limit=10) {
+    NotModified => cached
+    Modified(page) => page
+  }
+}
+```
+
+Revalidation uses a positive **library** version from one raw page, not an
+object or group metadata version. Reuse the same instance, library, and query:
+`top`, `since` (omitted is different from `0`), keyword, sort, effective
+sort direction, start, and limit. Empty pages retain this identity, and changing
+`entries` cannot change it. Bad options or an unsuitable cache raise
+`InputError` before a wrong library raises `LibraryMismatch`. Both checks are
+local. The instance is checked last; an unbound client must discover it first.
+Only HTTP 304 means `NotModified`; a 200 page can still be empty. A list 404
+is `HttpError`, not proof that the group is missing. Neither list method reads
+group metadata first or falls back to the personal library.
+
+### Read direct item children with the SDK
+
+Call `Items::children(parent)` on the selected personal or group library.
+Pass a bibliography key to read its direct notes and attachments, then pass an
+attachment's own key to read any direct annotations returned by the service.
+This does not read the parent, recurse, or make separate content requests.
+Fields already present in the response, such as inline note HTML, are
+preserved in `Item.raw`. The CLI exposes this read as
+[`item children`](#read-direct-item-children).
+
+```moonbit
+async fn read_attachment_children(
+  client : @sdk.Client,
+  attachment : @sdk.ItemKey,
+) -> @sdk.Page[@sdk.Item] {
+  let group = @sdk.GroupId::parse("9007199254740993")
+  client.group_library(group).items().children(attachment, limit=10)
+}
+```
+
+Rows must belong to that library and point directly to the requested key.
+`Item.library` and `Item.server_id` identify the returned rows; an empty page
+has the request's `server_id` and the reported library version, but no item
+from which to read `Item.library`. If the response omits the instance header,
+`server_id` records the request binding, not independent proof of which
+instance answered. A successful empty page does not prove that the parent
+exists or that there are no annotations. Zotero may omit annotations from
+this endpoint; the synthetic example does not establish desktop support.
+HTTP 404 is `HttpError`, not proof that the parent is missing.
+
+Single pages preserve order and duplicates. `all=true` keeps the first row
+for each key and the last page's library version; concurrent changes are not
+a snapshot and a changed page version adds `LIBRARY_CHANGED`. `since` filters
+changed objects, not deletions. Like raw lists, these pages have no `sources`
+map entries, but neither single nor aggregate children pages can be used with
+`list_if_modified`.
+
+### Read selected group items by key
+
+Call `client.group_library(id).items().get_many(keys)` for one or more keys.
+As in the personal library, each distinct input string appears at its first
+zero-based input index. Unselected children are ignored, and selecting a child
+does not select its parent. `Missing` means the key was not found in a
+successful scan of its batch, including a 200 empty page. A request or protocol
+failure (including HTTP 404) aborts the whole lookup without a partial report.
+If all input keys are invalid, they are handled locally and the report has
+no server ID or library version. When at least one key is valid and the scan
+succeeds, the report carries the library version from the last page. Traversal
+is not a snapshot: `LIBRARY_CHANGED` warns of a version change between pages
+or batches.
+
+### Search group items
+
+Use `client.group_library(id).items().search(query)` to search a selected
+group without reading its metadata first. A child may be the only hit:
+missing ancestors are read from the same group and bound instance, never from
+the personal library. By default, search merges hits into their owning
+bibliographies. With `include_children`, it returns the actual hits instead.
+Author and year filters use the owning bibliography before final pagination.
+`sources` maps each result key on the returned page to the matching keys,
+including the result itself if it was a direct hit. Search is not a snapshot:
+`LIBRARY_CHANGED` warns of version changes between candidate pages, and the
+page reports the last candidate page's version. A search page cannot be used
+as a conditional list cache. A failure returns no partial page. A missing
+ancestor reports the usual item `NotFound`, which does not establish that
+the group itself is absent.
+
+### Export selected group bibliographies
+
+Call `client.group_library(id).items().export_items(keys, BibTeX)` with parsed
+keys, or use `export_keys` for raw strings. Preflight and native conversion use
+only that group and the client's bound instance. See
+[Export selected books and articles](#export-selected-books-and-articles)
+for CLI examples and selection rules. The SDK supports
+[previewing and submitting one group note](#submit-one-note-with-the-sdk)
+and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
+[successive group batches](#submit-successive-batches-of-notes-with-the-sdk).
+Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-from-the-sdk)
+or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
+[submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
+authorization. In the selected library, the CLI can
+[create a note](#preview-a-note-from-the-terminal),
+[replace an existing note](#replace-an-existing-note-from-the-terminal) or
+[append to an existing note](#append-to-an-existing-note-from-the-terminal).
+A group selected by environment or config is also a write target. Use
+`--dry-run` to preview without attempting a write.
+
+The independent Native SDK examples use synthetic loopback services.
+[Group reads](examples/groups/groups_test.mbt) cover library discovery, group
+metadata, single-item and multi-key reads, top-level pages with conditional
+304, direct children including a synthetic annotation, search through a child
+note, BibTeX export, and child-note creation preview. The
+[group creation example](examples/groups/group_create_test.mbt) explicitly
+requests a grant and submits a child note. The
+[group batch example](examples/groups/group_create_batch_test.mbt) submits one
+batch and checks the mixed report and recovery evidence. The
+[group multi-batch example](examples/groups/group_create_many_test.mbt)
+explicitly submits 51 notes in two batches:
+
+```sh
+(cd examples/groups && moon test --target native --deny-warn .)
+```
+
+## Read an item by key
+
+Replace the sample key with an existing key. Keys have eight characters:
+uppercase A–Z except O, and digits 2–9. To read from a group, replace
+`GROUP_ID` with its numeric ID.
+
+```sh
+zotctl item get ABCD2345
+zotctl item get ABCD2345 --library "group:$GROUP_ID" --json
+```
+
+For `item get` (single or multiple keys), `item list`, `item children`,
+`search` and `export`, `--library` overrides `ZOTCTL_LIBRARY`, then the
+config file's `library`, then the default `personal`.
+Use `personal` or `group:<id>`. A group ID must be positive ASCII decimal and
+fit in a signed 64-bit integer. Leading zeros are accepted (`group:0007` is
+reported as `group:7`). These commands check all supplied settings, including
+ones overridden by another source. `config get` and `config list` still show
+library strings as configured; use `config unset library` on the offending
+file to remove an old out-of-range value.
+
+On success, human-readable output identifies the library. JSON preserves the
+original item in `data`, including unknown fields and exact numbers. `meta`
+identifies the server, selected library and output schema. An invalid single
+key exits 2 before any request. For a missing item, the command exits 1. With
+`--json`, stderr reports `ITEM_NOT_FOUND`, HTTP status 404, and the requested
+library and key in `error.details`. Human-readable stderr says `Item not found`
+without the library or key. A group 404 does not establish whether the group
+itself is missing. A changed instance exits 4 with `INSTANCE_CHANGED`. Reads
+never fall back to another library.
+
+```moonbit
+fn main {
+  let items = @sdk.Client::new().personal_library().items()
+  let key = @sdk.ItemKey::parse("ABCD2345")
+  let cached = items.get(key)
+  let current = match items.get_if_modified(key, cached) {
+    NotModified => cached
+    Modified(item) => item
+  }
+  println(current.item_type)
+}
+```
+
+Only revalidate a positive object version from the same key, library and
+database instance. A 304 response does not carry a new object. Inspect
+`item.data` for typed bibliography fields or `item.raw` for the entire object.
+
+## Read multiple explicit keys
+
+```sh
+zotctl item get ABCD2345 EFGH5678 ABCD2345 --json
+```
+
+Two or more arguments select batch mode. Each distinct key keeps its first
+zero-based input index. Extra children are ignored unless explicitly selected.
+The JSON `data` array contains `Found` rows with an `item`, or `Failed` rows
+with `error.code` set to `INVALID_INPUT` or `ITEM_NOT_FOUND`. Exit 5 means
+at least one row failed. A request failure emits no partial report.
+Group tables identify the target library. JSON always includes the selected
+library; if every key is invalid, there is no request and the server ID and
+library version are `null`.
+
+The SDK's `Items::get_many` also accepts a single key. Inspect each entry's
+`result` for `Found(item)`, `InvalidKey` or `Missing`. Invalid keys stay local.
+
+## Browse library items
+
+```sh
+zotctl item list --library personal --start 0 --limit 20 --json
+zotctl item list --library "group:$GROUP_ID" --top --keyword "forest" --sort title --direction asc
+zotctl item list --library "group:$GROUP_ID" --since 42 --all --json
+```
+
+The [same library settings as `item get`](#read-an-item-by-key) select the
+library. Neither the list nor `--top` reads group metadata, fetches item
+details, or falls back to personal data. A list 404 reports `HTTP_ERROR`,
+not proof that a group is missing.
+
+Unlike search, a page lists raw objects in server order, including duplicate
+keys and children, without resolving parents. `--top` selects top-level
+objects, including standalone attachments. A single page defaults to 20
+objects; follow `meta.next_start` even after a short page. `--all` ignores
+the configured page length and cannot be combined with explicit bounds. It
+keeps the first copy of each key and warns if the library version changes
+during traversal. JSON and `--refs` preserve the selected library and server
+identity even when the result is empty. A failed request produces no partial
+results.
+
+`--since N` filters for objects newer than N. An empty result is a normal
+page with a library version, not a deletion log. For cache validation instead,
+pass a single page from `items.list(top=true)` to
+`items.list_if_modified(page, top=true)` with the same options and instance.
+The cached library version must be positive. Only a 304 means `NotModified`;
+a 200 returns `Modified(page)`, even for an empty page.
+
+## Read direct item children
+
+`zotctl item children KEY` takes one parent key and uses the
+[same library settings as `item get`](#read-an-item-by-key). A bibliography
+can return its direct notes and attachments. Take an attachment key from the
+first result and use the same library in the second command:
+
+```sh
+LIBRARY="group:$GROUP_ID"
+zotctl item children ABCD2345 --library "$LIBRARY" --json
+# Replace FILE2345 with an attachment key from the first result.
+zotctl item children FILE2345 --library "$LIBRARY" --json
+```
+
+Compare `meta.server_id` before combining results from separate commands.
+This read does not fetch the parent, recurse, or make separate content
+requests. The table does not show inline note HTML, but `--json` preserves
+raw objects, which may include note bodies. Use `--keys` or `--refs` to
+select keys without printing bodies.
+
+Use `--start`, `--limit`, `--sort`, `--direction` and `--since` as with
+`item list` (defaults: start 0, configured limit or 20, `dateModified desc`).
+A single page preserves order and duplicate keys; follow `meta.next_start`
+even after a short page. `--all` ignores the configured limit and cannot be
+combined with explicit `--start` or `--limit`. It keeps the first occurrence
+of each key and reports `LIBRARY_CHANGED` if the version changes between
+pages. `--since` filters changed objects, not deletions. A failed request
+produces no partial output. HTTP 404 is `HTTP_ERROR`, not proof of a missing
+parent.
+
+Only annotations returned by the service are visible. An empty page does not
+prove the parent exists or that it has no annotations, and the synthetic tests
+do not establish what Zotero Desktop returns. On empty pages JSON and `--refs`
+still identify the **selected** library, not independently observed item
+provenance. If the response omits the instance header, `meta.server_id` records
+the request binding only, not independent proof of which instance answered.
+
+## Read an attachment location from the SDK
+
+Use an existing attachment key and the same library handle that supplied it:
+
+```moonbit
+async fn read_location(
+  library : @sdk.Library,
+  key : @sdk.ItemKey,
+) -> @sdk.AttachmentLocation {
+  // Keep the returned URL private. Do not print or open it.
+  library.attachments().file_url(key)
+}
+```
+
+`file_url` reads `/items/{key}/file/view/url`. It requires a 200 `text/plain`
+response (optionally with a single `charset=utf-8` parameter) and a body
+containing exactly one URL in UTF-8, without a BOM, whitespace, or newline.
+`file_location` and `view_location` have the same signature but read the
+302 `Location` header from `/items/{key}/file` and `/items/{key}/file/view`,
+respectively. None falls back to another endpoint.
+
+All three use the selected personal or group library without an item or
+parent lookup. They require a matching, unambiguous instance header and
+return the original encoded URL with the request's instance, library and
+key. These fields do not prove file existence, accessibility, ownership,
+or path safety.
+
+The SDK neither follows redirects nor decodes the URL to a path, checks the
+file system, or opens a file. Treat the URL as sensitive and do not log it.
+Only `file:///` URLs with a nonempty local path and conservative ASCII URI
+syntax are accepted (drive letters and percent escapes are allowed, except
+`%00`). A literal comma is rejected because repeated HTTP headers are joined
+with commas; some real filenames containing commas may therefore not be
+supported, though `%2C` is accepted. Raw spaces, non-ASCII characters, query
+and fragment syntax, and remote authorities are rejected. Percent escapes
+are not a guarantee of valid UTF-8 or a safe path.
+
+Without an explicit instance conflict, a 400 or 404 is `HttpError`. If the
+response identifies a different instance, `InstanceChanged` takes precedence.
+A 404 does not distinguish a missing item from a missing group. These reads
+are SDK-only; CLI file availability checks are separate and not implemented
+by these methods. The [independent group example](examples/groups/group_attachment_test.mbt)
+uses only a synthetic loopback service and does not establish desktop or
+filesystem behavior:
+
+```sh
+(cd examples/groups && moon test --target native --deny-warn . --filter '*group attachment*')
+```
+
+## Search across pages
+
+```sh
+zotctl search --author Smith --year 2024 --limit 2 --json
+zotctl search "attention" --library "group:$GROUP_ID" --fulltext --year 2020..2025 --all
+```
+
+Search accepts the same library settings as `item get` and `item list`.
+Zotero handles keywords and sorting (`--sort dateModified --direction desc`
+by default). Add `--fulltext` to include indexed text. Zotctl reads candidate
+pages in order and resolves child hits to their parent bibliography. It reads
+missing ancestors from the selected library and instance, without reading
+group metadata first or falling back to personal data. It filters by author
+and year before applying `--start` and `--limit` (0 and the configured page
+size, which defaults to 20). This may require a full library scan. Use
+`--include-children` to see the individual matches instead; author and year
+still apply to the owning bibliography. Author substrings match personal or
+institutional authors, ignoring ASCII case and repeated whitespace. Years
+use the first standalone four-digit year in the bibliographic date.
+
+`--all` ignores the configured page size and cannot be combined with
+explicit page bounds. Tables identify the selected library on each row.
+JSON preserves the raw item objects and includes the selected library,
+server ID and last candidate page's library version, even for empty results.
+`meta.total` counts final matches, `meta.next_start` is null on the last page,
+and `meta.sources` maps only the returned results to their matching keys.
+`LIBRARY_CHANGED` warns that a scan may be incomplete; run it again against a
+stable library. A missing ancestor reports `ITEM_NOT_FOUND` with the selected
+library and requested key in JSON diagnostics. Failed searches return no
+partial results.
+
+```moonbit
+fn main {
+  let items = @sdk.Client::new().personal_library().items()
+  let query = @sdk.ItemQuery::new(author="Smith", year="2024")
+  let page = items.search(query, limit=2)
+  for item in page.entries {
+    println(item.key.0)
+  }
+}
+```
+
+## Pipe a selection
+
+```sh
+zotctl search "forest" --library personal --all --refs | zotctl export --library personal --stdin -o references.bib
+zotctl item list --library personal --top --keys | zotctl export --library personal --stdin
+zotctl search "forest" --library "group:$GROUP_ID" --all --refs |
+  zotctl export --library "group:$GROUP_ID" --stdin -o group-references.bib
+```
+
+Use `--refs` to carry the server ID and library with the ordered keys.
+`export --stdin` reads through EOF and validates the entire selection before
+contacting Zotero. It rejects a different library (`LIBRARY_MISMATCH`) before
+checking the instance (`INSTANCE_CHANGED`). Select the same library on both
+ends; export never adopts the source library. Bare keys, one per line, are
+looked up only in the receiving library without verifying their source.
+Using the wrong receiving library can select unrelated items with the same
+keys. Prefer `--refs` when possible. Empty selections cannot be exported.
+
+`search`, `item list`, `item get` and `item children` emit selections only on
+complete success. Use `--keys` or `--refs` for selections. `--json` returns
+item objects, not a selection accepted by `export --stdin`. Check both
+process exit codes: stdin cannot reveal the producer's exit status or detect
+a bare list truncated exactly between complete lines. A list can include
+non-bibliographic items, which the exporter rejects. Producing a selection
+with `item children` does not make child items eligible for BibTeX export.
+
+## Export selected books and articles
+
+```sh
+zotctl export ABCD2345 EFGH5678 --format bibtex
+zotctl export ABCD2345 EFGH5678 -o references.bib
+zotctl export ABCD2345 EFGH5678 --library "group:$GROUP_ID" -o group-references.bib
+```
+
+CLI export accepts explicit keys or `--stdin`. The receiving library is
+selected by `--library`, then `ZOTCTL_LIBRARY`, then the config field
+`library`, with `personal` as the default. Group reads and conversion stay
+in the selected group; there is no personal fallback.
+
+In the selected personal or group library, the SDK's `Items::export_items`
+takes parsed keys and `BibTeX`. `Items::export_keys` accepts strings and
+reports malformed keys alongside missing or non-bibliographic selections
+in `ExportInputError`, using each distinct input's first zero-based index.
+Only top-level bibliographic items are eligible. An empty selection has no
+per-key issues; any selection issue or failed request during preflight stops
+before conversion. Selection errors exit 2 in the CLI.
+
+After preflight, the SDK requests one native conversion for the whole
+selection on the bound instance. This is not a snapshot: changes in library
+version between preflight pages do not prevent conversion. Zotero controls
+final order and citation keys. The SDK checks record boundaries, count and
+key uniqueness before returning the native text unchanged. It does not check
+LaTeX syntax or infer which object produced each record. A response without
+an instance header is accepted but cannot establish its source.
+
+Without `-o`, stdout contains only the validated text. Use `-o` rather than
+shell redirection to protect existing output: the CLI writes an exclusive
+sibling file ending in `.zotctl.tmp`, closes it and renames it over the target.
+An existing temporary file blocks the operation and is left untouched.
+
 ## Development
 
 The default build target is Native. The root package contains the SDK.
@@ -41,6 +1388,13 @@ moon fmt --check
 moon check --deny-warn
 moon test
 moon build --release
+moon test tests/item.mbtx --deny-warn
+moon test tests/children.mbtx --deny-warn  # direct children and synthetic attachment annotations
+moon test tests/search.mbtx --deny-warn
+moon test tests/export.mbtx --deny-warn
+moon test tests/config.mbtx --deny-warn
+moon test tests/library.mbtx --deny-warn  # library discovery and details against a synthetic service
+moon test tests/status.mbtx --deny-warn  # exercises the release binary on loopback
 ```
 
 The release build prints the executable path. Run that file with `demo` or

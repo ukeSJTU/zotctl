@@ -1,12 +1,379 @@
 // Generated file, DON'T EDIT IT
 package "ukeSJTU/zotctl"
 
+import {
+  "moonbitlang/core/bigint",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+}
+
 // Values
 pub const VERSION : String = "0.1.0"
 
 // Errors
+#derive(@debug.Debug)
+pub suberror ClientError {
+  ClientError(Failure)
+}
+
+pub suberror ExportInputError {
+  ExportInputError(String, Array[ExportIssue])
+}
+
+pub suberror ExportValidationError {
+  ExportValidationError(String, Int32, ExportValidationReason)
+}
 
 // Types and methods
+pub struct AttachmentLocation {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  url : String
+}
+
+type Attachments
+pub async fn Attachments::file_location(Self, ItemKey) -> AttachmentLocation
+pub async fn Attachments::file_url(Self, ItemKey) -> AttachmentLocation
+pub async fn Attachments::view_location(Self, ItemKey) -> AttachmentLocation
+
+pub struct Authorization {
+  server_id : ServerId
+  remember : Bool
+  // private fields
+}
+
+pub struct BibliographicData {
+  title : String
+  date : String
+  doi : String?
+  url : String
+  abstract_note : String
+  tags : Array[String]
+  collections : Array[CollectionKey]
+  creators : Array[Creator]
+}
+pub fn BibliographicData::year(Self) -> String?
+
+type Client
+pub async fn Client::authorize(Self, String) -> Authorization
+pub async fn Client::get_group(Self, GroupId) -> Group
+pub fn Client::group_library(Self, GroupId) -> Library
+pub async fn Client::list_groups(Self, start? : Int32, limit? : Int32) -> GroupList
+pub async fn Client::list_libraries(Self, start? : Int32, limit? : Int32, all? : Bool) -> LibraryList
+pub fn Client::new(base_url? : String, timeout_ms? : Int32) -> Self raise ClientError
+pub fn Client::personal_library(Self) -> Library
+pub async fn Client::schema(Self) -> Schema
+pub async fn Client::server_info(Self) -> ServerInfo
+
+pub struct CollectionKey(String)
+
+pub enum ConditionalRead[T] {
+  Modified(T)
+  NotModified
+}
+
+type CreateBatchOperation
+pub fn CreateBatchOperation::outcomes(Self) -> Array[CreateOutcome]?
+pub async fn CreateBatchOperation::submit(Self, Authorization) -> Array[CreateOutcome]
+
+type CreateManyOperation
+pub fn CreateManyOperation::next_index(Self) -> Int32?
+pub fn CreateManyOperation::outcomes(Self) -> Array[CreateOutcome?]
+pub async fn CreateManyOperation::submit_next(Self, Authorization) -> Unit
+
+type CreateOperation
+pub fn CreateOperation::outcome(Self) -> CreateOutcome?
+pub async fn CreateOperation::submit(Self, Authorization) -> CreateOutcome
+
+pub enum CreateOutcome {
+  Created(ItemKey, ObjectVersion)
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedCreate)
+}
+
+pub struct CreatePreview {
+  server_id : ServerId
+  library : LibraryId
+  parent : ItemKey?
+  parent_version : ObjectVersion?
+  after : @json.Json
+}
+
+pub enum Creator {
+  Person(String, String, String)
+  Institution(String, String)
+}
+
+pub(all) enum ExportFormat {
+  BibTeX
+}
+
+pub enum ExportInputReason {
+  InvalidKey
+  Missing
+  NotBibliography
+}
+
+pub struct ExportIssue {
+  index : Int32
+  key : String
+  reason : ExportInputReason
+}
+
+pub enum ExportValidationReason {
+  DuplicateKey
+  Syntax
+  CountMismatch
+  MediaType
+  Encoding
+}
+
+#derive(@debug.Debug)
+pub struct Failure {
+  operation : String
+  item_key : ItemKey?
+  reason : Reason
+  http_status : Int32?
+  retry_after_seconds : @bigint.BigInt?
+}
+
+pub struct Group {
+  server_id : ServerId
+  id : GroupId
+  version : GroupMetadataVersion
+  name : String
+  raw : @json.Json
+}
+
+pub struct GroupId(Int64)
+pub fn GroupId::parse(String) -> Self raise ClientError
+
+pub struct GroupList {
+  entries : Array[Group]
+  total : Int32
+  start : Int32
+  limit : Int32
+  next_start : Int32?
+}
+
+pub struct GroupMetadataVersion(Int64)
+
+pub struct Item {
+  key : ItemKey
+  library : LibraryId
+  server_id : ServerId
+  version : ObjectVersion
+  item_type : String
+  data : ItemData
+  raw : @json.Json
+}
+
+pub enum ItemData {
+  Bibliography(BibliographicData)
+  Note
+  Attachment
+  Annotation
+  Unknown
+}
+
+#derive(@debug.Debug)
+pub struct ItemKey(String)
+pub fn ItemKey::parse(String) -> Self raise ClientError
+
+pub(all) struct ItemQuery {
+  author : String?
+  year : String?
+  keyword : String
+  fulltext : Bool
+  sort : String
+  direction : String?
+  include_children : Bool
+}
+pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
+
+type Items
+pub async fn Items::children(Self, ItemKey, start? : Int32, limit? : Int32, all? : Bool, sort? : String, direction? : String, since? : Int64) -> Page[Item]
+pub fn Items::create(Self, NewItem) -> CreateOperation
+pub fn Items::create_batch(Self, Array[NewItem]) -> CreateBatchOperation raise ClientError
+pub fn Items::create_many(Self, Array[NewItem]) -> CreateManyOperation
+pub async fn Items::export_items(Self, Array[ItemKey], ExportFormat) -> String
+pub async fn Items::export_keys(Self, Array[String], ExportFormat) -> String
+pub async fn Items::get(Self, ItemKey) -> Item
+pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item]
+pub async fn Items::get_many(Self, Array[String]) -> LookupReport
+pub async fn Items::list(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> Page[Item]
+pub async fn Items::list_if_modified(Self, Page[Item], start? : Int32, limit? : Int32, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> ConditionalRead[Page[Item]]
+pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
+pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
+
+type Library
+pub fn Library::attachments(Self) -> Attachments
+pub async fn Library::group_info(Self) -> Group
+pub fn Library::items(Self) -> Items
+pub fn Library::notes(Self) -> Notes
+
+pub enum LibraryEntry {
+  Personal
+  Group(Group)
+}
+
+pub enum LibraryId {
+  Personal
+  Group(GroupId)
+}
+
+pub struct LibraryList {
+  server_id : ServerId
+  entries : Array[LibraryEntry]
+  start : Int32
+  total : Int32
+  limit : Int32?
+  next_start : Int32?
+}
+
+pub struct LibraryVersion(Int64)
+
+pub struct Lookup {
+  index : Int32
+  key : String
+  result : LookupResult
+}
+
+pub struct LookupReport {
+  entries : Array[Lookup]
+  server_id : ServerId?
+  version : LibraryVersion?
+  warnings : Array[String]
+}
+
+pub enum LookupResult {
+  Found(Item)
+  InvalidKey
+  Missing
+}
+
+type NewItem
+pub fn NewItem::note(NoteBody, parent? : ItemKey) -> Self raise ClientError
+pub fn NewItem::to_json(Self) -> @json.Json
+
+pub(all) enum NoteBody {
+  Text(String)
+  Html(String)
+}
+
+pub enum NoteUpdateCheck {
+  NotChecked
+  Missing
+  Current(NoteUpdateCurrent)
+}
+
+pub struct NoteUpdateCurrent {
+  version : ObjectVersion
+  same_parent : Bool
+  matches_before : Bool
+  matches_after : Bool
+}
+
+type NoteUpdateOperation
+pub fn NoteUpdateOperation::outcome(Self) -> NoteUpdateOutcome?
+pub async fn NoteUpdateOperation::submit(Self, Authorization) -> NoteUpdateOutcome
+
+pub enum NoteUpdateOutcome {
+  Updated(ObjectVersion)
+  Unchanged
+  NotFound
+  Failed(Int32)
+  Rejected(Failure)
+  Unknown(UnconfirmedNoteUpdate)
+  VersionConflict(NoteUpdateCheck)
+}
+
+pub struct NoteUpdatePreview {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  parent : ItemKey?
+  version : ObjectVersion
+  before : String
+  after : String
+  changed : Bool
+}
+
+type Notes
+pub async fn Notes::preview_append(Self, ItemKey, NoteBody) -> NoteUpdatePreview
+pub async fn Notes::preview_update(Self, ItemKey, NoteBody) -> NoteUpdatePreview
+pub fn Notes::update(Self, NoteUpdatePreview) -> NoteUpdateOperation
+
+pub struct ObjectVersion(Int64)
+
+pub struct Page[T] {
+  start : Int32
+  limit : Int32?
+  entries : Array[T]
+  total : Int32
+  next_start : Int32?
+  version : LibraryVersion
+  server_id : ServerId
+  warnings : Array[String]
+  sources : Map[String, Array[String]]
+  // private fields
+}
+
+#derive(Eq, @debug.Debug)
+pub enum Reason {
+  InputError
+  NotFound
+  ApiDisabled
+  AuthRequired
+  AuthDenied
+  ReadOnly
+  HttpError
+  InvalidResponse
+  UnsupportedVersion
+  InstanceChanged
+  LibraryMismatch
+  Connection
+  Timeout
+}
+
+pub struct Schema {
+  server_id : ServerId
+  zotero_schema_version : Int32
+  raw : @json.Json
+}
+
+pub struct ServerId(String)
+
+pub struct ServerInfo {
+  desktop_version : String
+  api_version : Int32
+  zotero_schema_version : Int32
+  server_id : ServerId
+}
+
+pub struct UnconfirmedCreate {
+  server_id : ServerId
+  library : LibraryId
+  index : Int32
+  parent : ItemKey?
+  parent_version : ObjectVersion?
+  failure : Failure
+  response_keys : Array[ItemKey]
+  candidates : Array[ItemKey]
+  checked_complete : Bool
+}
+
+pub struct UnconfirmedNoteUpdate {
+  index : Int32
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  version : ObjectVersion
+  failure : Failure
+  check : NoteUpdateCheck
+}
 
 // Type aliases
 

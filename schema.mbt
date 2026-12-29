@@ -1,0 +1,100 @@
+///|
+priv struct SchemaSnapshot {
+  id : ServerId
+  version : Int32
+  text : String
+}
+
+///|
+/// A complete global schema snapshot, not a library version.
+pub struct Schema {
+  server_id : ServerId
+  zotero_schema_version : Int32
+  raw : Json
+}
+
+///|
+/// Discover the current instance and read its global schema.
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let read : async () -> @zotctl.Schema = () => client.schema()
+///   ignore(read)
+/// }
+/// ```
+pub async fn Client::schema(self : Client) -> Schema {
+  let info = self.server_info()
+  let id = info.server_id
+  let version = info.zotero_schema_version
+  if self.schema_snapshot is Some(cached) &&
+    cached.id.0 == id.0 &&
+    cached.version == version {
+    return {
+      server_id: id,
+      zotero_schema_version: version,
+      raw: @json.parse(cached.text, preserve_number_repr=true),
+    }
+  }
+  let (_, headers) = self.bound_headers()
+  let reply = self.read({
+    url: self.url + "schema",
+    headers,
+    operation: "schema",
+    require_instance_on_success: false,
+  })
+  guard reply.status == 200 else {
+    let reason = match reply.status {
+      401 => AuthRequired
+      501 => UnsupportedVersion
+      412 => InstanceChanged
+      200..<300 | 304 => InvalidResponse
+      _ => HttpError
+    }
+    raise diagnostic(reason, operation="schema", status=reply.status)
+  }
+  let invalid = diagnostic(
+    InvalidResponse,
+    operation="schema",
+    status=reply.status,
+  )
+  guard reply.headers.get("Zotero-Server-ID") == Some(id.0) &&
+    reply.headers.get("Zotero-Schema-Version") is Some(h) &&
+    decimal(h) == Some(version) else {
+    raise invalid
+  }
+  let text = @utf8.decode(reply.body) catch { _ => raise invalid }
+  let raw = @json.parse(
+    text,
+    preserve_number_repr=true,
+    reject_duplicate_keys=true,
+  ) catch {
+    _ => raise invalid
+  }
+  guard raw is { "version": v, "itemTypes": Array(types), .. } &&
+    v.stringify() == version.to_string() &&
+    !types.is_empty() else {
+    raise invalid
+  }
+  let seen : Set[String] = Set([])
+  for entry in types {
+    guard entry
+      is {
+        "itemType": String(name),
+        "fields": Array(_),
+        "creatorTypes": Array(_),
+        ..
+      } &&
+      !name.trim().is_empty() &&
+      !seen.contains(name) else {
+      raise invalid
+    }
+    seen.insert(name)
+  }
+  self.schema_snapshot = Some({ id, version, text, })
+  {
+    server_id: info.server_id,
+    zotero_schema_version: info.zotero_schema_version,
+    raw,
+  }
+}

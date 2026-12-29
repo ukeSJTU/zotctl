@@ -1,0 +1,405 @@
+///|
+pub struct ServerId(String)
+
+///|
+pub struct ServerInfo {
+  desktop_version : String
+  api_version : Int32
+  zotero_schema_version : Int32
+  server_id : ServerId
+}
+
+///|
+priv struct Reply {
+  status : Int32
+  headers : Map[@http.CaseInsensitiveString, String]
+  body : Bytes
+}
+
+///|
+priv struct Request {
+  url : String
+  operation : String
+  headers : Map[@http.CaseInsensitiveString, String]
+  require_instance_on_success : Bool
+}
+
+///|
+struct Client {
+  mut instance : ServerId?
+  mut schema_snapshot : SchemaSnapshot?
+  url : String
+  timeout : Int32
+  service : String
+  cooldowns : Map[String, BigInt]
+  now_ms : () -> Int64
+  wait : async (Int32) -> Unit noraise
+  send : async (Request, Int32) -> Reply
+  open_creation : async (String, Request) -> CreationWire
+  send_auth : async (Request, Bytes, Int32) -> Reply
+}
+
+///|
+fn transport_reason(e : Error) -> Reason {
+  if e is @async.TimeoutError {
+    Timeout
+  } else {
+    Connection
+  }
+}
+
+///|
+fn Request::conflicts(
+  self : Request,
+  actual : String,
+  expected : String,
+) -> Bool {
+  // Schema validates a missing or blank identity with the other required headers.
+  actual != expected &&
+  (self.operation != "schema" || !actual.trim().is_empty())
+}
+
+///|
+fn Request::rejects_malformed_headers(self : Request) -> Bool {
+  self.operation == GET_GROUP ||
+  self.operation == GROUP_INFO ||
+  self.attachment_read_mode() is Some(_)
+}
+
+///|
+async fn get(req : Request, timeout : Int32) -> Reply {
+  let mut status = None
+  let attachment_source = req.attachment_read_mode().map(mode => mode.source())
+  @async.with_timeout(timeout, () => {
+    let (header, body) = @http.get_stream(req.url, headers=req.headers)
+    defer body.close()
+    status = Some(header.code)
+    let instance = header.headers.get("Zotero-Server-ID")
+    let attachment_success = attachment_source.filter(source => {
+      header.code == source.status()
+    })
+    if attachment_success is Some(_) {
+      // The HTTP parser joins repeated headers with a comma, even when
+      // the resulting value would equal the root discovery's instance ID.
+      guard instance is Some(id) && !id.trim().is_empty() && !id.contains(",") else {
+        raise diagnostic(InvalidResponse, status?, operation=req.operation)
+      }
+    }
+    if req.headers.get("Zotero-Server-ID") is Some(expected) &&
+      instance is Some(actual) &&
+      req.conflicts(actual, expected) {
+      raise diagnostic(InstanceChanged, status?, operation=req.operation)
+    }
+    if header.code == 200 && req.require_instance_on_success && instance is None {
+      raise diagnostic(InvalidResponse, status?, operation=req.operation)
+    }
+    if attachment_success is Some(PlainTextBody) {
+      guard header.headers.get("Content-Type") is Some(media) &&
+        is_attachment_url_media_type(media) else {
+        raise diagnostic(InvalidResponse, status?, operation=req.operation)
+      }
+    }
+    let read_body = match attachment_source {
+      Some(PlainTextBody) => attachment_success is Some(_)
+      Some(LocationHeader) => false
+      None => header.code == 200
+    }
+    {
+      status: header.code,
+      headers: header.headers,
+      body: if read_body {
+        body.read_all()
+      } else {
+        b""
+      },
+    }
+  }) catch {
+    e => {
+      if @async.is_being_cancelled() {
+        raise e
+      }
+      if e is ClientError(_) {
+        raise e
+      }
+      // The HTTP parser did not return a response header, so no status is known.
+      if req.rejects_malformed_headers() &&
+        status is None &&
+        e is @utf8.Malformed::_ {
+        raise diagnostic(InvalidResponse, operation=req.operation)
+      }
+      raise diagnostic(transport_reason(e), status?, operation=req.operation)
+    }
+  }
+}
+
+///|
+#derive(Eq, Debug)
+pub enum Reason {
+  InputError
+  NotFound
+  ApiDisabled
+  AuthRequired
+  AuthDenied
+  ReadOnly
+  HttpError
+  InvalidResponse
+  UnsupportedVersion
+  InstanceChanged
+  LibraryMismatch
+  Connection
+  Timeout
+}
+
+///|
+#derive(Debug)
+pub struct Failure {
+  operation : String
+  item_key : ItemKey?
+  reason : Reason
+  http_status : Int32?
+  retry_after_seconds : BigInt?
+}
+
+///|
+#derive(Debug)
+pub suberror ClientError {
+  ClientError(Failure)
+}
+
+///|
+fn digits(s : StringView) -> Bool {
+  !s.is_empty() && s.iter().all(c => c >= '0' && c <= '9')
+}
+
+///|
+fn decimal(s : StringView) -> Int32? {
+  guard digits(s) else { return None }
+  Some(@string.parse_int(s, radix=10)) catch {
+    _ => None
+  }
+}
+
+///|
+fn local_service(url : String) -> String? {
+  guard url.strip_prefix("http://") is Some(rest) else { return None }
+  let parts = rest.split("/").to_array()
+  guard parts is ([authority, "api"] | [authority, "api", ""]) else {
+    return None
+  }
+  let (host, port) = if authority.has_prefix("[::1]") {
+    ("[::1]"[:], authority[5:])
+  } else {
+    let n = authority.find(":").unwrap_or(authority.length())
+    (authority[:n], authority[n:])
+  }
+  let number = if !port.is_empty() {
+    guard port.strip_prefix(":") is Some(s) &&
+      decimal(s) is Some(p) &&
+      p > 0 &&
+      p <= 65535 else {
+      return None
+    }
+    p
+  } else {
+    80
+  }
+  let host = if host == "localhost" { "127.0.0.1" } else { host.to_owned() }
+  if host != "[::1]" {
+    let octets = host.split(".").to_array()
+    guard octets.length() == 4 &&
+      octets[0] == "127" &&
+      octets
+      .iter()
+      .all(s => decimal(s) is Some(n) && n <= 255 && n.to_string()[:] == s) else {
+      return None
+    }
+  }
+  Some("\{host}:\{number}")
+}
+
+///|
+/// Validate a local HTTP endpoint without opening a connection.
+/// The timeout applies separately to each attempt.
+///
+/// ```mbt check
+/// test {
+///   ignore(@zotctl.Client::new(timeout_ms=3000))
+/// }
+/// ```
+pub fn Client::new(
+  base_url~ : String = "http://localhost:23119/api/",
+  timeout_ms~ : Int32 = 10000,
+) -> Client raise ClientError {
+  guard timeout_ms > 0 && local_service(base_url) is Some(service) else {
+    raise ClientError({
+      operation: "new",
+      item_key: None,
+      reason: InputError,
+      http_status: None,
+      retry_after_seconds: None,
+    })
+  }
+  let url = if base_url.has_suffix("/") { base_url } else { base_url + "/" }
+  // Never resolve a local service name through external DNS.
+  let url = url.replace(old="http://localhost", new="http://127.0.0.1")
+  {
+    url,
+    instance: None,
+    schema_snapshot: None,
+    timeout: timeout_ms,
+    send: get,
+    send_auth: post_authorization,
+    open_creation,
+    service,
+    cooldowns: deadlines,
+    now_ms: () => @env.now().reinterpret_as_int64(),
+    wait: @async.sleep,
+  }
+}
+
+///|
+fn diagnostic(
+  reason : Reason,
+  status? : Int32,
+  delay? : BigInt,
+  operation~ : String = "server_info",
+  item_key? : ItemKey,
+) -> ClientError {
+  ClientError({
+    operation,
+    item_key,
+    reason,
+    http_status: status,
+    retry_after_seconds: delay,
+  })
+}
+
+///|
+let read_slots : @async.Semaphore = @async.Semaphore(4)
+
+///|
+async fn Client::read_attempt(self : Client, req : Request) -> Reply? {
+  read_slots.acquire()
+  defer read_slots.release()
+  if self.remaining() > 0 {
+    return None
+  }
+  Some((self.send)(req, self.timeout))
+}
+
+///|
+async fn Client::read(self : Client, req : Request) -> Reply {
+  let backoff = [500, 1000]
+  for attempt = 0, previous = None {
+    let exhausted = attempt == backoff.length()
+    let r = self.dispatch(req, previous, () => self.read_attempt(req)) catch {
+      e => {
+        if @async.is_being_cancelled() {
+          raise e
+        }
+        if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
+          (
+            (req.require_instance_on_success || req.rejects_malformed_headers()) &&
+            e is ClientError({ reason: InvalidResponse, .. })
+          ) {
+          raise e
+        }
+        if exhausted {
+          if e is ClientError(_) {
+            raise e
+          }
+          raise diagnostic(transport_reason(e), operation=req.operation)
+        }
+        (self.wait)(backoff[attempt])
+        let status = match e {
+          ClientError(f) => f.http_status
+          _ => None
+        }
+        continue attempt + 1, status
+      }
+    }
+    if !retryable(r.status) {
+      break r
+    }
+    if self.instance is Some(id) &&
+      r.headers.get("Zotero-Server-ID") is Some(actual) &&
+      req.conflicts(actual, id.0) {
+      raise diagnostic(
+        InstanceChanged,
+        status=r.status,
+        operation=req.operation,
+      )
+    }
+    let seconds = self.record_cooldown(r)
+    if exhausted || (seconds is Some(n) && n > 30) {
+      raise diagnostic(
+        HttpError,
+        status=r.status,
+        delay?=seconds,
+        operation=req.operation,
+      )
+    }
+    if seconds is None {
+      (self.wait)(backoff[attempt])
+    }
+    if seconds is Some(n) && n == 0 {
+      (self.wait)(0)
+    }
+    continue attempt + 1, Some(r.status)
+  }
+}
+
+///|
+/// Discover the service. Once identified, this client rejects a different instance.
+/// Prepare a query without running it:
+///
+/// ```mbt check
+/// test {
+///   let client = @zotctl.Client::new()
+///   let probe : async () -> @zotctl.ServerInfo = () => client.server_info()
+///   ignore(probe)
+/// }
+/// ```
+pub async fn Client::server_info(self : Client) -> ServerInfo {
+  let reply = self.read({
+    url: self.url,
+    operation: "server_info",
+    headers: {},
+    require_instance_on_success: false,
+  })
+  guard reply.status == 200 else {
+    let reason = match reply.status {
+      403 => ApiDisabled
+      401 => AuthRequired
+      _ => HttpError
+    }
+    raise diagnostic(reason, status=reply.status)
+  }
+  let h = reply.headers
+  let invalid = diagnostic(InvalidResponse, status=200)
+  let body = @utf8.decode(reply.body) catch { _ => raise invalid }
+  guard !body.contains("\u0000") &&
+    h.get("X-Zotero-Version") is Some(desktop_version) &&
+    decimal(desktop_version.split(".").next().unwrap_or("")) is Some(major) &&
+    h.get("Zotero-API-Version") is Some(api) &&
+    decimal(api) is Some(api_version) &&
+    h.get("Zotero-Schema-Version") is Some(schema) &&
+    decimal(schema) is Some(zotero_schema_version) &&
+    h.get("Zotero-Server-ID") is Some(id) &&
+    !id.trim().is_empty() else {
+    raise invalid
+  }
+  guard major == 10 && api_version == 3 else {
+    raise diagnostic(UnsupportedVersion, status=200)
+  }
+  if self.instance is Some(previous) && previous.0 != id {
+    raise diagnostic(InstanceChanged, status=200)
+  }
+  self.instance = Some(ServerId(id))
+  {
+    desktop_version,
+    api_version,
+    zotero_schema_version,
+    server_id: ServerId(id),
+  }
+}

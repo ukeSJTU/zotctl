@@ -19,4 +19,5 @@ import {
   "hustcer/tabular@0.6.1",
   "Omochice/keyring@0.6.1",
   "moonrockz/directories@0.1.2",
+  "moonbit-community/toml@0.5.2",
 }

@@ -1,0 +1,760 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn cli(
+  args : Array[String],
+  env_library? : String,
+  config_text? : String,
+) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-home-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if env_library is Some(value) {
+    env["ZOTCTL_LIBRARY"] = value
+  }
+  if config_text is Some(text) {
+    @fs.mkdir(home + "/zotctl")
+    @fs.write_text(home + "/zotctl/config.toml", text)
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  @process.Cmd(
+    "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+    args,
+    accepted_exit_code=_ => true,
+    inherit_env=false,
+    extra_env=env,
+  ).run(stdin=Empty, stdout=Collect, stderr=Collect)
+}
+
+///|
+fn service_headers() -> Map[@http.CaseInsensitiveString, String] {
+  {
+    "X-Zotero-Version": "10.0.11",
+    "Zotero-API-Version": "3",
+    "Zotero-Schema-Version": "44",
+    "Zotero-Server-ID": "fixture-01",
+  }
+}
+
+///|
+priv struct ChildrenReply {
+  status : Int32
+  total : Int32
+  version : String
+  body : String
+  include_instance : Bool
+}
+
+///|
+fn children_page(
+  body : String,
+  total~ : Int32 = 1,
+  version~ : String = "9007199254740995",
+  include_instance~ : Bool = true,
+) -> ChildrenReply {
+  { status: 200, total, version, body, include_instance, }
+}
+
+///|
+async fn children_requests(
+  args : Array[String],
+  pages : Array[ChildrenReply],
+  env_library? : String,
+  config_text? : String,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-None-Match", "If-Match", "If-Range",
+            "If-Modified-Since", "If-Unmodified-Since",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(200, "Root", extra_headers=service_headers())
+        } else {
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("fixture-01"))
+          if pages.get(paths.length() - 2) is Some(page) {
+            let headers = service_headers()
+            if !page.include_instance {
+              headers.remove("Zotero-Server-ID")
+            }
+            headers["Total-Results"] = page.total.to_string()
+            headers["Last-Modified-Version"] = page.version
+            headers["Link"] = "</api/unexpected>; rel=\"next\""
+            conn.send_response(page.status, "Fixture", extra_headers=headers)
+            conn.text.write(page.body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          "item",
+          "children",
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+          ..args,
+        ],
+        env_library?,
+        config_text?,
+      ),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+async test "Z045 item children reads direct children of one personal parent" {
+  let note =
+    #|{"key":"NATE2345","version":8,"library":{"type":"user","id":0},"data":{"itemType":"note","parentItem":"ABCD2345","note":"<p>Inline fixture</p>"}}
+  let (r, paths) = children_requests(["ABCD2345"], [
+    children_page("[" + note + "]"),
+  ])
+  assert_eq(r.exit_code, 0)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/ABCD2345/children?start=0&limit=20&sort=dateModified&direction=desc",
+  ])
+  assert_eq(r.stderr_binary(), b"")
+  assert_true(r.stdout_text().contains("NATE2345"))
+  assert_false(r.stdout_text().contains("Inline fixture"))
+}
+
+///|
+fn child_row(
+  id : String,
+  key : String,
+  fields : String,
+  parent~ : String = "ABCD2345",
+  version~ : String = "9007199254740993",
+) -> String {
+  let kind = if id == "0" { "user" } else { "group" }
+  let text =
+    $|{"key":"\{key}","version":\{version},"library":{"type":"\{kind}","id":\{id}},"data":{"parentItem":"\{parent}",\{fields}},"future":9007199254740997}
+  text
+}
+
+///|
+fn rows(entries : Array[String]) -> String {
+  "[" + entries.join(",") + "]"
+}
+
+///|
+fn single_document(text : String) -> Json raise {
+  assert_true(
+    text.has_suffix("\n") &&
+    !text.contains("\r") &&
+    text.split("\n").count() == 2,
+  )
+  @json.parse(text, preserve_number_repr=true)
+}
+
+///|
+async test "Z046 item children resolves configured and explicit page sizes for the selected group" {
+  let data = rows([child_row("7", "NATE2345", "\"itemType\":\"note\"")])
+  for
+    (flags, query, start, limit, next_start) in [
+      ([], "start=0&limit=3&sort=dateModified&direction=desc", 0, 3, 1),
+      (
+        [
+          "--start", "2", "--limit", "4", "--sort", "title", "--direction", "asc",
+          "--since", "0",
+        ],
+        "start=2&limit=4&sort=title&direction=asc&since=0",
+        2,
+        4,
+        3,
+      ),
+    ] {
+    let (r, paths) = children_requests(
+      ["ABCD2345", "--json", "--verbose", ..flags],
+      [children_page(data, total=9)],
+      config_text="library='group:0007'\nlimit=3",
+    )
+    assert_eq(r.exit_code, 0)
+    assert_eq(paths, ["/api/", "/api/groups/7/items/ABCD2345/children?" + query])
+    assert_eq(r.stderr_binary(), b"")
+    let expected =
+      $|{"data":\{data},"meta":{"schema_version":1,"server_id":"fixture-01","library":"group:7","library_version":9007199254740995,"start":\{start},"limit":\{limit},"total":9,"next_start":\{next_start},"sources":{},"warnings":[]}}
+    let out = r.stdout_text()
+    for
+      exact in [
+        "\"version\":9007199254740993", "\"library_version\":9007199254740995", "\"future\":9007199254740997",
+      ] {
+      assert_true(out.contains(exact))
+    }
+    assert_eq(
+      single_document(out),
+      @json.parse(expected, preserve_number_repr=true),
+    )
+  }
+}
+
+///|
+fn assert_refs(
+  text : String,
+  keys : Array[String],
+  library : String,
+) -> Unit raise {
+  let expected : Json = {
+    "data": Json::array(keys.map(Json::string)),
+    "meta": {
+      "schema_version": 1,
+      "server_id": "fixture-01",
+      "library": library,
+    },
+  }
+  assert_eq(single_document(text), expected)
+}
+
+///|
+async test "Z046 item children all advances by short pages and keeps the first child and final version" {
+  let note = child_row(
+    "7", "NATE2345", "\"itemType\":\"note\",\"note\":\"<p>First inline body</p>\"",
+  )
+  let duplicate = child_row(
+    "7",
+    "NATE2345",
+    "\"itemType\":\"note\",\"note\":\"<p>Later inline body</p>\"",
+    version="9007199254740994",
+  )
+  let attachment = child_row(
+    "7", "FILE2345", "\"itemType\":\"attachment\",\"title\":\"Fixture PDF\"",
+  )
+  let third = child_row("7", "NATE2346", "\"itemType\":\"note\"")
+  let fourth = child_row("7", "NATE2347", "\"itemType\":\"note\"")
+  let pages = [
+    children_page(rows([note, attachment]), total=7),
+    children_page(rows([duplicate]), total=5, version="9007199254740996"),
+    children_page(rows([third]), total=12, version="9007199254740997"),
+    children_page(rows([fourth]), total=12, version="9007199254740998"),
+  ]
+  for
+    (flags, diagnostic, since) in [
+      (["--json", "--verbose"], "", "9007199254740993"),
+      (["--json", "--quiet"], "", "0"),
+      (["--keys", "--quiet"], "", "9007199254740993"),
+      (
+        ["--refs", "--verbose"],
+        "LIBRARY_CHANGED\nitem children: ok\n",
+        "9007199254740993",
+      ),
+    ] {
+    let (r, paths) = children_requests(
+      [
+        "ABCD2345", "--all", "--sort", "title", "--direction", "desc", "--since",
+        since, ..flags,
+      ],
+      pages,
+      config_text="library='group:0007'\nlimit=6",
+    )
+    let route = "/api/groups/7/items/ABCD2345/children?start="
+    let query = "&sort=title&direction=desc&since=" + since
+    assert_eq(paths, [
+      "/api/",
+      route + "0&limit=100" + query,
+      route + "2&limit=5" + query,
+      route + "3&limit=2" + query,
+      route + "4&limit=1" + query,
+    ])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_text(), diagnostic)
+    if flags.contains("--json") {
+      let data = rows([note, attachment, third, fourth])
+      let expected =
+        $|{"data":\{data},"meta":{"schema_version":1,"server_id":"fixture-01","library":"group:7","library_version":9007199254740998,"start":0,"limit":null,"total":4,"next_start":null,"sources":{},"warnings":["LIBRARY_CHANGED"]}}
+      let out = r.stdout_text()
+      assert_true(out.contains("\"library_version\":9007199254740998"))
+      assert_eq(
+        single_document(out),
+        @json.parse(expected, preserve_number_repr=true),
+      )
+    } else if flags.contains("--keys") {
+      assert_eq(r.stdout_binary(), b"NATE2345\nFILE2345\nNATE2346\nNATE2347\n")
+    } else {
+      assert_refs(
+        r.stdout_text(),
+        ["NATE2345", "FILE2345", "NATE2346", "NATE2347"],
+        "group:7",
+      )
+    }
+  }
+}
+
+///|
+async test "Z045 Z046 item children applies library precedence without losing exact group IDs" {
+  let file = "library='group:0007'"
+  for
+    (args, env_library, config_text, id, library, route) in [
+      ([], None, None, "0", "personal", "users/0"),
+      ([], None, Some(file), "7", "group:7", "groups/7"),
+      ([], Some("group:0008"), Some(file), "8", "group:8", "groups/8"),
+      (
+        ["--library", "group:09007199254740993"],
+        Some("group:8"),
+        Some(file),
+        "9007199254740993",
+        "group:9007199254740993",
+        "groups/9007199254740993",
+      ),
+      (
+        ["--library", "personal"],
+        Some("group:8"),
+        Some(file),
+        "0",
+        "personal",
+        "users/0",
+      ),
+    ] {
+    let item = child_row(id, "NATE2345", "\"itemType\":\"note\"")
+    let (r, paths) = children_requests(
+      [
+        "ABCD2345", "--json", "--timeout", "2000", "--no-color", "--non-interactive",
+        ..args,
+      ],
+      [children_page(rows([item]))],
+      env_library?,
+      config_text?,
+    )
+    assert_eq(r.exit_code, 0)
+    assert_eq(paths, [
+      "/api/",
+      "/api/\{route}/items/ABCD2345/children?start=0&limit=20&sort=dateModified&direction=desc",
+    ])
+    assert_eq(r.stderr_binary(), b"")
+    let expected =
+      $|{"data":[\{item}],"meta":{"schema_version":1,"server_id":"fixture-01","library":"\{library}","library_version":9007199254740995,"start":0,"limit":20,"total":1,"next_start":null,"sources":{},"warnings":[]}}
+    assert_eq(
+      single_document(r.stdout_text()),
+      @json.parse(expected, preserve_number_repr=true),
+    )
+    if id == "9007199254740993" {
+      assert_true(r.stdout_text().contains("\"id\":9007199254740993"))
+    }
+  }
+}
+
+///|
+async test "Z045 Z046 item children walks from bibliography to attachment annotations in the same library" {
+  let suffix = "?start=0&limit=20&sort=dateModified&direction=desc"
+  for
+    (id, library, route) in [
+      ("0", "personal", "/api/users/0"),
+      ("7", "group:7", "/api/groups/7"),
+    ] {
+    let note = child_row(
+      id, "NATE2345", "\"itemType\":\"note\",\"note\":\"<p>Inline HTML</p>\"",
+    )
+    let file = child_row(
+      id, "FILE2345", "\"itemType\":\"attachment\",\"title\":\"Fixture PDF\"",
+    )
+    let (first, paths) = children_requests(
+      ["--library", library, "--json", "ABCD2345"],
+      [children_page(rows([note, file]), total=2)],
+    )
+    assert_eq(paths, ["/api/", route + "/items/ABCD2345/children" + suffix])
+    assert_eq(first.exit_code, 0)
+    assert_eq(first.stderr_binary(), b"")
+    guard single_document(first.stdout_text())
+      is {
+        "data": [
+          {
+            "key": "NATE2345",
+            "data": {
+              "itemType": "note",
+              "note": "<p>Inline HTML</p>",
+              "parentItem": "ABCD2345",
+              ..
+            },
+            ..
+          },
+          {
+            "key": String(attachment),
+            "data": { "itemType": "attachment", "parentItem": "ABCD2345", .. },
+            ..
+          },
+        ],
+        "meta": {
+          "library": String(first_library),
+          "server_id": String(first_server),
+          ..
+        },
+        ..
+      } else {
+      fail(first.stdout_text())
+    }
+    assert_eq(first_library, library)
+    assert_eq(attachment, "FILE2345")
+    let mark = child_row(
+      id,
+      "MARK2345",
+      "\"itemType\":\"annotation\",\"annotationText\":\"Synthetic mark\"",
+      parent="FILE2345",
+    )
+    let (second, paths) = children_requests(
+      ["--library", library, "--json", attachment],
+      [children_page(rows([mark]))],
+    )
+    assert_eq(paths, ["/api/", route + "/items/FILE2345/children" + suffix])
+    assert_eq(second.exit_code, 0)
+    assert_eq(second.stderr_binary(), b"")
+    let expected =
+      $|{"data":[\{mark}],"meta":{"schema_version":1,"server_id":"\{first_server}","library":"\{library}","library_version":9007199254740995,"start":0,"limit":20,"total":1,"next_start":null,"sources":{},"warnings":[]}}
+    assert_eq(first_server, "fixture-01")
+    assert_eq(
+      single_document(second.stdout_text()),
+      @json.parse(expected, preserve_number_repr=true),
+    )
+  }
+}
+
+///|
+async test "Z046 item children preserves single-page order and duplicates without showing note HTML in tables or selections" {
+  let note = child_row(
+    "7", "NATE2345", "\"itemType\":\"note\",\"note\":\"<p>Invisible in table</p>\"",
+  )
+  let file = child_row(
+    "7", "FILE2345", "\"itemType\":\"attachment\",\"title\":\"Fixture\\u001b\\nPDF\"",
+  )
+  let duplicate = child_row(
+    "7",
+    "NATE2345",
+    "\"itemType\":\"note\",\"note\":\"Later copy\"",
+    version="9007199254740994",
+  )
+  let data = rows([note, file, duplicate])
+  for mode in [[], ["--json"], ["--keys"], ["--refs"]] {
+    let (r, paths) = children_requests(
+      ["ABCD2345", "--library", "group:0007", ..mode],
+      [children_page(data, total=3)],
+    )
+    assert_eq(paths, [
+      "/api/", "/api/groups/7/items/ABCD2345/children?start=0&limit=20&sort=dateModified&direction=desc",
+    ])
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.stderr_binary(), b"")
+    let out = r.stdout_text()
+    if mode == ["--json"] {
+      let expected =
+        $|{"data":\{data},"meta":{"schema_version":1,"server_id":"fixture-01","library":"group:7","library_version":9007199254740995,"start":0,"limit":20,"total":3,"next_start":null,"sources":{},"warnings":[]}}
+      for
+        exact in [
+          "\"version\":9007199254740993", "\"version\":9007199254740994", "\"library_version\":9007199254740995",
+          "\"future\":9007199254740997",
+        ] {
+        assert_true(out.contains(exact))
+      }
+      assert_eq(
+        single_document(out),
+        @json.parse(expected, preserve_number_repr=true),
+      )
+    } else if mode == ["--keys"] {
+      assert_eq(r.stdout_binary(), b"NATE2345\nFILE2345\nNATE2345\n")
+    } else if mode == ["--refs"] {
+      assert_refs(out, ["NATE2345", "FILE2345", "NATE2345"], "group:7")
+    } else {
+      for field in ["Library", "Key", "Type", "Version", "Title"] {
+        assert_true(out.contains(field))
+      }
+      assert_true(out.contains("Fixture  PDF"))
+      let data_lines = out
+        .split("\n")
+        .filter(line => line.contains("group:7"))
+        .to_array()
+      assert_eq(data_lines.length(), 3)
+      for
+        (line, expected) in data_lines
+        .iter()
+        .zip(
+          [
+            ["NATE2345", "note", "9007199254740993"],
+            ["FILE2345", "attachment", "9007199254740993"],
+            ["NATE2345", "note", "9007199254740994"],
+          ].iter(),
+        ) {
+        for field in expected {
+          assert_true(line.contains(field))
+        }
+      }
+      assert_false(
+        out.contains("\u001b") ||
+        out.contains("Invisible in table") ||
+        out.contains("Later copy"),
+      )
+    }
+  }
+}
+
+///|
+async test "Z046 item children keeps request binding on empty group pages with no instance header" {
+  for
+    (bounds, query, start, limit, total) in [
+      (["--start", "8"], "start=8&limit=20", 8, "20", 3),
+      (["--all"], "start=0&limit=100", 0, "null", 0),
+    ] {
+    for mode in ["--json", "--keys", "--refs"] {
+      let (r, paths) = children_requests(
+        ["ABCD2345", "--library", "group:0007", mode, ..bounds],
+        [children_page("[]", total~, include_instance=false)],
+      )
+      assert_eq(paths, [
+        "/api/",
+        "/api/groups/7/items/ABCD2345/children?\{query}&sort=dateModified&direction=desc",
+      ])
+      assert_eq(r.exit_code, 0)
+      assert_eq(r.stderr_binary(), b"")
+      if mode == "--json" {
+        let expected =
+          $|{"data":[],"meta":{"schema_version":1,"server_id":"fixture-01","library":"group:7","library_version":9007199254740995,"start":\{start},"limit":\{limit},"total":\{total},"next_start":null,"sources":{},"warnings":[]}}
+        assert_eq(
+          single_document(r.stdout_text()),
+          @json.parse(expected, preserve_number_repr=true),
+        )
+      } else if mode == "--refs" {
+        assert_refs(r.stdout_text(), [], "group:7")
+      } else {
+        assert_eq(r.stdout_binary(), b"")
+      }
+    }
+  }
+}
+
+///|
+fn assert_error(
+  result : @process.ProcessResult,
+  code : String,
+  exit : Int32,
+  status? : Int32,
+) -> String raise {
+  assert_eq(result.exit_code, exit)
+  assert_eq(result.stdout_binary(), b"")
+  guard single_document(result.stderr_text())
+    is { "error": Object(error), "meta": { "schema_version": 1, .. }, .. } else {
+    fail(result.stderr_text())
+  }
+  assert_eq(error.get("code"), Some(Json::string(code)))
+  assert_eq(
+    error.get("http_status"),
+    status.map(n => Json::number(n.to_double())),
+  )
+  assert_true(error.get("details") is None)
+  guard error.get("message") is Some(String(message)) && !message.is_empty() else {
+    fail(result.stderr_text())
+  }
+  message
+}
+
+///|
+async test "item children rejects the wrong cardinality, list-only flags and conflicting output formats" {
+  for
+    args in [
+      [],
+      ["ABCD2345", "FILE2345"],
+      ["ABCD2345", "--keyword", "test"],
+      ["ABCD2345", "--top"],
+      ["ABCD2345", "--json", "--keys"],
+      ["ABCD2345", "--json", "--refs"],
+      ["ABCD2345", "--keys", "--refs"],
+    ] {
+    let (r, paths) = children_requests(args, [])
+    assert_eq(paths, [])
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(r.stderr_text().contains("Usage:"))
+  }
+}
+
+///|
+async test "item children rejects invalid selected or overridden library settings before discovery" {
+  for value in ["group:9223372036854775808", "group:000", "group:SECRET_TARGET"] {
+    for
+      (args, env_library, config_text) in [
+        (["--library", value], None, None),
+        (["--library", "personal"], Some(value), None),
+        (["--library", "personal"], Some("group:7"), Some("library='\{value}'")),
+      ] {
+      let (r, paths) = children_requests(
+        ["ABCD2345", "--json", "--verbose", ..args],
+        [],
+        env_library?,
+        config_text?,
+      )
+      assert_eq(paths, [])
+      ignore(assert_error(r, "INVALID_CONFIG", 2))
+      assert_false(r.stderr_text().contains(value))
+    }
+  }
+}
+
+///|
+async test "item children rejects invalid key, page bounds, sort, direction and since before discovery" {
+  for
+    (args, rejected) in [
+      (["SECRET_PARENT"], "SECRET_PARENT"),
+      (["ABCD2345", "--start", "-1"], "-1"),
+      (["ABCD2345", "--start", "2147483648"], "2147483648"),
+      (["ABCD2345", "--limit", "0"], "0"),
+      (["ABCD2345", "--limit", "-5"], "-5"),
+      (["ABCD2345", "--limit", "2147483648"], "2147483648"),
+      (["ABCD2345", "--sort", "SECRET_SORT"], "SECRET_SORT"),
+      (["ABCD2345", "--direction", "SECRET_DIR"], "SECRET_DIR"),
+      (["ABCD2345", "--since", "SECRET_SINCE"], "SECRET_SINCE"),
+      (["ABCD2345", "--since", "-2"], "-2"),
+      (["ABCD2345", "--since", "9223372036854775808"], "9223372036854775808"),
+      (["ABCD2345", "--all", "--start", "0"], "0"),
+      (["ABCD2345", "--all", "--limit", "20"], "20"),
+    ] {
+    let (r, paths) = children_requests(
+      ["--json", "--verbose", "--library", "group:7", ..args],
+      [],
+    )
+    assert_eq(paths, [])
+    let message = assert_error(r, "INVALID_INPUT", 2)
+    assert_false(
+      message.contains(rejected) ||
+      r.stderr_text().contains("item children: ok"),
+    )
+  }
+}
+
+///|
+async test "Z046 item children never emits partial output or falls back after HTTP and invalid child responses" {
+  let child = child_row(
+    "7", "NATE2345", "\"itemType\":\"note\",\"note\":\"SENSITIVE_RESPONSE\"",
+  )
+  let first = children_page(rows([child]), total=3)
+  // Both invalid second pages reuse the first key and change just one field.
+  let wrong_parent = children_page(
+    rows([
+      child.replace(
+        old="\"parentItem\":\"ABCD2345\"",
+        new="\"parentItem\":\"EFGH5678\"",
+      ),
+    ]),
+    total=3,
+  )
+  let wrong_library = children_page(
+    rows([child.replace(old="\"id\":7", new="\"id\":8")]),
+    total=3,
+  )
+  let missing = { ..children_page("SENSITIVE_RESPONSE", total=0), status: 404, }
+  let moved = { ..missing, status: 412, total: 3, }
+  for
+    (pages, status, code, exit, message) in [
+      ([missing], 404, "HTTP_ERROR", 1, "Local API request failed"),
+      ([first, moved], 412, "INSTANCE_CHANGED", 4, "Zotero instance changed"),
+      (
+        [first, wrong_parent],
+        200,
+        "INVALID_RESPONSE",
+        1,
+        "Invalid Zotero response",
+      ),
+      (
+        [first, wrong_library],
+        200,
+        "INVALID_RESPONSE",
+        1,
+        "Invalid Zotero response",
+      ),
+    ] {
+    let scan = pages.length() == 2
+    let route = "/api/groups/7/items/ABCD2345/children?start="
+    let query = "&sort=dateModified&direction=desc"
+    let expected = if scan {
+      ["/api/", route + "0&limit=100" + query, route + "1&limit=2" + query]
+    } else {
+      ["/api/", route + "0&limit=20" + query]
+    }
+    for mode in [[], ["--json"], ["--keys"], ["--refs"]] {
+      for diagnostics in ["--quiet", "--verbose"] {
+        let (r, paths) = children_requests(
+          [
+            "ABCD2345",
+            "--library",
+            "group:7",
+            diagnostics,
+            ..mode,
+            ..if scan {
+              ["--all"]
+            } else {
+              []
+            },
+          ],
+          pages,
+        )
+        assert_eq(paths, expected)
+        assert_false(paths.iter().any(path => path.has_prefix(route + "2&")))
+        assert_eq(r.exit_code, exit)
+        assert_eq(r.stdout_binary(), b"")
+        let stderr = r.stderr_text()
+        assert_false(
+          stderr.contains("SENSITIVE_RESPONSE") ||
+          stderr.contains("ABCD2345") ||
+          stderr.contains("item children: ok"),
+        )
+        if mode == ["--json"] {
+          assert_eq(assert_error(r, code, exit, status~), message)
+        } else {
+          assert_eq(stderr, message + "\n")
+        }
+      }
+    }
+  }
+}
+
+///|
+async test "item children help documents the direct-parent query and library selection offline" {
+  let (r, paths) = children_requests(["--help"], [])
+  assert_eq(paths, [])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  let help = r.stdout_text()
+  for
+    text in [
+      "children", "<KEY>", "direct children", "personal", "group:<id>", "ZOTCTL_LIBRARY",
+      "--library", "--start", "--limit", "--sort", "--direction", "--since", "--all",
+      "--json", "--keys", "--refs",
+    ] {
+    assert_true(help.contains(text), msg=text)
+  }
+  assert_false(help.contains("--keyword") || help.contains("--top"))
+}
