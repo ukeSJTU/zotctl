@@ -531,6 +531,10 @@ pub struct Item {
 }
 pub fn Item::to_note_record(Self) -> NoteRecord raise ClientError
 
+pub(all) enum ItemCreationConsent {
+  AllowItemCreation
+}
+
 pub enum ItemData {
   Bibliography(BibliographicData)
   Note
@@ -556,6 +560,10 @@ pub(all) struct ItemQuery {
   include_children : Bool
 }
 pub fn ItemQuery::new(author? : String, year? : String, keyword? : String, fulltext? : Bool, sort? : String, direction? : String, include_children? : Bool) -> Self
+
+pub(all) enum ItemReplacementConsent {
+  AllowItemReplacementAndCreation
+}
 
 pub enum ItemUpdateCheck {
   NotChecked
@@ -621,10 +629,47 @@ pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item
 pub async fn Items::get_many(Self, Array[String]) -> LookupReport
 pub async fn Items::list(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> Page[Item]
 pub async fn Items::list_if_modified(Self, Page[Item], start? : Int32, limit? : Int32, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> ConditionalRead[Page[Item]]
+pub async fn Items::patch_or_create(Self, ItemKey, ItemCreationConsent, ItemPatch, item_type? : String) -> KeyedItemPreview
 pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePreview
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch) -> ItemUpdatePreview
+pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
+
+type KeyedItemOperation
+pub fn KeyedItemOperation::report(Self) -> KeyedItemReport
+pub async fn KeyedItemOperation::submit(Self, grant? : Authorization) -> KeyedItemReport
+
+pub enum KeyedItemOutcome {
+  NotAttempted
+  Unchanged
+  Completed(LibraryVersion)
+  Rejected(Failure)
+  Conflict(Failure)
+  Unknown(Failure)
+}
+
+pub struct KeyedItemPreview {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  original_version : ObjectVersion?
+  changes : @json.Json
+  may_create : Bool
+  library_version : LibraryVersion
+  actual_library : Int64?
+  // private fields
+}
+pub fn KeyedItemPreview::operation(Self) -> KeyedItemOperation
+
+pub struct KeyedItemReport {
+  server_id : ServerId
+  library : LibraryId
+  key : ItemKey
+  dispatched : Bool
+  outcome : KeyedItemOutcome
+  check : ItemUpdateCheck
+}
 
 type Library
 pub fn Library::annotations(Self) -> Annotations

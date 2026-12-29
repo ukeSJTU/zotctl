@@ -322,6 +322,71 @@ cd examples/bibliography_update
 moon run --target native --release --deny-warn .
 ```
 
+### Preview a bibliography write at an explicit key (SDK only)
+
+In an async SDK function, choose one personal or group library and an
+`ItemKey`. These operations are deliberately separate from strict update;
+there is no CLI equivalent.
+
+- `items.put_or_create(key, AllowItemReplacementAndCreation, draft)` accepts
+  a bibliography `NewItem` and replaces its editable data. Omitted scalar
+  fields are cleared; omitted creators, tags, and collections are sent as
+  empty arrays. The preview lists the differences, including removals.
+  PUT declines existing records with unrecognized fields, nonempty Extra
+  or relations, publication membership, a parent, or trash state. It does
+  not send service-maintained identity or timestamps; it supplies the
+  version condition separately in the JSON object.
+- `items.patch_or_create(key, AllowItemCreation, patch, item_type="book")`
+  accepts an `ItemPatch` and sends only actual differences. Omit `item_type`
+  to patch an existing item without enabling creation. For a missing key,
+  an explicit bibliography type and usable content are required. A typed
+  PATCH of an existing item must be valid as creation from the actual
+  differences alone: unchanged fields do not count, and a clear-only PATCH
+  must omit the type. Neither operation can change an existing item's type
+  or write notes, attachments, or annotations.
+
+Previewing never authorizes or writes. A preview binds the client, instance,
+selected library, key and evidence. Create a one-shot attempt with
+`preview.operation()` and use `submit(grant=...)` with an explicit grant;
+no-ops revalidate without a grant. Inspect `operation.report()` even after
+cancellation. For a confirmed missing key, the write uses version zero so
+it cannot replace an object with a positive version that appeared after
+preflight. An existing key uses its original positive object version.
+Zotero may still create the key if it disappears after the last GET and the
+request contains a type: the final read and save are not atomic.
+
+The SDK checks the selected library's complete, unfiltered version map
+(including trash). This reads key/version pairs, not item bodies, but the
+cost grows with the library. A detail 404 alone, a filtered search, and an
+unavailable library are not evidence of absence. A known positive personal
+ID pins the numeric route. For an unanchored missing personal key, a
+nonempty map requires a corroborating item detail with the same key and
+version. A positive user ID requires rechecking absence on its numeric
+route; ID zero is evidence of anonymous storage and must stay anonymous on
+recheck. An empty unanchored map cannot establish account identity. If
+the evidence changes during authorization, prepare a new preview instead
+of writing against the changed account. Changed collection
+memberships are checked against collection details in the same library.
+Re-preview if the target or its evidence has changed.
+
+A validated 204 confirms request completion and reports a **library**
+version, not a new object version or whether Zotero inserted or updated.
+`Conflict` and `Unknown` can carry a read-only check of the same key and
+whether current data matches explicit intent and retained data (or the
+PUT omissions). A check is not attribution. `Unknown` does not mean the
+write failed or left Zotero unchanged. The SDK never resends or silently
+re-authorizes these writes; reconcile the original key before deciding
+whether to prepare a new attempt.
+
+The [independent Native example](examples/keyed_items/main.mbt) exercises
+both methods and reads the original key back from a synthetic loopback
+service. It uses no desktop library or credential store:
+
+```sh
+(cd examples/keyed_items && moon run . --target native --release --deny-warn)
+moon test --target native --deny-warn
+```
+
 ### Reproduce the fixed bibliography constructors
 
 The generator takes an explicit local copy of

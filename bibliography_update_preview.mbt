@@ -140,32 +140,43 @@ async fn Items::read_bibliography_target(
   self : Items,
   key : ItemKey,
   actual_library? : Int64,
+  operation~ : String = ITEM_UPDATE,
+  strict_instance~ : Bool = false,
 ) -> Item {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
   let library = self.library.target_id()
   let path = library.collection_api_path(actual_library)
-  let reply = client.read({
-    url: client.url + path + "/items/" + key.0,
-    headers,
-    operation: ITEM_UPDATE,
-    require_instance_on_success: true,
-  })
+  let reply = client.read(
+    {
+      url: client.url + path + "/items/" + key.0,
+      headers,
+      operation,
+      require_instance_on_success: true,
+    },
+    strict_instance~,
+  )
   let status = reply.status
-  let invalid = diagnostic(InvalidResponse, operation=ITEM_UPDATE, status~)
+  let invalid = diagnostic(InvalidResponse, operation~, status~)
   match status {
-    200 => ()
+    200 => {
+      guard !strict_instance ||
+        reply.headers.get("Zotero-Server-ID") == Some(server_id.0) else {
+        raise invalid
+      }
+    }
     404 => {
       guard reply.headers.get("Zotero-Server-ID") == Some(server_id.0) else {
         raise invalid
       }
-      raise diagnostic(NotFound, operation=ITEM_UPDATE, status~, item_key=key)
+      raise diagnostic(NotFound, operation~, status~, item_key=key)
     }
-    412 => raise diagnostic(InstanceChanged, operation=ITEM_UPDATE, status~)
-    401 => raise diagnostic(AuthRequired, operation=ITEM_UPDATE, status~)
-    403 => raise diagnostic(ReadOnly, operation=ITEM_UPDATE, status~)
+    412 if strict_instance => raise invalid
+    412 => raise diagnostic(InstanceChanged, operation~, status~)
+    401 => raise diagnostic(AuthRequired, operation~, status~)
+    403 => raise diagnostic(ReadOnly, operation~, status~)
     200..<300 | 304 => raise invalid
-    _ => raise diagnostic(HttpError, operation=ITEM_UPDATE, status~)
+    _ => raise diagnostic(HttpError, operation~, status~)
   }
   let raw = parse_creation_report(reply.body) catch { _ => raise invalid }
   guard raw
@@ -191,7 +202,7 @@ async fn Items::read_bibliography_target(
       Group(group) => group.0 == id
     }) &&
     (actual_library is None || actual_library == Some(id)) else {
-    raise diagnostic(LibraryMismatch, operation=ITEM_UPDATE, status~)
+    raise diagnostic(LibraryMismatch, operation~, status~)
   }
   let header_version = reply.headers
     .get("Last-Modified-Version")

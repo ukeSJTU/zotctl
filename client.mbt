@@ -72,7 +72,12 @@ fn Request::rejects_malformed_headers(self : Request) -> Bool {
 }
 
 ///|
-async fn get(req : Request, timeout : Int32, catalog_version? : Int32) -> Reply {
+async fn get(
+  req : Request,
+  timeout : Int32,
+  catalog_version? : Int32,
+  strict_instance~ : Bool = false,
+) -> Reply {
   let mut status = None
   let attachment_source = req.attachment_read_mode().map(mode => mode.source())
   @async.with_timeout(timeout, () => {
@@ -123,7 +128,7 @@ async fn get(req : Request, timeout : Int32, catalog_version? : Int32) -> Reply 
       req.conflicts(
         actual,
         expected,
-        strict_instance=catalog_version is Some(_),
+        strict_instance=strict_instance || catalog_version is Some(_),
       ) {
       raise diagnostic(InstanceChanged, status?, operation=req.operation)
     }
@@ -335,15 +340,17 @@ async fn Client::read_attempt(
   self : Client,
   req : Request,
   catalog_version : Int32?,
+  strict_instance : Bool,
 ) -> Reply? {
   read_slots.acquire()
   defer read_slots.release()
   if self.remaining() > 0 {
     return None
   }
-  match catalog_version {
-    Some(version) => Some(get(req, self.timeout, catalog_version=version))
-    None => Some((self.send)(req, self.timeout))
+  if catalog_version is Some(_) || strict_instance {
+    Some(get(req, self.timeout, catalog_version?, strict_instance~))
+  } else {
+    Some((self.send)(req, self.timeout))
   }
 }
 
@@ -352,12 +359,13 @@ async fn Client::read(
   self : Client,
   req : Request,
   catalog_version? : Int32,
+  strict_instance~ : Bool = false,
 ) -> Reply {
   let backoff = [500, 1000]
   for attempt = 0, previous = None {
     let exhausted = attempt == backoff.length()
     let r = self.dispatch(req, previous, () => {
-      self.read_attempt(req, catalog_version)
+      self.read_attempt(req, catalog_version, strict_instance)
     }) catch {
       e => {
         if @async.is_being_cancelled() {
@@ -389,7 +397,11 @@ async fn Client::read(
     }
     if self.instance is Some(id) &&
       r.headers.get("Zotero-Server-ID") is Some(actual) &&
-      req.conflicts(actual, id.0, strict_instance=catalog_version is Some(_)) {
+      req.conflicts(
+        actual,
+        id.0,
+        strict_instance=strict_instance || catalog_version is Some(_),
+      ) {
       raise diagnostic(
         InstanceChanged,
         status=r.status,

@@ -132,6 +132,7 @@ async fn Collections::read_collection_detail(
   cached : Collection?,
   operation : String,
   write_library? : Int64,
+  strict_instance~ : Bool = false,
 ) -> ConditionalRead[Collection] {
   let actual_library = match write_library {
     Some(_) => write_library
@@ -142,6 +143,7 @@ async fn Collections::read_collection_detail(
     operation,
     conditional=cached.map(c => (c.server_id, c.version.0)),
     actual_library?,
+    strict_instance~,
   )
   if reply.status == 304 && cached is Some(previous) {
     validate_collection_not_modified(reply, previous.version.0, operation)
@@ -180,6 +182,7 @@ async fn Collections::collection_read(
   operation : String,
   conditional~ : (ServerId, Int64)? = None,
   actual_library? : Int64,
+  strict_instance~ : Bool = false,
 ) -> (ServerId, Reply) {
   let client = self.library.client
   let (id, headers) = client.bound_headers(strict_instance=true)
@@ -196,12 +199,15 @@ async fn Collections::collection_read(
       headers["If-Modified-Since-Version"] = version.to_string()
     }
   }
-  let reply = client.read({
-    url: client.url + library_path + "/" + path,
-    headers,
-    operation,
-    require_instance_on_success: true,
-  })
+  let reply = client.read(
+    {
+      url: client.url + library_path + "/" + path,
+      headers,
+      operation,
+      require_instance_on_success: true,
+    },
+    strict_instance~,
+  )
   if reply.status == 304 && (!anchored || conditional is None) {
     raise diagnostic(InvalidResponse, operation~, status=304)
   }
