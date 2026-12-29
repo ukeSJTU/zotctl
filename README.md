@@ -82,9 +82,10 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`
-and `export` accept a group target. `note create` still rejects it rather than
-falling back to personal data. CLI export supports BibTeX only. Use `--all`
-to ignore the configured page size, not an explicit `--limit`.
+and `export` accept a group target. `note create` accepts a group target only
+with `--dry-run`; it does not fall back to the personal library. CLI export
+supports BibTeX only. Use `--all` to ignore the configured page size, not an
+explicit `--limit`.
 
 ### Apply settings to local requests
 
@@ -159,7 +160,8 @@ of origin. Preview does not request permission, write, reserve the target, or
 guarantee that a subsequent write will succeed. The SDK can create group
 notes individually or in successive batches. It can also preview and strictly
 replace existing notes in the same group with explicit authorization.
-CLI `note create` still rejects group targets even with `--dry-run`.
+CLI `note create --dry-run` also supports both kinds of library; CLI
+submission supports only the personal library.
 
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
@@ -315,7 +317,8 @@ service. Run it from `examples/groups` with
 
 ```sh
 zotctl note create --dry-run --parent ABCD2345 --file summary.html
-printf '%s' 'A & B' | zotctl note create --dry-run --stdin --json
+zotctl note create --dry-run --library group:7 --parent ABCD2345 --file summary.html
+printf '%s' 'A & B' | zotctl note create --dry-run --library group:7 --stdin --json
 ```
 
 Choose exactly one of `--text VALUE`, `--file PATH` (a regular file,
@@ -325,14 +328,25 @@ notes. Use `--format text` or `--format html` to override the default:
 files ending in `.html` or `.htm` are treated as trusted HTML, everything
 else as text. HTML is **not sanitized**.
 
-With `--dry-run`, the command never requests permission or writes. JSON
-reports `meta.dry_run`, the intended `data.after`, and the observed
-`data.parent_version` (null for standalone notes).
+Select `personal` or `group:<id>` using `--library`, then `ZOTCTL_LIBRARY`,
+then the TOML `library` setting, in that order. The default is `personal`.
+Every supplied value must be valid, even if overridden. Group IDs are
+positive 64-bit integers; leading zeros are removed from the reported target.
+A child preview reads the parent only from the selected library. A standalone
+preview checks the service but does not prove the group exists or is writable.
+A parent 404 does not distinguish a missing parent from a missing group.
 
-**Omitting --dry-run writes immediately** to the personal library, without
-a confirmation question. Check the target first. Use only a trusted
-local endpoint: an instance ID selects a saved grant, not an authenticated
-server. The command rechecks the target before sending one note.
+With `--dry-run`, the command does not access saved credentials, request
+permission, or write. JSON reports `meta.dry_run`, the canonical target in
+`meta.library`, the instance in `meta.server_id`, the intended `data.after`,
+and the observed `data.parent_version` (null for standalone notes).
+
+**Omitting `--dry-run` can write to the personal library without confirmation.**
+This includes `--library personal` overriding a valid group setting. If the
+effective target is a group, omitting `--dry-run` fails before contacting the
+service or accessing credentials. Use only a trusted local endpoint: an
+instance ID selects a saved grant, not an authenticated server. The command
+rechecks the target before sending one note.
 
 - A usable saved grant takes priority (`restored`). Otherwise Zotctl can
   request permission only with terminal stdin and stderr and without
@@ -350,14 +364,15 @@ server. The command rechecks the target before sending one note.
 
 ## Read back the new child
 
-Use a controlled test library. In separate invocations at the same trusted
-address, set `BASE` to that library's trusted local API URL and keep the JSON from each step:
+Use only an isolated personal test library, not your everyday Zotero library.
+In separate invocations at the same trusted address, set `BASE` to the isolated
+instance's local API URL and keep the JSON from each step:
 
-1. Preview with `zotctl note create --base-url "$BASE" --dry-run --parent ABCD2345 --format text --file summary.txt --json`.
+1. Preview with `zotctl note create --base-url "$BASE" --library personal --dry-run --parent ABCD2345 --format text --file summary.txt --json`.
    Check the instance, library, parent and intended HTML.
-2. **Only to write**, repeat with the same `--base-url "$BASE"` but without `--dry-run`. Keep the successful
-   receipt, especially `meta.server_id`, `meta.library` and `data.key`.
-3. Run `zotctl item get NEW_KEY --base-url "$BASE" --json`, replacing NEW_KEY with that
+2. **Only to write to the isolated test library**, run `zotctl note create --base-url "$BASE" --library personal --parent ABCD2345 --format text --file summary.txt --json`.
+   Keep the successful receipt, especially `meta.server_id`, `meta.library` and `data.key`.
+3. Run `zotctl item get NEW_KEY --base-url "$BASE" --library personal --json`, replacing NEW_KEY with that
    returned key. Verify all three instance IDs and libraries agree.
    Check `data.key`, then `data.data.itemType`, `parentItem` and `note`
    against the intended child.
@@ -933,7 +948,8 @@ and submitting [one group batch](#submit-a-batch-of-notes-with-the-sdk) or
 Group `Notes` can preview [replacements](#preview-replacing-an-existing-note-from-the-sdk)
 or [appends](#append-to-an-existing-note-from-the-sdk) without writing, then
 [submit the preview](#replace-a-previewed-note-from-the-sdk) with explicit
-authorization. CLI `note create` remains personal-only.
+authorization. The CLI supports [group creation previews](#preview-a-note-from-the-terminal)
+with `note create --dry-run`, not group submission.
 
 The independent Native SDK examples use synthetic loopback services.
 [Group reads](examples/groups/groups_test.mbt) cover library discovery, group

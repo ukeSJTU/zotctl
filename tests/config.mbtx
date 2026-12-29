@@ -749,11 +749,9 @@ async test "status uses the selected settings without selecting a library" {
 }
 
 ///|
-async test "resource commands reject unavailable libraries before discovery" {
+async test "read commands reject invalid library options before discovery" {
   let dir = @fs.tmpdir(prefix="zotctl-")
   defer @fs.remove(dir, recursive=true)
-  let path = dir + "/settings"
-  @fs.write_text(path, "library='group:9'")
   with_probe() <| ((url, paths) => {
     for
       args in [
@@ -769,32 +767,13 @@ async test "resource commands reject unavailable libraries before discovery" {
         let r = config([..args, ..flags, ..json, "--base-url", url], {
           "HOME": dir,
           "USERPROFILE": dir,
+          "APPDATA": dir,
+          "XDG_CONFIG_HOME": dir,
         })
         assert_eq(r.exit_code, 2)
         assert_eq(r.stdout_text(), "")
         assert_true(r.stderr_text().contains("INVALID_CONFIG"))
       }
-    }
-    // This command has no --library flag. Its group settings must fail
-    // before the personal preview that would precede credential lookup.
-    for
-      (flags, env) in [
-        (["--config", path], { "HOME": dir, "USERPROFILE": dir }),
-        ([], { "HOME": dir, "USERPROFILE": dir, "ZOTCTL_LIBRARY": "group:9" }),
-      ] {
-      let r = config(
-        [
-          "note", "create", "--dry-run", "--text", "Fixture", "--json", "--base-url",
-          url, ..flags,
-        ],
-        env,
-      )
-      assert_eq(r.exit_code, 2)
-      assert_eq(r.stdout_binary(), b"")
-      assert_true(
-        @json.parse(r.stderr_text())
-        is { "error": { "code": "INVALID_CONFIG", .. }, .. },
-      )
     }
     assert_true(paths.is_empty())
   })

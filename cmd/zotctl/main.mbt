@@ -222,27 +222,6 @@ fn number(options : @clap.ArgMatches, name : String) -> Int32? raise {
 }
 
 ///|
-async fn resource_settings(
-  options : @clap.ArgMatches,
-) -> Map[String, ResolvedSetting] {
-  let values = request_settings(options)
-  if values["library"].value != "personal" {
-    return report(
-      options.get_flag("json"),
-      "INVALID_CONFIG",
-      "INVALID_CONFIG: group libraries are not available",
-      2,
-    )
-  }
-  values
-}
-
-///|
-async fn personal_client(options : @clap.ArgMatches) -> @sdk.Client {
-  request_client(resource_settings(options))
-}
-
-///|
 async fn report_failure(
   json : Bool,
   f : @sdk.Failure,
@@ -392,7 +371,7 @@ async fn main {
       if e.use_stderr() {
         if is_note_command(args) {
           @stdio.stderr.text.write(
-            "Usage: zotctl note create [--dry-run] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
+            "Usage: zotctl note create [--dry-run] [--library personal|group:<id>] (--text VALUE | --file PATH | --stdin) [--parent KEY] [--format text|html]\n",
           )
         } else {
           @stdio.stderr.text.write(e.message())

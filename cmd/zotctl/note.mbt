@@ -27,10 +27,17 @@ fn note_command() -> @clap.Command {
   .subcommand(
     local_options(
       @clap.Command::new("create").about(
-        "Writes immediately unless --dry-run. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
+        "Group targets require --dry-run. For personal targets, omitting --dry-run writes without confirmation. Use only a trusted endpoint. Use --stdin for sensitive notes; arguments may appear in process lists.",
       ),
     )
     .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
+    .arg(
+      @clap.Arg::new("library")
+      .long("library")
+      .help(
+        "Select personal (default) or group:<id>. Precedence: --library, ZOTCTL_LIBRARY, then config library.",
+      ),
+    )
     .arg(@clap.Arg::new("parent").long("parent"))
     .arg(@clap.Arg::new("text").long("text"))
     .arg(@clap.Arg::new("file").long("file"))
@@ -108,8 +115,16 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
   let draft = @sdk.NewItem::note(body, parent?) catch {
     _ => return report(json, "INVALID_INPUT", "Invalid note body", 2)
   }
-  let client = personal_client(options)
-  let items = client.personal_library().items()
+  let dry_run = options.get_flag("dry-run")
+  let values = request_item_settings(options)
+  let client = request_client(values)
+  let (items, library) = item_target(values, client~)
+  if !dry_run && library != "personal" {
+    return report(
+      json, "INVALID_CONFIG", "INVALID_CONFIG: group libraries require --dry-run",
+      2,
+    )
+  }
   let plan = items.preview_create(draft) catch {
     @sdk.ClientError(f) if f.reason is InputError =>
       return report(
@@ -119,10 +134,10 @@ async fn run_note(options : @clap.ArgMatches) -> Unit {
         2,
         status?=f.http_status,
       )
-    @sdk.ClientError(f) => return report_failure(json, f)
+    @sdk.ClientError(f) => return report_failure(json, f, library~)
     e => raise e
   }
-  if !options.get_flag("dry-run") {
+  if !dry_run {
     return submit_note(client, plan, draft, options)
   }
   print_preview(plan, json)
@@ -163,7 +178,10 @@ async fn print_preview(plan : @sdk.CreatePreview, json : Bool) -> Unit {
       "schema_version": 1,
       "dry_run": true,
       "server_id": plan.server_id.0,
-      "library": "personal",
+      "library": match plan.library {
+        Personal => "personal"
+        Group(id) => format_group_target(id)
+      },
     },
   }
   let kind = if plan.parent is None { "standalone" } else { "child" }

@@ -1308,19 +1308,6 @@ async test "note preview never authorizes or writes" {
     }
     assert_eq(@fs.read_text(config), "SensitiveMarker =")
     @fs.remove(config)
-    for mode in [[], ["--dry-run"]] {
-      check_failure(
-        run_auth(exe, home, base + mode + ["--json", "--verbose"] + flags, env={
-          "FIXTURE_TERMINALS": "both",
-          "ZOTCTL_LIBRARY": "group:9",
-        }),
-        2,
-        "INVALID_CONFIG",
-        None,
-      )
-      assert_true(paths.is_empty())
-      assert_true(@fs.readdir(home, include_hidden=true).is_empty())
-    }
     let target = ["--parent", "ABCD2345"] + flags
     for
       (root_code, resource, exit, reason) in [
@@ -2245,4 +2232,478 @@ async test "read back the submitted child across three isolated processes" {
       assert_eq(@fs.readdir(home, include_hidden=true).length(), before)
     }
   }
+}
+
+///|
+async test "note create previews the selected group without credentials" {
+  let root = @fs.tmpdir(prefix="zotctl-auth-")
+  defer @fs.remove(root, recursive=true)
+  let home = root + "/home"
+  @fs.mkdir(home)
+  let fallback = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer fallback.close()
+  let exe = fixture_build(root, "http://\{fallback.local_addr()}/api/")
+  let proof = run_auth(exe, home, ["--fixture"])
+  assert_eq(proof.exit_code, 0)
+  assert_eq(proof.stdout_text(), "isolated-731\n")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = [
+    "note",
+    "create",
+    "--base-url",
+    "http://\{server.local_addr()}/api/",
+  ]
+  let dry = base + ["--dry-run"]
+  let json = dry + ["--json", "--verbose"]
+  let with_saved_grant = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "APPDATA": home,
+    "XDG_CONFIG_HOME": home,
+    "FIXTURE_TERMINALS": "both",
+    "FIXTURE_LOAD": "A",
+  }
+  let paths : Array[String] = []
+  fn expect_paths(expected : Array[String]) -> Unit raise {
+    assert_eq(paths, expected)
+    paths.clear()
+  }
+  let text_marker = "TextBodyMarker"
+  let stdin_marker = "StdinBodyMarker"
+  let file_marker = "FileBodyMarker"
+  let file_name = "PrivateDraftPath.html"
+  fn assert_redacted(value : String) -> Unit raise {
+    for
+      marker in [
+        text_marker, stdin_marker, file_marker, file_name, home, "RestoredOnlyA",
+        "SensitiveMarker",
+      ] {
+      assert_false(value.contains(marker))
+    }
+  }
+  let text_flags = ["--text", text_marker + " & B"]
+  let group_flags = ["--library", "group:0007"]
+  let parent_flags = ["--parent", "ABCD2345"]
+  let parent_path = "/api/groups/7/items/ABCD2345"
+  let mut root_status = 200
+  let mut detail_status = 200
+  let mut version = "0"
+  let mut detail_instance = Some("A:1")
+  let group_library =
+    #|{"type":"group","id":7}
+  let book =
+    #|{"itemType":"book","title":"SensitiveMarker"}
+  let mut detail_library = group_library
+  let mut detail_data = book
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          name in [
+            "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token", "If-Modified-Since-Version",
+            "If-Unmodified-Since-Version", "If-None-Match", "If-Match", "If-Range",
+            "If-Modified-Since", "If-Unmodified-Since",
+          ] {
+          assert_true(req.headers.get(name) is None)
+        }
+        for name, value in req.headers {
+          assert_redacted(name.to_string())
+          assert_redacted(value)
+        }
+        paths.push(req.path)
+        if req.path == "/api/" {
+          assert_true(req.headers.get("Zotero-Server-ID") is None)
+          conn.send_response(root_status, "SensitiveMarker", extra_headers={
+            "X-Zotero-Version": "10.0.11",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "Zotero-Server-ID": "A:1",
+          })
+        } else {
+          assert_eq(req.path, parent_path)
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("A:1"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          let headers : @http.Headers = { "Last-Modified-Version": version }
+          if detail_instance is Some(id) {
+            headers["Zotero-Server-ID"] = id
+          }
+          conn.send_response(
+            detail_status,
+            "SensitiveMarker",
+            extra_headers=headers,
+          )
+          conn.text.write(
+            "{\"key\":\"ABCD2345\",\"library\":\{detail_library},\"version\":\{version},\"data\":\{detail_data}}",
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let result = run_auth(
+      exe,
+      home,
+      json + group_flags + text_flags,
+      env=with_saved_grant,
+    )
+    assert_eq(result.exit_code, 0)
+    assert_eq(result.stderr_text(), "")
+    let expected : Json = {
+      "data": {
+        "action": "create",
+        "before": null,
+        "after": { "itemType": "note", "note": "<p>TextBodyMarker &amp; B</p>" },
+        "parent_version": null,
+      },
+      "meta": {
+        "schema_version": 1,
+        "dry_run": true,
+        "server_id": "A:1",
+        "library": "group:7",
+      },
+    }
+    assert_eq(result.stdout_text(), expected.stringify() + "\n")
+    expect_paths(["/api/"])
+    let child = json + group_flags + parent_flags + text_flags
+    let preview = run_auth(exe, home, child, env=with_saved_grant)
+    assert_eq(preview.exit_code, 0)
+    assert_eq(preview.stderr_text(), "")
+    let expected_child : Json = {
+      "data": {
+        "action": "create",
+        "before": null,
+        "after": {
+          "itemType": "note",
+          "note": "<p>TextBodyMarker &amp; B</p>",
+          "parentItem": "ABCD2345",
+        },
+        "parent_version": 0,
+      },
+      "meta": {
+        "schema_version": 1,
+        "dry_run": true,
+        "server_id": "A:1",
+        "library": "group:7",
+      },
+    }
+    assert_eq(preview.stdout_text(), expected_child.stringify() + "\n")
+    expect_paths(["/api/", parent_path])
+    let help = run_auth(exe, home, base + ["--help"], env=with_saved_grant)
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_text(), "")
+    for
+      word in [
+        "--library", "ZOTCTL_LIBRARY", "config", "group:<id>", "--dry-run", "personal",
+      ] {
+      assert_true(help.stdout_text().contains(word))
+    }
+    let usage = run_auth(
+      exe,
+      home,
+      json + text_flags + ["--file", file_name, "--library"],
+      env=with_saved_grant,
+    )
+    assert_eq(usage.exit_code, 2)
+    assert_eq(usage.stdout_text(), "")
+    assert_true(usage.stderr_text().has_prefix("Usage:"))
+    assert_true(usage.stderr_text().contains("--library"))
+    assert_redacted(usage.stderr_text())
+    expect_paths([])
+    fn check_preview_failure(
+      result : @process.ProcessResult,
+      exit : Int32,
+      code : String,
+      status : Int32?,
+    ) -> Unit raise {
+      check_failure(result, exit, code, status)
+      assert_redacted(result.stderr_text())
+    }
+    fn check_missing_parent(stderr : String) -> Unit raise {
+      assert_redacted(stderr)
+      assert_true(
+        @json.parse(stderr)
+        is {
+          "error": {
+            "code": "ITEM_NOT_FOUND",
+            "http_status": 404,
+            "details": { "library": "group:7", "key": "ABCD2345", .. },
+            ..
+          },
+          "meta": { "schema_version": 1, .. },
+          ..
+        },
+      )
+      expect_paths(["/api/", parent_path])
+    }
+    detail_status = 404
+    let missing = run_auth(exe, home, child, env=with_saved_grant)
+    assert_eq(missing.exit_code, 1)
+    assert_eq(missing.stdout_binary(), b"")
+    check_missing_parent(missing.stderr_text())
+    detail_status = 200
+    for
+      wrong_library in [
+        (
+          #|{"type":"group","id":8}
+        ),
+        (
+          #|{"type":"user","id":7}
+        ),
+      ] {
+      detail_library = wrong_library
+      check_preview_failure(
+        run_auth(exe, home, child, env=with_saved_grant),
+        1,
+        "INVALID_RESPONSE",
+        Some(200),
+      )
+      expect_paths(["/api/", parent_path])
+    }
+    detail_library = group_library
+    for
+      ineligible in [
+        (
+          #|{"itemType":"note","note":"SensitiveMarker"}
+        ),
+        (
+          #|{"itemType":"book","title":"SensitiveMarker","deleted":true}
+        ),
+      ] {
+      detail_data = ineligible
+      check_preview_failure(
+        run_auth(exe, home, child, env=with_saved_grant),
+        2,
+        "INVALID_INPUT",
+        Some(200),
+      )
+      expect_paths(["/api/", parent_path])
+    }
+    detail_data = book
+    for
+      (status, exit, code) in [
+        (401, 3, "AUTH_REQUIRED"),
+        (412, 4, "INSTANCE_CHANGED"),
+      ] {
+      detail_status = status
+      check_preview_failure(
+        run_auth(exe, home, child, env=with_saved_grant),
+        exit,
+        code,
+        Some(status),
+      )
+      expect_paths(["/api/", parent_path])
+    }
+    detail_status = 200
+    root_status = 403
+    check_preview_failure(
+      run_auth(exe, home, child, env=with_saved_grant),
+      1,
+      "API_DISABLED",
+      Some(403),
+    )
+    expect_paths(["/api/"])
+    root_status = 200
+    detail_instance = None
+    version = "9007199254740993"
+    let html = "<b>\{file_marker}</b>\u001b\u007f\u009b\u2028\u2029"
+    let file = home + "/" + file_name
+    @fs.write_text(file, html)
+    let file_flags = group_flags + parent_flags + ["--file", file]
+    let human = run_auth(
+      exe,
+      home,
+      dry + ["--verbose"] + file_flags,
+      env=with_saved_grant,
+    )
+    assert_eq(human.exit_code, 0)
+    assert_eq(human.stderr_text(), "note create: ok\n")
+    let expected_human =
+      #|Dry run: create child note {"data":{"action":"create","before":null,"after":{"itemType":"note","note":"<b>FileBodyMarker</b>\u001b\u007f\u009b\u2028\u2029","parentItem":"ABCD2345"},"parent_version":9007199254740993},"meta":{"schema_version":1,"dry_run":true,"server_id":"A:1","library":"group:7"}}
+    assert_eq(human.stdout_binary(), @utf8.encode(expected_human + "\n"))
+    expect_paths(["/api/", parent_path])
+    let no_load = {
+      "HOME": home,
+      "USERPROFILE": home,
+      "APPDATA": home,
+      "XDG_CONFIG_HOME": home,
+      "FIXTURE_TERMINALS": "both",
+    }
+    let file_preview = run_auth(exe, home, json + file_flags, env=no_load)
+    assert_eq(file_preview.exit_code, 0)
+    assert_eq(file_preview.stderr_text(), "")
+    let expected_file = (
+        #|{"data":{"action":"create","before":null,"after":{"itemType":"note","note":"<b>FileBodyMarker</b>\u001b
+      ) +
+      "\u007f\u009b\u2028\u2029" +
+      (
+        #|","parentItem":"ABCD2345"},"parent_version":9007199254740993},"meta":{"schema_version":1,"dry_run":true,"server_id":"A:1","library":"group:7"}}
+      )
+    assert_eq(file_preview.stdout_binary(), @utf8.encode(expected_file + "\n"))
+    expect_paths(["/api/", parent_path])
+    detail_status = 404
+    let missing_file = run_auth(
+      exe,
+      home,
+      json + file_flags,
+      env=with_saved_grant,
+    )
+    assert_eq(missing_file.exit_code, 1)
+    assert_eq(missing_file.stdout_binary(), b"")
+    check_missing_parent(missing_file.stderr_text())
+    assert_eq(@fs.read_text(file), html)
+    @fs.remove(file)
+    async fn feed_stdin(
+      flags : Array[String],
+      env : Map[String, String],
+    ) -> @process.Process {
+      let pipe = @process.Cmd(
+        exe,
+        json + ["--stdin"] + flags,
+        cwd=home,
+        inherit_env=false,
+        extra_env=env,
+        accepted_exit_code=_ => true,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      pipe.stdin.write(@utf8.encode("\{stdin_marker} & <B>\n第二行"))
+      pipe.stdin.close()
+      pipe
+    }
+    let missing_stdin = feed_stdin(group_flags + parent_flags, with_saved_grant)
+    assert_eq(missing_stdin.wait(), 1)
+    assert_eq(missing_stdin.stdout.read_all(), b"")
+    check_missing_parent(@utf8.decode(missing_stdin.stderr.read_all()))
+    let pipe = feed_stdin(["--library", "group:9007199254740993"], no_load)
+    assert_eq(pipe.wait(), 0)
+    assert_eq(pipe.stderr.read_all(), b"")
+    let stdin_plan : Json = {
+      "data": {
+        "action": "create",
+        "before": null,
+        "after": {
+          "itemType": "note",
+          "note": "<p>StdinBodyMarker &amp; &lt;B&gt;<br>第二行</p>",
+        },
+        "parent_version": null,
+      },
+      "meta": {
+        "schema_version": 1,
+        "dry_run": true,
+        "server_id": "A:1",
+        "library": "group:9007199254740993",
+      },
+    }
+    assert_eq(
+      @utf8.decode(pipe.stdout.read_all()),
+      stdin_plan.stringify() + "\n",
+    )
+    expect_paths(["/api/"])
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+
+    let config = home + "/SensitiveMarker.toml"
+    let config_flags = ["--config", config]
+    let env_group = {
+      "FIXTURE_TERMINALS": "both",
+      "ZOTCTL_LIBRARY": "group:0009",
+    }
+    let stored = "library='group:0008'"
+    @fs.write_text(config, stored)
+    for
+      (flags, env, library) in [
+        ([], with_saved_grant, "personal"),
+        (config_flags, with_saved_grant, "group:8"),
+        ([], env_group, "group:9"),
+        (config_flags, env_group, "group:9"),
+        (config_flags + ["--library", "group:0007"], env_group, "group:7"),
+        (config_flags + ["--library", "personal"], env_group, "personal"),
+        (
+          ["--library", "group:9223372036854775807"],
+          with_saved_grant,
+          "group:9223372036854775807",
+        ),
+      ] {
+      let preview = run_auth(exe, home, json + text_flags + flags, env~)
+      assert_eq(preview.exit_code, 0)
+      assert_eq(preview.stderr_text(), "")
+      assert_eq(
+        preview.stdout_text(),
+        expected
+        .stringify()
+        .replace(
+          old="\"library\":\"group:7\"",
+          new="\"library\":\"\{library}\"",
+        ) +
+        "\n",
+      )
+      expect_paths(["/api/"])
+    }
+    for
+      (flags, env) in [
+        (["--library", "group:7"], with_saved_grant),
+        (config_flags, with_saved_grant),
+        ([], env_group),
+      ] {
+      check_preview_failure(
+        run_auth(exe, home, base + ["--json"] + text_flags + flags, env~),
+        2,
+        "INVALID_CONFIG",
+        None,
+      )
+      expect_paths([])
+    }
+    assert_eq(@fs.read_text(config), stored)
+    for
+      invalid in [
+        "group:0000", "group:SensitiveMarker", "group:9223372036854775808",
+      ] {
+      @fs.write_text(config, "library='\{invalid}'")
+      for
+        (flags, env) in [
+          (["--library", invalid], with_saved_grant),
+          (
+            ["--library", "personal"],
+            { "FIXTURE_TERMINALS": "both", "ZOTCTL_LIBRARY": invalid },
+          ),
+          (config_flags + ["--library", "personal"], env_group),
+        ] {
+        check_preview_failure(
+          run_auth(exe, home, json + text_flags + flags, env~),
+          2,
+          "INVALID_CONFIG",
+          None,
+        )
+        expect_paths([])
+      }
+      assert_eq(@fs.read_text(config), "library='\{invalid}'")
+    }
+    let malformed = "SensitiveMarker ="
+    @fs.write_text(config, malformed)
+    check_preview_failure(
+      run_auth(
+        exe,
+        home,
+        json + ["--text", " "] + config_flags,
+        env=with_saved_grant,
+      ),
+      2,
+      "INVALID_INPUT",
+      None,
+    )
+    expect_paths([])
+    check_preview_failure(
+      run_auth(
+        exe,
+        home,
+        config_flags + json + ["--text", " "] + config_flags,
+        env=with_saved_grant,
+      ),
+      2,
+      "INVALID_CONFIG",
+      None,
+    )
+    expect_paths([])
+    assert_eq(@fs.read_text(config), malformed)
+    @fs.remove(config)
+    assert_true(@fs.readdir(home, include_hidden=true).is_empty())
+  })
 }
