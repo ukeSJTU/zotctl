@@ -27,6 +27,7 @@ jobs:
       - run: moon build --target native --release
       - run: moon test tests/status.mbtx --deny-warn
       - run: moon test tests/auth.mbtx --deny-warn
+      - run: moon test tests/attachment_records.mbtx --target native --deny-warn
       - run: moon test tests/item.mbtx --deny-warn
       - run: moon test tests/children.mbtx --deny-warn
       - run: moon test tests/search.mbtx --deny-warn

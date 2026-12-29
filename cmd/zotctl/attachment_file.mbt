@@ -173,7 +173,15 @@ async fn readable_attachment(
   if pdf && !decoded[:].to_lower().has_suffix(".pdf") {
     raise AttachmentFileError(NotPdf)
   }
-  let packet = probe_attachment(@utf8.encode(decoded), pdf)
+  vetted_attachment_path(decoded, pdf~)
+}
+
+///|
+fn vetted_attachment_path(
+  path : String,
+  pdf~ : Bool = false,
+) -> String raise AttachmentFileError {
+  let packet = probe_attachment(@utf8.encode(path), pdf)
   match packet.get(0) {
     Some(b'\x00') => {
       let path = @utf8.decode(packet[1:].to_owned()) catch {

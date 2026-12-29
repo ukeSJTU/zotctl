@@ -1341,6 +1341,80 @@ instance and reject conflicting, incomplete or changing child scans. They do
 not probe the filesystem. The independent group example above demonstrates
 record discovery → detail → `file_url` entirely on synthetic loopback data.
 
+## Write attachment records
+
+```sh
+zotctl attachment create --mode linked_url --title 'Reference' --url 'https://example.org/reference' --dry-run --json
+zotctl attachment create --mode imported_file --title 'Report' --filename 'report.pdf' --content-type application/pdf --parent ABCD2345 --dry-run
+zotctl attachment create --mode imported_url --title 'Report' --url 'https://example.org/report.pdf' --filename 'report.pdf' --library group:123 --dry-run
+zotctl attachment link /absolute/local/report.pdf --title 'Local report' --dry-run
+zotctl attachment update EFGH5678 --title 'Revised title' --dry-run --json
+```
+
+These commands write **one attachment record**, not file contents. `linked_url`
+requires an absolute HTTP(S) URL and forbids a filename. `imported_file`
+requires a safe filename and forbids a URL. `imported_url` requires both.
+Neither imported mode fetches the source or uploads a file. `create` and `link`
+can make standalone or bibliographic child records. Storage names are single
+filenames, not paths; `.zotero` prefixes are reserved (case-insensitive).
+Use URLs with no whitespace or credentials and an ASCII host (use ASCII
+Punycode for internationalized names). Media types are bare, such as
+`application/pdf`, without parameters.
+
+`link` is personal-library only. It checks an absolute, readable local regular
+file using the read-only `attachment path` probe, without opening a reader,
+copying, moving or overwriting the file. The actual link request sends the
+vetted path to Zotero and stores it in the library. Zotero, not the client, may
+read the file or compute a hash. The probe cannot prevent replacement between
+inspection and use. The SDK validates path syntax and library only; SDK callers
+must ensure the file is readable, local and regular.
+
+`update` requires an existing non-trashed attachment and at least one change
+option. It edits title, source URL (`linked_url` or `imported_url` only), or
+media type (file modes only), and sends only changed fields with the existing
+key and positive version. It cannot switch modes, reparent, set file state,
+change path/filename, or create a missing attachment. Zotero merges the
+record before saving and may recode an existing linked path using its current
+base-directory settings; preservation is not guaranteed when an old path
+cannot round-trip. Titles reject control characters and are trimmed for preview,
+comparison and submission; the client does not equate Unicode normalization
+forms. Zotero may normalize on save, and an `unchanged` reply is not reported
+as an update.
+
+`--dry-run` reads only the target and needed parent/current version; it never
+recovers credentials or submits. Values in the preview are hidden. A real run
+reads independently, with no authorization needed for no change. Otherwise
+it uses the existing instance-bound authorization flow; `--non-interactive`
+never prompts. Group storage records (`imported_file`, `imported_url`) require
+permission to edit files as well as the library, even for metadata changes.
+The Local API's normal reads do not confirm either permission, so preview
+success does not imply edit access. Group records may sync or be visible to
+other members.
+
+`--json` uses the v1 envelope. Success includes the confirmed key and version;
+use `attachment get KEY` in the same library and instance for read-back.
+Input and permission errors exit 2 and 3; conflicts exit 4, and an uncertain
+write exits 5 (`WRITE_UNKNOWN`). A matching current record, a similar
+candidate key, or a missing target is read-only evidence, not proof of which
+operation saved or whether a write must be retried. A per-item 400 can occur
+after save and receipt generation failed. When Zotero stores a local link
+relative to its base directory, the recovery check reads its file address in
+the same library without opening or probing the file. An unavailable address
+makes the candidate check incomplete; checked candidate keys are still shown.
+Inspect the original library and instance, and do not blindly repeat failed or
+uncertain writes. Write output does not print paths, complete URLs, raw service
+replies or credentials.
+
+The SDK uses `AttachmentDraft` or `AttachmentEdit` with
+`Attachments::preview_create` / `preview_update`; the resulting
+`AttachmentPreview` holds a single immutable write intent for its original
+client, library and instance. Call `submit` with an explicit grant and inspect
+`outcome` even after cancellation. The independent Native consumer in
+[`examples/attachment_records`](examples/attachment_records) demonstrates
+create → get by confirmed key → update on a synthetic loopback service only.
+Run the fixture-backed example with
+`moon test tests/attachment_records.mbtx --target native --deny-warn`.
+
 ## Read notes and annotations
 
 ```sh

@@ -9,14 +9,12 @@ pub struct CreatePreview {
 }
 
 ///|
-fn Item::note_parent_version(self : Item) -> ObjectVersion raise ClientError {
+fn Item::note_parent_version(
+  self : Item,
+  operation~ : String = "items.preview_create",
+) -> ObjectVersion raise ClientError {
   fn reject(reason : Reason) -> ClientError {
-    diagnostic(
-      reason,
-      operation="items.preview_create",
-      status=200,
-      item_key=self.key,
-    )
+    diagnostic(reason, operation~, status=200, item_key=self.key)
   }
   guard self.data is Bibliography(_) else { raise reject(InputError) }
   guard self.raw is { "data": Object(fields), .. } &&

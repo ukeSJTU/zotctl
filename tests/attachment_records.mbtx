@@ -1,0 +1,2274 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+const CLI = "../_build/native/release/build/cmd/zotctl/zotctl.exe"
+
+///|
+async fn cli(
+  args : Array[String],
+  executable~ : String = CLI,
+  restored~ : Bool = false,
+  credential_reads? : String,
+) -> @process.ProcessResult {
+  let home = @fs.tmpdir(prefix="zotctl-attachment-records-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "APPDATA": home,
+    "XDG_CONFIG_HOME": home,
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  if restored {
+    env["FIXTURE_LOAD"] = "A"
+  }
+  let result = @process.Cmd(
+    executable,
+    args,
+    cwd=if executable == CLI { "." } else { home },
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdin=Empty, stdout=Collect, stderr=Collect)
+  if credential_reads is Some(expected) {
+    let reads = if @fs.readdir(home).contains("reads") {
+      @fs.read_text(home + "/reads")
+    } else {
+      ""
+    }
+    assert_eq(reads, expected)
+  }
+  result
+}
+
+///|
+async test "attachment create help describes a metadata-only operation" {
+  let result = cli(["attachment", "create", "--help"])
+  assert_eq(result.exit_code, 0)
+  assert_true(result.stdout_text().contains("Does not upload"))
+}
+
+///|
+async test "attachment create rejects URL credentials without disclosing them" {
+  let result = cli([
+    "attachment", "create", "--mode", "linked_url", "--title", "Reference", "--url",
+    "https://SECRET_USER@reference.invalid/file", "--dry-run", "--base-url", "http://127.0.0.1:1/api/",
+    "--json",
+  ])
+  assert_eq(result.exit_code, 2)
+  assert_true(result.stderr_text().contains("INVALID_INPUT"))
+  assert_false(result.stderr_text().contains("SECRET_USER"))
+  assert_eq(result.stdout_text(), "")
+}
+
+///|
+async test "linked URL creation previews only metadata and hides the URL" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, "http://\{server.local_addr()}/api/")
+  let reads = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        reads.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        assert_eq(conn.read_all(), b"")
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment",
+        "create",
+        "--mode",
+        "linked_url",
+        "--title",
+        " Reference ",
+        "--url",
+        "https://reference.invalid/URL_SENTINEL",
+        "--dry-run",
+        "--json",
+        "--base-url",
+        "http://\{server.local_addr()}/api/",
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq(result.exit_code, 0)
+    let text = result.stdout_text()
+    assert_false(text.contains("URL_SENTINEL"))
+    assert_true(
+      @json.parse(text)
+      is {
+        "data": {
+          "mode": "linked_url",
+          "changes": { "url": { "hidden": true, .. }, .. },
+          ..
+        },
+        "meta": {
+          "dry_run": true,
+          "library": "personal",
+          "server_id": "A:1",
+          ..
+        },
+        ..
+      },
+    )
+  }
+  assert_eq(reads, ["/api/"])
+}
+
+///|
+async fn copy_deps(src : String, dst : String) -> Unit {
+  @fs.mkdir(dst)
+  for name in @fs.readdir(src) {
+    let path = src + "/" + name
+    let out = dst + "/" + name
+    match @fs.kind(path, follow_symlink=false) {
+      Directory => copy_deps(path, out)
+      Regular => @fs.write_binary(out, @fs.read_binary(path))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn fixture_build(root : String, fallback : String) -> String {
+  assert_true(fallback.has_prefix("http://127.0.0.1:"))
+  let cmd = root + "/cmd/zotctl"
+  @fs.mkdir(cmd, recursive=true)
+  @fs.mkdir(root + "/internal/credential", recursive=true)
+  @fs.mkdir(root + "/reading")
+  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+    for name in @fs.readdir(".." + dir) {
+      if name == "moon.pkg" ||
+        name == "moon.mod" ||
+        name == "stage.c" ||
+        name == "note_file.c" ||
+        name == "attachment_file.c" ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let raw = @fs.read_text(".." + path)
+        if path == "/client.mbt" || path == "/cmd/zotctl/config.mbt" {
+          assert_true(raw.contains("http://localhost:23119/api/"))
+        }
+        let source = raw.replace(
+          old="http://localhost:23119/api/",
+          new=fallback,
+        )
+        assert_false(source.contains(":23119/"))
+        let source = if name == "main.mbt" {
+          source.replace(
+            old="async fn main {",
+            new=(
+              #|extern "c" fn fixture_id() -> Int = "zotctl_fixture_identity"
+              #|
+              #|///|
+              #|fn main {
+              #|  if @env.args() is ([_, "--fixture"] | [_, "--fixture", "--base-url", _]) {
+              #|    if fixture_id() == 731 { @stdio.stdout.text.write("isolated-731\n") }
+              #|    return
+              #|  }
+            ),
+          )
+        } else {
+          source
+        }
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(
+    cmd + "/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_deps("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  let executable = root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+  let proof = cli(["--fixture"], executable~)
+  assert_eq(
+    (proof.exit_code, proof.stdout_text(), proof.stderr_text()),
+    (0, "isolated-731\n", ""),
+  )
+  executable
+}
+
+///|
+async test "authorized creation posts one normalized linked URL record and returns its receipt" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let writes = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        }
+        let body = conn.read_all()
+        if req.meth is Post {
+          writes.push(req.path)
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          guard req.headers.get("Zotero-Write-Token") is Some(token) else {
+            fail("missing write token")
+          }
+          assert_true(token.length() >= 5 && token.length() <= 32)
+          let fields : Json = {
+            "itemType": "attachment",
+            "linkMode": "linked_url",
+            "title": "Reference",
+            "url": "https://reference.invalid/URL_SENTINEL",
+          }
+          assert_eq(@json.parse(@utf8.decode(body)), Json::array([fields]))
+          let record : Json = {
+            "key": "AAAA2345",
+            "version": 7,
+            "library": { "type": "user", "id": 0 },
+            "data": fields,
+          }
+          let reply : Json = {
+            "successful": { "0": record },
+            "success": { "0": "AAAA2345" },
+            "failed": {},
+            "unchanged": {},
+          }
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          conn.write(@utf8.encode(reply.stringify()))
+        } else {
+          assert_eq(req.path, "/api/")
+          assert_eq(req.headers.get("Zotero-API-Key"), None)
+          conn.send_response(200, "Fixture", extra_headers=headers)
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "create", "--mode", "linked_url", "--title", " Reference ",
+        "--url", "https://reference.invalid/URL_SENTINEL", "--base-url", base, "--non-interactive",
+        "--json",
+      ],
+      executable~,
+      restored=true,
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("URL_SENTINEL"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "key": "AAAA2345", "version": 7, .. },
+        "meta": { "library": "personal", "storage": "restored", .. },
+        ..
+      },
+    )
+  }
+  assert_eq(writes, ["/api/users/0/items"])
+}
+
+///|
+async test "group storage creation previews a validated parent without sending a filename" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, "http://\{server.local_addr()}/api/")
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(req.meth is Get)
+        assert_true(req.headers.get("Zotero-API-Key") is None)
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        if req.path != "/api/" {
+          conn.write(
+            b"{\"key\":\"PPPP2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"book\"}}",
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment",
+        "create",
+        "--mode",
+        "imported_file",
+        "--title",
+        "Reference",
+        "--filename",
+        "PRIVATE_FILENAME.pdf",
+        "--parent",
+        "PPPP2345",
+        "--content-type",
+        "application/pdf",
+        "--library",
+        "group:7",
+        "--dry-run",
+        "--json",
+        "--base-url",
+        "http://\{server.local_addr()}/api/",
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("PRIVATE_FILENAME"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "mode": "imported_file",
+          "parent": "PPPP2345",
+          "parent_version": 7,
+          "changes": {
+            "filename": { "hidden": true, .. },
+            "content_type": { "hidden": true, .. },
+            ..
+          },
+          ..
+        },
+        "meta": { "library": "group:7", "dry_run": true, .. },
+        ..
+      },
+    )
+  }
+  assert_eq(seen, ["/api/", "/api/groups/7/items/PPPP2345"])
+}
+
+///|
+async test "imported URL creation requires both source URL and storage filename" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let args = [
+    "attachment", "create", "--mode", "imported_url", "--title", "Reference", "--url",
+    "https://reference.invalid/private", "--base-url", base, "--dry-run", "--json",
+  ]
+  let bad = cli(args, executable~, restored=true, credential_reads="")
+  assert_eq(bad.exit_code, 2)
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(
+          req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.end_response()
+      })
+    }
+    let ok = cli(
+      [..args, "--filename", "reference.pdf"],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq((ok.exit_code, ok.stderr_text()), (0, ""))
+    assert_true(
+      @json.parse(ok.stdout_text())
+      is {
+        "data": {
+          "mode": "imported_url",
+          "changes": { "url": _, "filename": _, .. },
+          ..
+        },
+        ..
+      },
+    )
+  }
+  assert_eq(seen, ["/api/"])
+}
+
+///|
+async test "reserved Zotero storage filenames are rejected before discovery" {
+  let result = cli([
+    "attachment", "create", "--mode", "imported_file", "--title", "Reference", "--filename",
+    ".ZoTeRo-MARKER", "--json", "--dry-run", "--base-url", "http://127.0.0.1:1/api/",
+  ])
+  assert_eq(result.exit_code, 2)
+  assert_true(result.stderr_text().contains("INVALID_INPUT"))
+  assert_false(result.stderr_text().contains("MARKER"))
+}
+
+///|
+async test "local linking is rejected for a group before probing the file or service" {
+  let result = cli([
+    "attachment", "link", "PATH_SENTINEL", "--title", "Reference", "--library", "group:7",
+    "--json", "--dry-run", "--base-url", "http://127.0.0.1:1/api/",
+  ])
+  assert_eq(result.exit_code, 2)
+  assert_true(result.stderr_text().contains("personal"))
+  assert_false(result.stderr_text().contains("PATH_SENTINEL"))
+}
+
+///|
+async test "local attachment link previews a readable file without exposing or modifying it" {
+  let temp = @fs.tmpdir(prefix="zotctl-link-")
+  defer @fs.remove(temp, recursive=true)
+  let path = temp + "/PATH_SENTINEL.pdf"
+  @fs.write_binary(path, b"synthetic bytes")
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, "http://\{server.local_addr()}/api/")
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(
+          req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment",
+        "link",
+        path,
+        "--title",
+        "Reference",
+        "--dry-run",
+        "--json",
+        "--base-url",
+        "http://\{server.local_addr()}/api/",
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("PATH_SENTINEL"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "mode": "linked_file",
+          "changes": { "path": { "hidden": true, .. }, .. },
+          ..
+        },
+        "meta": { "dry_run": true, .. },
+        ..
+      },
+    )
+  }
+  assert_eq(seen, ["/api/"])
+  assert_eq(@fs.read_binary(path), b"synthetic bytes")
+}
+
+///|
+async test "attachment update treats trimmed-equivalent title as unchanged without credentials" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(
+          req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        if req.path != "/api/" {
+          conn.write(
+            b"{\"key\":\"AAAA2345\",\"version\":7,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"linked_url\",\"title\":\" Reference\"}}",
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "update", "AAAA2345", "--title", "Reference ", "--json", "--non-interactive",
+        "--base-url", base,
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "key": "AAAA2345", "version": 7, "changed": false, .. },
+        ..
+      },
+    )
+  }
+  assert_eq(seen, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+async test "strict attachment update posts only changed fields at the positive read version" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let writes = []
+  let reads = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        }
+        let body = conn.read_all()
+        let fields : Json = {
+          "itemType": "attachment",
+          "linkMode": "linked_file",
+          "title": if req.meth is Post {
+            "After"
+          } else {
+            "Before"
+          },
+          "contentType": "application/pdf",
+          "path": "PATH_SENTINEL",
+        }
+        let version = if req.meth is Post { 8 } else { 7 }
+        headers["Last-Modified-Version"] = version.to_string()
+        let record : Json = {
+          "key": "AAAA2345",
+          "version": version,
+          "library": { "type": "user", "id": 0 },
+          "data": fields,
+        }
+        if req.meth is Post {
+          writes.push(req.path)
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          assert_true(req.headers.get("Zotero-Write-Token") is None)
+          assert_eq(
+            @json.parse(@utf8.decode(body)),
+            @json.parse(
+              "[{\"key\":\"AAAA2345\",\"version\":7,\"title\":\"After\"}]",
+            ),
+          )
+          let reply : Json = {
+            "successful": { "0": record },
+            "success": { "0": "AAAA2345" },
+            "failed": {},
+            "unchanged": {},
+          }
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          conn.write(@utf8.encode(reply.stringify()))
+        } else {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          if req.path != "/api/" {
+            reads.push(req.path)
+          }
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          if req.path != "/api/" {
+            conn.write(@utf8.encode(record.stringify()))
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "update", "AAAA2345", "--title", " After ", "--content-type",
+        "application/pdf", "--json", "--non-interactive", "--base-url", base,
+      ],
+      executable~,
+      restored=true,
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("PATH_SENTINEL"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "key": "AAAA2345", "version": 8, "changed": true, .. },
+        ..
+      },
+    )
+  }
+  assert_eq(reads, [
+    "/api/users/0/items/AAAA2345", "/api/users/0/items/AAAA2345",
+  ])
+  assert_eq(writes, ["/api/users/0/items"])
+}
+
+///|
+async test "post-save attachment update 400 is unknown even when the detail matches" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let events = []
+  let mut saved = false
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let version = if saved { 8 } else { 7 }
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": version.to_string(),
+        }
+        ignore(conn.read_all())
+        conn.send_response(200, "Fixture", extra_headers=headers)
+        if req.meth is Post {
+          events.push("post " + req.path)
+          assert_false(saved)
+          saved = true
+          conn.write(
+            b"{\"success\":{},\"successful\":{},\"unchanged\":{},\"failed\":{\"0\":{\"key\":\"AAAA2345\",\"code\":400,\"message\":\"PATH_SENTINEL\"}}}",
+          )
+        } else {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          if req.path != "/api/" {
+            events.push("get " + req.path)
+            let record : Json = {
+              "key": "AAAA2345",
+              "version": version,
+              "library": { "type": "group", "id": 7 },
+              "data": {
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "title": if saved {
+                  "After"
+                } else {
+                  "Before"
+                },
+                "path": "PATH_SENTINEL",
+              },
+            }
+            conn.write(@utf8.encode(record.stringify()))
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "update", "AAAA2345", "--title", "After", "--library", "group:7",
+        "--json", "--non-interactive", "--base-url", base,
+      ],
+      executable~,
+      restored=true,
+    )
+    assert_eq(result.exit_code, 5)
+    assert_eq(result.stdout_text(), "")
+    assert_false(result.stderr_text().contains("PATH_SENTINEL"))
+    assert_true(
+      @json.parse(result.stderr_text())
+      is {
+        "error": {
+          "code": "WRITE_UNKNOWN",
+          "details": {
+            "item_code": 400,
+            "key": "AAAA2345",
+            "original_version": 7,
+            "check": {
+              "status": "current",
+              "version": 8,
+              "matches_after": true,
+              ..
+            },
+            ..
+          },
+          ..
+        },
+        ..
+      },
+    )
+  }
+  assert_eq(events, [
+    "get /api/groups/7/items/AAAA2345", "get /api/groups/7/items/AAAA2345", "post /api/groups/7/items",
+    "get /api/groups/7/items/AAAA2345",
+  ])
+}
+
+///|
+async test "a lost creation response keeps a matching candidate unconfirmed and never replays" {
+  let evidence = unconfirmed_attachment_creation(0, "A:1")
+  assert_true(
+    evidence
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "check": {
+            "status": "candidates",
+            "complete": true,
+            "keys": ["AAAA2345"],
+            ..
+          },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "duplicate-token response reconciles without submitting the same creation again" {
+  let evidence = unconfirmed_attachment_creation(412, "A:1")
+  assert_true(
+    evidence
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "http_status": 412,
+        "details": {
+          "check": { "status": "candidates", "keys": ["AAAA2345"], .. },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async fn unconfirmed_attachment_creation(
+  status : Int32,
+  reply_instance : String,
+) -> Json {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let mut posts = 0
+  let mut scans = 0
+  let mut discovery = 0
+  let mut evidence = Json::null()
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        ignore(conn.read_all())
+        if req.meth is Post {
+          posts += 1
+          if status == 0 {
+            conn.close()
+          } else {
+            conn.send_response(status, "Fixture", extra_headers={
+              "Zotero-Server-ID": reply_instance,
+            })
+            conn.end_response()
+          }
+          return
+        }
+        if req.path == "/api/" {
+          discovery += 1
+        }
+        assert_true(
+          req.meth is Get &&
+          req.headers.get("Zotero-API-Key") is None &&
+          req.headers.get("Zotero-Write-Token") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "9",
+          "Total-Results": "2",
+        })
+        if req.path != "/api/" {
+          assert_true(req.path.has_prefix("/api/users/0/items?"))
+          scans += 1
+          conn.write(
+            b"[{\"key\":\"AAAA2345\",\"version\":8,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"linked_url\",\"title\":\"Reference \",\"url\":\"https://reference.invalid/SENTINEL\"}},{\"key\":\"BBBB2345\",\"version\":9,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"imported_url\",\"title\":\"Reference\",\"url\":\"https://reference.invalid/SENTINEL\"}}]",
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "create", "--mode", "linked_url", "--title", "Reference", "--url",
+        "https://reference.invalid/SENTINEL", "--json", "--non-interactive", "--base-url",
+        base,
+      ],
+      executable~,
+      restored=true,
+    )
+    assert_eq(result.exit_code, 5)
+    assert_eq(result.stdout_text(), "")
+    assert_false(result.stderr_text().contains("SENTINEL"))
+    evidence = @json.parse(result.stderr_text())
+  }
+  assert_eq(posts, 1)
+  assert_eq(
+    (discovery, scans),
+    if reply_instance == "A:1" {
+      (3, 1)
+    } else {
+      (2, 0)
+    },
+  )
+  evidence
+}
+
+///|
+async test "update preview identifies the existing version and hides both source URL values" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, "http://\{server.local_addr()}/api/")
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(
+          req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        if req.path != "/api/" {
+          conn.write(
+            b"{\"key\":\"AAAA2345\",\"version\":7,\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"linked_url\",\"url\":\"https://reference.invalid/OLD_SENTINEL\"}}",
+          )
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment",
+        "update",
+        "AAAA2345",
+        "--url",
+        "https://reference.invalid/NEW_SENTINEL",
+        "--dry-run",
+        "--json",
+        "--base-url",
+        "http://\{server.local_addr()}/api/",
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("SENTINEL"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "key": "AAAA2345",
+          "version": 7,
+          "changes": {
+            "url": { "before": "hidden", "after": "hidden", .. },
+            ..
+          },
+          ..
+        },
+        "meta": { "dry_run": true, .. },
+        ..
+      },
+    )
+  }
+  assert_eq(seen, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+async test "independent Native consumer creates, reads by returned key, and updates an attachment" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  ignore(fixture_build(root, base))
+  let outside = root + "/consumer"
+  @fs.mkdir(outside)
+  @fs.write_text(root + "/moon.work", "members = [\".\", \"consumer\"]\n")
+  for file in ["moon.mod", "moon.pkg", "main.mbt"] {
+    @fs.write_binary(
+      outside + "/" + file,
+      @fs.read_binary("../examples/attachment_records/" + file),
+    )
+  }
+  let build = @process.Cmd(
+    "moon",
+    ["build", "--target", "native", "--frozen", "--release", "--deny-warn", "."],
+    cwd=outside,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(build.exit_code, 0)
+  let consumer = root +
+    "/_build/native/release/build/example/attachment_records/attachment_records.exe"
+  let mut posts = 0
+  let mut readbacks = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let body = conn.read_all()
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "attachment-records-fixture",
+        }
+        if req.path == "/api/local/authorize" {
+          assert_true(
+            req.meth is Post && req.headers.get("Zotero-API-Key") is None,
+          )
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          conn.write(b"{\"key\":\"SyntheticConsumer\",\"remember\":true}")
+        } else if req.meth is Post {
+          assert_eq(req.path, "/api/users/0/items")
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("SyntheticConsumer"),
+          )
+          if posts == 0 {
+            assert_true(
+              @json.parse(@utf8.decode(body))
+              is [{ "itemType": "attachment", "linkMode": "linked_url", .. }],
+            )
+          } else {
+            assert_eq(
+              @json.parse(@utf8.decode(body)),
+              @json.parse(
+                "[{\"key\":\"AAAA2345\",\"version\":7,\"title\":\"Updated fixture attachment\"}]",
+              ),
+            )
+          }
+          posts += 1
+          let version = 6 + posts
+          let record = attachment_example_record(version)
+          let report : Json = {
+            "success": { "0": "AAAA2345" },
+            "successful": { "0": record },
+            "failed": {},
+            "unchanged": {},
+          }
+          headers["Last-Modified-Version"] = version.to_string()
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          conn.write(@utf8.encode(report.stringify()))
+        } else {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          headers["Last-Modified-Version"] = "7"
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          if req.path == "/api/users/0/items/AAAA2345" {
+            assert_eq(posts, 1)
+            readbacks += 1
+            conn.write(@utf8.encode(attachment_example_record(7).stringify()))
+          } else {
+            assert_eq(req.path, "/api/")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli([base], executable=consumer)
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_eq(result.stdout_text(), "AAAA2345 7 -> 8\n")
+  }
+  assert_eq((posts, readbacks), (2, 3))
+}
+
+///|
+fn attachment_example_record(version : Int32) -> Json {
+  {
+    "key": "AAAA2345",
+    "version": version,
+    "library": { "type": "user", "id": 0 },
+    "data": {
+      "itemType": "attachment",
+      "linkMode": "linked_url",
+      "url": "https://example.invalid/reference",
+      "title": if version == 7 {
+        "Fixture attachment"
+      } else {
+        "Updated fixture attachment"
+      },
+    },
+  }
+}
+
+///|
+async test "authorized attachment link stores the path only in POST and preserves the local file" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let file = root + "/LINK_PRIVATE.pdf"
+  @fs.write_binary(file, b"unmodified")
+  let mut writes = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_false(req.path.contains("LINK_PRIVATE"))
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        }
+        let body = conn.read_all()
+        conn.send_response(200, "Fixture", extra_headers=headers)
+        if req.meth is Post {
+          writes += 1
+          assert_eq(req.path, "/api/users/0/items")
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          guard @json.parse(@utf8.decode(body)) is [Object(fields)] &&
+            fields.length() == 4 &&
+            fields.get("itemType") == Some(Json::string("attachment")) &&
+            fields.get("linkMode") == Some(Json::string("linked_file")) &&
+            fields.get("path") is Some(String(path)) &&
+            path.has_suffix("LINK_PRIVATE.pdf") else {
+            fail("link payload did not contain only the expected fields")
+          }
+          assert_true(
+            @utf8.decode(body).find("linkMode").unwrap() <
+            @utf8.decode(body).find("path").unwrap(),
+          )
+          let record : Json = {
+            "key": "AAAA2345",
+            "version": 7,
+            "library": { "type": "user", "id": 0 },
+            "data": Json::object(fields),
+          }
+          let response : Json = {
+            "success": { "0": "AAAA2345" },
+            "successful": { "0": record },
+            "failed": {},
+            "unchanged": {},
+          }
+          conn.write(@utf8.encode(response.stringify()))
+        } else {
+          assert_eq(req.path, "/api/")
+          assert_eq(body, b"")
+          assert_true(req.headers.get("Zotero-API-Key") is None)
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "link", file, "--title", "Link", "--base-url", base, "--non-interactive",
+        "--json",
+      ],
+      executable~,
+      restored=true,
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    assert_false(result.stdout_text().contains("LINK_PRIVATE"))
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "key": "AAAA2345",
+          "mode": "linked_file",
+          "stores_local_path": true,
+          ..
+        },
+        ..
+      },
+    )
+  }
+  assert_eq(writes, 1)
+  assert_eq(@fs.read_binary(file), b"unmodified")
+}
+
+///|
+async test "URL creation rejects empty DNS label hosts before service discovery" {
+  let result = cli([
+    "attachment", "create", "--mode", "linked_url", "--title", "Reference", "--url",
+    "https://bad..invalid/private", "--dry-run", "--json", "--base-url", "http://127.0.0.1:1/api/",
+  ])
+  assert_eq(result.exit_code, 2)
+  assert_true(result.stderr_text().contains("INVALID_INPUT"))
+  assert_false(result.stderr_text().contains("bad..invalid"))
+}
+
+///|
+async test "attachment preview does not echo an invalid instance identifier carrying a URL" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(req.meth is Get && req.path == "/api/")
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "https://reference.invalid/PRIVATE_SERVER_ID",
+        })
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "create", "--mode", "linked_url", "--title", "Title", "--url",
+        "https://example.invalid/reference", "--base-url", base, "--dry-run", "--json",
+      ],
+      executable~,
+      credential_reads="",
+    )
+    assert_eq(result.exit_code, 1)
+    assert_eq(result.stdout_text(), "")
+    assert_true(result.stderr_text().contains("INVALID_RESPONSE"))
+    assert_false(result.stderr_text().contains("PRIVATE_SERVER_ID"))
+  }
+}
+
+///|
+async test "missing non-interactive authorization stops creation after read-only preview" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        assert_true(req.meth is Get && req.path == "/api/")
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        })
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [
+        "attachment", "create", "--mode", "imported_file", "--filename", "sample.pdf",
+        "--title", "Title", "--base-url", base, "--non-interactive", "--json",
+      ],
+      executable~,
+      credential_reads="r",
+    )
+    assert_eq(result.exit_code, 3)
+    assert_eq(result.stdout_text(), "")
+    assert_true(result.stderr_text().contains("AUTH_REQUIRED"))
+  }
+  assert_eq(seen, ["/api/"])
+}
+
+///|
+async test "link rejects missing, directory, relative and URI paths before discovery" {
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let base = "http://127.0.0.1:1/api/"
+  let executable = fixture_build(root, base)
+  let dir = root + "/PRIVATE_DIR"
+  @fs.mkdir(dir)
+  for
+    case in [
+      (dir, "NOT_REGULAR_FILE", 1),
+      (root + "/PRIVATE_MISSING", "FILE_NOT_FOUND", 1),
+      ("PRIVATE_RELATIVE", "INVALID_INPUT", 2),
+      ("file:///PRIVATE_URI", "INVALID_INPUT", 2),
+    ] {
+    let (path, code, exit) = case
+    let result = cli(
+      [
+        "attachment", "link", path, "--title", "Title", "--json", "--base-url", base,
+      ],
+      executable~,
+      restored=true,
+      credential_reads="",
+    )
+    assert_eq(result.exit_code, exit)
+    assert_eq(result.stdout_text(), "")
+    assert_true(result.stderr_text().contains(code))
+    assert_false(result.stderr_text().contains("PRIVATE_"))
+  }
+}
+
+///|
+async test "per-item update version conflict reads current state and does not resend" {
+  let result = strict_attachment_item_result(412)
+  assert_eq(result.exit_code, 4)
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "VERSION_CONFLICT",
+        "details": {
+          "original_version": 7,
+          "check": {
+            "status": "current",
+            "version": 8,
+            "matches_after": false,
+            ..
+          },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async fn strict_attachment_item_result(code : Int32) -> @process.ProcessResult {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let mut posts = 0
+  let mut details = 0
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        ignore(conn.read_all())
+        let version = if posts > 0 && code == 412 { 8 } else { 7 }
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": version.to_string(),
+        })
+        if req.meth is Post {
+          assert_eq(req.path, "/api/groups/7/items")
+          posts += 1
+          let report : Json = if code == 200 {
+            {
+              "success": {},
+              "successful": {},
+              "unchanged": { "0": "AAAA2345" },
+              "failed": {},
+            }
+          } else {
+            {
+              "success": {},
+              "successful": {},
+              "unchanged": {},
+              "failed": {
+                "0": {
+                  "key": "AAAA2345",
+                  "code": code,
+                  "message": "PRIVATE_PERMISSION_OR_CONFLICT_MESSAGE",
+                },
+              },
+            }
+          }
+          conn.write(@utf8.encode(report.stringify()))
+        } else {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          if req.path != "/api/" {
+            assert_eq(req.path, "/api/groups/7/items/AAAA2345")
+            details += 1
+            let record : Json = {
+              "key": "AAAA2345",
+              "version": version,
+              "library": { "type": "group", "id": 7 },
+              "data": {
+                "itemType": "attachment",
+                "linkMode": "imported_url",
+                "title": "Before",
+              },
+            }
+            conn.write(@utf8.encode(record.stringify()))
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          "attachment", "update", "AAAA2345", "--title", "After", "--library", "group:7",
+          "--base-url", base, "--non-interactive", "--json",
+        ],
+        executable~,
+        restored=true,
+      ),
+    )
+  }
+  let result = result.unwrap()
+  assert_eq(posts, 1)
+  assert_eq(details, if code is (412 | 400) { 3 } else { 2 })
+  if code != 200 {
+    assert_eq(result.stdout_text(), "")
+  }
+  assert_false(
+    result.stderr_text().contains("PRIVATE_PERMISSION_OR_CONFLICT_MESSAGE"),
+  )
+  result
+}
+
+///|
+async test "group file permission failure cannot be inferred from an ambiguous item 400" {
+  // The request reached the editable library's item handler. For storage
+  // attachments, Zotero can produce a per-item 400 when files are read-only.
+  let result = strict_attachment_item_result(400)
+  assert_eq(result.exit_code, 5)
+  assert_true(result.stderr_text().contains("permission to edit files"))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "item_code": 400,
+          "check": {
+            "status": "current",
+            "version": 7,
+            "matches_before": true,
+            "matches_after": false,
+            ..
+          },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "per-item update 404 remains missing and is not retried as creation" {
+  let result = strict_attachment_item_result(404)
+  assert_eq(result.exit_code, 1)
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "ITEM_NOT_FOUND",
+        "details": { "item_code": 404, .. },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "SDK cancellation after dispatch keeps an unknown outcome and blocks replay" {
+  cancel_attachment_after_dispatch(false)
+}
+
+///|
+async fn build_sdk_fixture_consumer(
+  root : String,
+  source : String,
+  cancellation~ : Bool = false,
+) -> String {
+  let outside = root + "/consumer"
+  @fs.mkdir(outside)
+  @fs.write_text(root + "/moon.work", "members = [\".\", \"consumer\"]\n")
+  @fs.write_binary(
+    outside + "/moon.mod",
+    @fs.read_binary("../examples/attachment_records/moon.mod"),
+  )
+  let effects = if cancellation {
+    ", \"moonbitlang/core/async\", \"moonbitlang/core/async/fs\""
+  } else {
+    ""
+  }
+  @fs.write_text(
+    outside + "/moon.pkg",
+    "import { \"moonbitlang/core/env\", \"ukeSJTU/zotctl\" @sdk\{effects} }\nsupported_targets = \"+native\"\npkgtype(kind: \"executable\")\n",
+  )
+  @fs.write_text(outside + "/main.mbt", source)
+  ignore(
+    @process.Cmd(
+      "moon",
+      [
+        "build", "--target", "native", "--frozen", "--release", "--deny-warn", ".",
+      ],
+      cwd=outside,
+    ).run(),
+  )
+  root +
+  "/_build/native/release/build/example/attachment_records/attachment_records.exe"
+}
+
+///|
+async fn cancel_attachment_after_dispatch(receipt : Bool) -> Unit {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  ignore(fixture_build(root, base))
+  let source =
+    #|fn main {
+    #|  guard @env.args() is [_, base, root, stage] else { fail("fixture arguments") }
+    #|  let expected = if stage == "headers" { Some(200) } else { None }
+    #|  fn status(plan : @sdk.AttachmentPreview) -> Int? {
+    #|    match plan.outcome() { Some(Unknown(info)) => info.failure.http_status; _ => None }
+    #|  }
+    #|  let client = @sdk.Client::new(base_url=base, timeout_ms=15000)
+    #|  let attachments = client.personal_library().attachments()
+    #|  let draft = @sdk.AttachmentDraft::linked_url("Fixture", "https://example.invalid/")
+    #|  let plan = attachments.preview_create(draft)
+    #|  let grant = client.authorize("Cancellation fixture")
+    #|  @async.with_timeout(8000, () => {
+    #|    @async.with_task_group() <| group => {
+    #|      let task = group.spawn(() => plan.submit(grant), allow_failure=true)
+    #|      while !@fs.readdir(root).contains("dispatched") { @async.sleep(10) }
+    #|      if expected is Some(_) {
+    #|        for _ in 0..<50 {
+    #|          if status(plan) == expected { break }
+    #|          @async.sleep(10)
+    #|        }
+    #|      }
+    #|      task.cancel()
+    #|      try task.wait() catch { _ => () } noraise { _ => fail("expected cancellation") }
+    #|    }
+    #|  })
+    #|  assert_true(plan.outcome() is Some(Unknown(_)))
+    #|  assert_eq(status(plan), expected)
+    #|  try plan.submit(grant) catch {
+    #|    @sdk.ClientError(f) => assert_true(f.reason is InputError)
+    #|    e => raise e
+    #|  } noraise { _ => fail("unexpected replay") }
+    #|}
+  let consumer = build_sdk_fixture_consumer(root, source, cancellation=true)
+  let mut posts = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        ignore(conn.read_all())
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+        }
+        if req.path == "/api/users/0/items" && req.meth is Post {
+          posts += 1
+          if receipt {
+            headers["Content-Length"] = "500"
+            conn.send_response(200, "Fixture", extra_headers=headers)
+            conn.write(b"{")
+            conn.flush_partial_data()
+          }
+          @fs.write_text(root + "/dispatched", "true")
+          @async.sleep(20000)
+          return
+        }
+        conn.send_response(200, "Fixture", extra_headers=headers)
+        if req.path == "/api/local/authorize" {
+          conn.write(b"{\"key\":\"SyntheticCancellation\",\"remember\":false}")
+        } else {
+          assert_true(req.path == "/api/" && req.meth is Get)
+        }
+        conn.end_response()
+      })
+    }
+    let result = cli(
+      [base, root, if receipt { "headers" } else { "dispatch" }],
+      executable=consumer,
+    )
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+  }
+  assert_eq(posts, 1)
+}
+
+///|
+async test "instance change on the creation response prevents recovery against the new instance" {
+  let evidence = unconfirmed_attachment_creation(412, "B:1")
+  assert_true(
+    evidence
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "reason": "INSTANCE_CHANGED",
+          "server_id": "A:1",
+          "check": { "status": "not_checked", .. },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+  assert_false(evidence.stringify().contains("B:1"))
+}
+
+///|
+async test "group storage creations send independent tokens and no path or object version" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let tokens = []
+  let modes = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let body = conn.read_all()
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        if req.meth is Post {
+          assert_eq(req.path, "/api/groups/7/items")
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          tokens.push(req.headers.get("Zotero-Write-Token").unwrap())
+          let doc = @json.parse(@utf8.decode(body))
+          guard doc
+            is [
+              {
+                "itemType": "attachment",
+                "linkMode": String(mode),
+                "filename": "sample.pdf",
+                ..
+              } as data,
+            ] else {
+            fail("unexpected storage payload")
+          }
+          assert_false(
+            data
+            is ({ "path": _, .. } | { "version": _, .. } | { "key": _, .. }),
+          )
+          assert_true(
+            @utf8.decode(body).find("linkMode").unwrap() <
+            @utf8.decode(body).find("filename").unwrap(),
+          )
+          assert_eq(
+            data is { "url": "https://example.invalid/source", .. },
+            mode == "imported_url",
+          )
+          modes.push(mode)
+          let record : Json = {
+            "key": "AAAA2345",
+            "version": 7,
+            "library": { "type": "group", "id": 7 },
+            "data": data,
+          }
+          let reply : Json = {
+            "successful": { "0": record },
+            "success": { "0": "AAAA2345" },
+            "failed": {},
+            "unchanged": {},
+          }
+          conn.write(@utf8.encode(reply.stringify()))
+        } else {
+          assert_true(
+            req.meth is Get &&
+            req.path == "/api/" &&
+            req.headers.get("Zotero-API-Key") is None,
+          )
+        }
+        conn.end_response()
+      })
+    }
+    for mode in ["imported_file", "imported_url"] {
+      let common = [
+        "attachment", "create", "--mode", mode, "--title", "Fixture", "--filename",
+        "sample.pdf", "--library", "group:7", "--base-url", base, "--non-interactive",
+        "--json",
+      ]
+      let args = if mode == "imported_url" {
+        [..common, "--url", "https://example.invalid/source"]
+      } else {
+        common
+      }
+      let result = cli(args, executable~, restored=true)
+      assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+    }
+  }
+  assert_eq(modes, ["imported_file", "imported_url"])
+  assert_true(tokens is [first, second] && first != second)
+}
+
+///|
+async test "external SDK consumer cannot rebind a preview to a different library" {
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  ignore(fixture_build(root, "http://127.0.0.1:1/api/"))
+  let outside = root + "/consumer"
+  @fs.mkdir(outside)
+  @fs.write_text(root + "/moon.work", "members = [\".\", \"consumer\"]\n")
+  @fs.write_binary(
+    outside + "/moon.mod",
+    @fs.read_binary("../examples/attachment_records/moon.mod"),
+  )
+  @fs.write_text(
+    outside + "/moon.pkg",
+    "import { \"ukeSJTU/zotctl\" @sdk }\nsupported_targets = \"+native\"\n",
+  )
+  async fn check(source : String) -> @process.ProcessResult {
+    @fs.write_text(outside + "/probe.mbt", source)
+    @process.Cmd(
+      "moon",
+      ["check", "--target", "native", "--frozen", "--deny-warn", "."],
+      cwd=outside,
+      accepted_exit_code=_ => true,
+    ).run(stdout=Collect, stderr=Collect)
+  }
+  let reading = check(
+    "pub fn selection(plan : @sdk.AttachmentPreview) -> @sdk.LibraryId { plan.library }\n",
+  )
+  guard reading.exit_code == 0 else { fail(reading.stderr_text()) }
+  let changing = check(
+    "pub fn rebind(plan : @sdk.AttachmentPreview, other : @sdk.LibraryId) -> @sdk.AttachmentPreview { { ..plan, library: other } }\n",
+  )
+  assert_true(changing.exit_code != 0)
+  assert_true(changing.stderr_text().contains("library"))
+}
+
+///|
+async test "update rejects zero or unsafe object versions before reading credentials" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let mut version = "0"
+  let mut snapshots = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        assert_true(
+          req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+        )
+        conn.send_response(200, "Fixture", extra_headers={
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": version,
+        })
+        if req.path != "/api/" {
+          snapshots += 1
+          conn.write(
+            @utf8.encode(
+              "{\"key\":\"AAAA2345\",\"version\":\{version},\"library\":{\"type\":\"user\",\"id\":0},\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"linked_url\",\"title\":\"Before\"}}",
+            ),
+          )
+        }
+        conn.end_response()
+      })
+    }
+    for invalid in ["0", "9007199254740992"] {
+      version = invalid
+      let result = cli(
+        [
+          "attachment", "update", "AAAA2345", "--title", "After", "--base-url", base,
+          "--non-interactive", "--json",
+        ],
+        executable~,
+        restored=true,
+        credential_reads="",
+      )
+      assert_eq(result.exit_code, 1)
+      assert_true(result.stderr_text().contains("INVALID_RESPONSE"))
+    }
+  }
+  assert_eq(snapshots, 2)
+}
+
+///|
+async test "server unchanged receipt is not reported as a successful change" {
+  let result = strict_attachment_item_result(200)
+  assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+  assert_true(
+    @json.parse(result.stdout_text())
+    is { "data": { "key": "AAAA2345", "version": 7, "changed": false, .. }, .. },
+  )
+}
+
+///|
+async test "update aborts before POST when the exact personal library ID changes on reread" {
+  let (result, reads, posts) = attachment_identity_fixture("update", "reread")
+  assert_eq((result.exit_code, reads, posts), (1, 2, 0))
+  assert_true(result.stderr_text().contains("INVALID_RESPONSE"))
+}
+
+///|
+async fn attachment_identity_fixture(
+  action : String,
+  changed : String,
+) -> (@process.ProcessResult, Int32, Int32) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let mut reads = 0
+  let mut posts = 0
+  let mut result = None
+  fn library(wrong : Bool) -> Json {
+    let repr = if wrong { "9007199254740993" } else { "9007199254740992" }
+    { "type": "user", "id": Json::number(9007199254740992.0, repr~) }
+  }
+  fn record(version : Int32, wrong : Bool, parent : Bool) -> Json {
+    let data : Map[String, Json] = if parent {
+      { "itemType": "book" }
+    } else {
+      {
+        "itemType": "attachment",
+        "linkMode": "linked_url",
+        "title": if version == 7 {
+          "Before"
+        } else {
+          "After"
+        },
+        "url": "https://example.invalid/",
+      }
+    }
+    if action == "create" && !parent {
+      data["parentItem"] = Json::string("PPPP2345")
+    }
+    {
+      "key": if parent {
+        "PPPP2345"
+      } else {
+        "AAAA2345"
+      },
+      "version": version,
+      "library": library(wrong),
+      "data": Json::object(data),
+    }
+  }
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        ignore(conn.read_all())
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+          "Total-Results": "1",
+        }
+        if req.meth is Post {
+          posts += 1
+          assert_eq(req.path, "/api/users/0/items")
+          headers["Last-Modified-Version"] = "8"
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          let report : Json = if changed == "recovery" {
+            {
+              "successful": {},
+              "success": {},
+              "failed": {
+                "0": {
+                  "key": if action == "update" {
+                    "AAAA2345"
+                  } else {
+                    ""
+                  },
+                  "code": 400,
+                  "message": "Fixture",
+                },
+              },
+              "unchanged": {},
+            }
+          } else {
+            {
+              "successful": { "0": record(8, changed == "receipt", false) },
+              "success": { "0": "AAAA2345" },
+              "failed": {},
+              "unchanged": {},
+            }
+          }
+          conn.write(@utf8.encode(report.stringify()))
+        } else {
+          assert_true(
+            req.meth is Get && req.headers.get("Zotero-API-Key") is None,
+          )
+          if req.path == "/api/" {
+            conn.send_response(200, "Fixture", extra_headers=headers)
+          } else {
+            reads += 1
+            let version = if posts > 0 { 8 } else { 7 }
+            headers["Last-Modified-Version"] = version.to_string()
+            conn.send_response(200, "Fixture", extra_headers=headers)
+            let wrong = (changed == "reread" && reads == 2) ||
+              (changed == "recovery" && posts > 0)
+            let value = if req.path.has_prefix("/api/users/0/items?") {
+              Json::array([record(version, wrong, false)])
+            } else {
+              record(version, wrong, action == "create")
+            }
+            conn.write(@utf8.encode(value.stringify()))
+          }
+        }
+        conn.end_response()
+      })
+    }
+    let args = if action == "update" {
+      ["update", "AAAA2345", "--title", "After"]
+    } else {
+      [
+        "create", "--title", "After", "--parent", "PPPP2345", "--mode", "linked_url",
+        "--url", "https://example.invalid/",
+      ]
+    }
+    result = Some(
+      cli(
+        [
+          "attachment", ..args, "--base-url", base, "--non-interactive", "--json",
+        ],
+        executable~,
+        restored=true,
+      ),
+    )
+  }
+  (result.unwrap(), reads, posts)
+}
+
+///|
+async test "update receipt from a different exact personal library ID is unconfirmed" {
+  let (result, reads, posts) = attachment_identity_fixture("update", "receipt")
+  assert_eq((result.exit_code, reads, posts), (5, 3, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "reason": "INVALID_RESPONSE",
+          "check": { "status": "current", .. },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "update recovery rejects an exact personal library ID mismatch" {
+  let (result, reads, posts) = attachment_identity_fixture("update", "recovery")
+  assert_eq((result.exit_code, reads, posts), (5, 3, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": { "check": { "status": "not_checked", .. }, .. },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "child creation aborts when the parent reread changes exact personal library ID" {
+  let (result, reads, posts) = attachment_identity_fixture("create", "reread")
+  assert_eq((result.exit_code, reads, posts), (1, 2, 0))
+  assert_true(result.stderr_text().contains("INVALID_RESPONSE"))
+}
+
+///|
+async test "child creation receipt must agree with the exact personal library ID of its parent" {
+  let (result, reads, posts) = attachment_identity_fixture("create", "receipt")
+  assert_eq((result.exit_code, reads, posts), (5, 3, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "reason": "INVALID_RESPONSE",
+          "check": { "status": "candidates", "keys": ["AAAA2345"], .. },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "child creation recovery refuses candidates from another exact personal library ID" {
+  let (result, reads, posts) = attachment_identity_fixture("create", "recovery")
+  assert_eq((result.exit_code, reads, posts), (5, 3, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": { "check": { "status": "not_checked", .. }, .. },
+        ..
+      },
+      ..
+    },
+  )
+  assert_false(result.stderr_text().contains("AAAA2345"))
+}
+
+///|
+async test "unknown linked creation resolves Zotero relative paths through C2 without touching the file" {
+  let (result, addresses, posts) = relative_attachment_fixture(true)
+  assert_eq((result.exit_code, addresses, posts), (5, 1, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "check": {
+            "status": "candidates",
+            "complete": true,
+            "keys": ["AAAA2345"],
+            ..
+          },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async fn relative_attachment_fixture(
+  resolves : Bool,
+) -> (@process.ProcessResult, Int32, Int32) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  let executable = fixture_build(root, base)
+  let file = root + "/PRIVATE_FILE name.pdf"
+  @fs.write_binary(file, b"fixture")
+  let mut posted_path = ""
+  let mut addresses = 0
+  let mut posts = 0
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        let body = conn.read_all()
+        if req.meth is Post {
+          assert_eq(req.path, "/api/users/0/items")
+          posts += 1
+          guard @json.parse(@utf8.decode(body))
+            is [{ "path": String(path), .. }] else {
+            fail("missing link path")
+          }
+          posted_path = path
+          @fs.remove(file)
+          conn.close()
+          return
+        }
+        assert_true(
+          req.meth is Get &&
+          req.headers.get("Zotero-API-Key") is None &&
+          body == b"",
+        )
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+          "Total-Results": "2",
+          "Content-Type": "text/plain; charset=utf-8",
+        }
+        if req.path == "/api/users/0/items/AAAA2345/file/view/url" {
+          addresses += 1
+          conn.send_response(
+            if resolves {
+              200
+            } else {
+              404
+            },
+            "Fixture",
+            extra_headers=headers,
+          )
+          if resolves {
+            let path = posted_path
+              .replace_all(old="\\", new="/")
+              .replace_all(old=" ", new="%20")
+            let prefix = if path.has_prefix("/") {
+              "file://"
+            } else {
+              "file:///"
+            }
+            conn.write(@utf8.encode(prefix + path))
+          }
+        } else {
+          conn.send_response(200, "Fixture", extra_headers=headers)
+          if req.path != "/api/" {
+            assert_true(req.path.has_prefix("/api/users/0/items?"))
+            let records : Json = [
+              {
+                "key": "AAAA2345",
+                "version": 7,
+                "library": { "type": "user", "id": 7 },
+                "data": {
+                  "itemType": "attachment",
+                  "linkMode": "linked_file",
+                  "title": "Fixture",
+                  "path": "attachments:PRIVATE_FILE name.pdf",
+                },
+              },
+              {
+                "key": "BBBB2345",
+                "version": 7,
+                "library": { "type": "user", "id": 7 },
+                "data": {
+                  "itemType": "attachment",
+                  "linkMode": "linked_file",
+                  "title": if resolves {
+                    "Unrelated"
+                  } else {
+                    "Fixture"
+                  },
+                  "path": if resolves {
+                    "attachments:unrelated.pdf"
+                  } else {
+                    posted_path
+                  },
+                },
+              },
+            ]
+            conn.write(@utf8.encode(records.stringify()))
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      cli(
+        [
+          "attachment", "link", file, "--title", "Fixture", "--base-url", base, "--non-interactive",
+          "--json",
+        ],
+        executable~,
+        restored=true,
+      ),
+    )
+  }
+  let result = result.unwrap()
+  assert_eq(result.stdout_text(), "")
+  assert_false(result.stderr_text().contains("PRIVATE_FILE"))
+  assert_false(result.stderr_text().contains("file://"))
+  (result, addresses, posts)
+}
+
+///|
+async test "unresolved relative address makes recovery incomplete without losing other candidates" {
+  let (result, addresses, posts) = relative_attachment_fixture(false)
+  assert_eq((result.exit_code, addresses, posts), (5, 1, 1))
+  assert_true(
+    @json.parse(result.stderr_text())
+    is {
+      "error": {
+        "code": "WRITE_UNKNOWN",
+        "details": {
+          "check": {
+            "status": "candidates",
+            "complete": false,
+            "keys": ["BBBB2345"],
+            ..
+          },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+}
+
+///|
+async test "SDK cancellation while reading the receipt preserves the received HTTP status" {
+  cancel_attachment_after_dispatch(true)
+}
+
+///|
+async test "SDK refuses a group local-link draft before discovery or submission" {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{server.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  ignore(fixture_build(root, base))
+  let source =
+    #|fn main {
+    #|  guard @env.args() is [_, base, path] else { fail("fixture arguments") }
+    #|  let sdk = @sdk.Client::new(base_url=base).group_library(@sdk.GroupId::parse("7")).attachments()
+    #|  let draft = @sdk.AttachmentDraft::linked_file("Fixture", path)
+    #|  try sdk.preview_create(draft) catch {
+    #|    @sdk.ClientError(f) => assert_true(f.reason is InputError && f.operation == "attachments.preview_create")
+    #|    e => raise e
+    #|  } noraise { _ => fail("group link preview was accepted") }
+    #|}
+  let consumer = build_sdk_fixture_consumer(root, source)
+  let seen = []
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        seen.push(req.path)
+        conn.send_response(500, "Unexpected fixture request")
+        conn.end_response()
+      })
+    }
+    let result = cli([base, root + "/not-read.pdf"], executable=consumer)
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+  }
+  assert_eq(seen, ([] : Array[String]))
+}
+
+///|
+async test "SDK refuses grants from another service or instance without submitting" {
+  let original = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let foreign = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let base = "http://\{original.local_addr()}/api/"
+  let other = "http://\{foreign.local_addr()}/api/"
+  let root = @fs.tmpdir(prefix="zotctl-attachment-isolation-")
+  defer @fs.remove(root, recursive=true)
+  ignore(fixture_build(root, base))
+  let source =
+    #|fn main {
+    #|  guard @env.args() is [_, base, foreign] else { fail("fixture arguments") }
+    #|  let client = @sdk.Client::new(base_url=base)
+    #|  let draft = @sdk.AttachmentDraft::linked_url("Fixture", "https://example.invalid/")
+    #|  let plan = client.personal_library().attachments().preview_create(draft)
+    #|  let from_foreign = @sdk.Client::new(base_url=foreign).authorize("Foreign fixture")
+    #|  assert_eq(from_foreign.server_id.0, plan.server_id.0)
+    #|  let from_replacement = @sdk.Client::new(base_url=base).authorize("Replacement fixture")
+    #|  assert_true(from_replacement.server_id.0 != plan.server_id.0)
+    #|  for grant in [from_foreign, from_replacement] {
+    #|    try plan.submit(grant) catch {
+    #|      @sdk.ClientError(f) => assert_true(f.reason is InstanceChanged)
+    #|      e => raise e
+    #|    } noraise { _ => fail("foreign grant was accepted") }
+    #|  }
+    #|  assert_true(plan.outcome() is None)
+    #|}
+  let consumer = build_sdk_fixture_consumer(root, source)
+  let primary_reads = []
+  let foreign_reads = []
+  async fn serve(
+    server : @http.Server,
+    primary : Bool,
+    seen : Array[String],
+  ) -> Unit {
+    server.run_forever() <| ((req, conn) => {
+      seen.push(req.path)
+      ignore(conn.read_all())
+      let id = if primary && seen.length() > 1 { "B:1" } else { "A:1" }
+      conn.send_response(200, "Fixture", extra_headers={
+        "X-Zotero-Version": "10.0.11",
+        "Zotero-API-Version": "3",
+        "Zotero-Schema-Version": "44",
+        "Zotero-Server-ID": id,
+      })
+      if req.path == "/api/local/authorize" {
+        assert_true(req.meth is Post)
+        conn.write(b"{\"key\":\"SyntheticForeignGrant\",\"remember\":false}")
+      } else {
+        assert_true(req.meth is Get && req.path == "/api/")
+      }
+      conn.end_response()
+    })
+  }
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true, () => serve(original, true, primary_reads))
+    group.spawn_bg(no_wait=true, () => serve(foreign, false, foreign_reads))
+    let result = cli([base, other], executable=consumer)
+    assert_eq((result.exit_code, result.stderr_text()), (0, ""))
+  }
+  assert_eq(primary_reads, ["/api/", "/api/", "/api/local/authorize"])
+  assert_eq(foreign_reads, ["/api/", "/api/local/authorize"])
+}

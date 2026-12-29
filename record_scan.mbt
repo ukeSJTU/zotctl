@@ -3,6 +3,7 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   self.operation
   is (GET_ATTACHMENT
   | LIST_ATTACHMENTS
+  | CHECK_ATTACHMENT_CREATE
   | FULLTEXT_CHANGES
   | FULLTEXT_ATTACHMENT
   | FULLTEXT_GET) ||

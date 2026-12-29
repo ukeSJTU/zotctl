@@ -6,7 +6,9 @@ fn attachment_usage(args : Array[String]) -> String? {
       "--" => break None
       arg if arg.has_prefix("-") => continue i + 1
       "attachment" =>
-        break Some("Usage: zotctl attachment <list|get|path|open> [OPTIONS]\n")
+        break Some(
+          "Usage: zotctl attachment <list|get|path|open|create|link|update> [OPTIONS]\n",
+        )
       "open" =>
         break Some("Usage: zotctl open PARENT [--attachment KEY] [OPTIONS]\n")
       _ => break None
@@ -19,8 +21,45 @@ fn attachment_usage(args : Array[String]) -> String? {
 ///|
 fn attachment_command() -> @clap.Command {
   @clap.Command::new("attachment")
-  .about("Inspect local Zotero attachments")
+  .about("Inspect and manage local Zotero attachment records")
   .subcommand_required(true)
+  .subcommand(
+    local_options(
+      @clap.Command::new("create")
+      .about("Create an attachment record. Does not upload a file.")
+      .arg(@clap.Arg::new("mode").long("mode").required(true))
+      .arg(@clap.Arg::new("title").long("title").required(true))
+      .arg(@clap.Arg::new("url").long("url"))
+      .arg(@clap.Arg::new("filename").long("filename"))
+      .arg(@clap.Arg::new("library").long("library"))
+      .arg(@clap.Arg::new("parent").long("parent"))
+      .arg(@clap.Arg::new("content-type").long("content-type"))
+      .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue)),
+    ),
+  )
+  .subcommand(
+    local_options(
+      @clap.Command::new("link")
+      .about(
+        "Store a local path in the personal Zotero library. Does not upload the file.",
+      )
+      .arg(@clap.Arg::new("path").index(1).required(true).value_name("PATH"))
+      .arg(@clap.Arg::new("title").long("title").required(true))
+      .arg(@clap.Arg::new("parent").long("parent"))
+      .arg(@clap.Arg::new("content-type").long("content-type"))
+      .arg(@clap.Arg::new("library").long("library"))
+      .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue)),
+    ),
+  )
+  .subcommand(
+    attachment_key_command(
+      "update", "Update existing attachment metadata; does not replace the file.",
+    )
+    .arg(@clap.Arg::new("title").long("title"))
+    .arg(@clap.Arg::new("url").long("url"))
+    .arg(@clap.Arg::new("content-type").long("content-type"))
+    .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue)),
+  )
   .subcommand(
     attachment_key_command(
       "get", "Read attachment metadata without reading the file",
@@ -169,6 +208,15 @@ fn attachment_key_command(name : String, help : String) -> @clap.Command {
 ///|
 async fn run_attachment(command : @clap.ArgMatches) -> Unit {
   let (action, options) = command.subcommand().unwrap()
+  if action == "create" {
+    return run_attachment_create(options)
+  }
+  if action == "link" {
+    return run_attachment_link(options)
+  }
+  if action == "update" {
+    return run_attachment_update(options)
+  }
   if action == "list" {
     return run_attachment_list(options)
   }
