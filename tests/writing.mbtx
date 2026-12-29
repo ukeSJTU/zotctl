@@ -1,5 +1,6 @@
 ----
 import {
+  "moonbitlang/core/env",
   "moonbitlang/core/async/http",
   "moonbitlang/core/async/socket",
   "moonbitlang/core/json",
@@ -38,18 +39,18 @@ fn command(
   args : Array[String],
   home : String,
 ) -> @process.Cmd {
-  @process.Cmd(
-    program,
-    args,
-    inherit_env=false,
-    extra_env={
-      "HOME": home,
-      "USERPROFILE": home,
-      "APPDATA": home,
-      "XDG_CONFIG_HOME": home,
-    },
-    accepted_exit_code=_ => true,
-  )
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "APPDATA": home,
+    "XDG_CONFIG_HOME": home,
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  @process.Cmd(program, args, inherit_env=false, extra_env=env, accepted_exit_code=_ => {
+    true
+  })
 }
 
 ///|

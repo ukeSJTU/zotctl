@@ -1,5 +1,6 @@
 ----
 import {
+  "moonbitlang/core/env",
   "moonbitlang/core/async",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/http",
@@ -50,6 +51,9 @@ fn cli_command(
   }
   if env_library is Some(v) {
     env["ZOTCTL_LIBRARY"] = v
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
   }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",

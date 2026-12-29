@@ -21,6 +21,9 @@ async fn config(
   env : Map[String, String],
   cwd? : String,
 ) -> @process.ProcessResult {
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
   @process.Cmd(
     @env.current_dir().unwrap() +
     "/../_build/native/release/build/cmd/zotctl/zotctl.exe",

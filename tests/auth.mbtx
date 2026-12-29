@@ -160,6 +160,15 @@ async fn check_consumer(root : String) -> Unit {
 }
 
 ///|
+// Allow Windows to initialize Winsock without inheriting the user's environment.
+fn fixture_env(env : Map[String, String]) -> Map[String, String] {
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  env
+}
+
+///|
 async fn run_auth(
   exe : String,
   home : String,
@@ -169,9 +178,14 @@ async fn run_auth(
   for name in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
     env[name] = home
   }
-  @process.Cmd(exe, args, cwd=home, inherit_env=false, extra_env=env, accepted_exit_code=_ => {
-    true
-  }).run(stdout=Collect, stderr=Collect)
+  @process.Cmd(
+    exe,
+    args,
+    cwd=home,
+    inherit_env=false,
+    extra_env=fixture_env(env),
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
 }
 
 ///|
@@ -1073,9 +1087,14 @@ async test "note preview never authorizes or writes" {
       value
     }
     async fn feed(argv : Array[String]) -> @process.Process {
-      @process.Cmd(exe, argv, cwd=home, inherit_env=false, extra_env=both, accepted_exit_code=_ => {
-        true
-      }).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      @process.Cmd(
+        exe,
+        argv,
+        cwd=home,
+        inherit_env=false,
+        extra_env=fixture_env(both),
+        accepted_exit_code=_ => true,
+      ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
     }
     let controls = "X\u001b\u007f\u009b\u2028\u2029Y"
     for flag in ["--quiet", "--verbose"] {
@@ -1882,7 +1901,7 @@ async test "note submit restores only this instance's grant" {
       base + ["--stdin", "--json"],
       cwd=home,
       inherit_env=false,
-      extra_env=env,
+      extra_env=fixture_env(env),
     ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
     pipe.stdin.write(b"Sensitive")
     @async.pause()
@@ -2572,7 +2591,7 @@ async test "note create previews and submits to the selected library" {
         json + ["--stdin"] + flags,
         cwd=home,
         inherit_env=false,
-        extra_env=env,
+        extra_env=fixture_env(env),
         accepted_exit_code=_ => true,
       ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
       pipe.stdin.write(@utf8.encode("\{stdin_marker} & <B>\n第二行"))
@@ -3595,14 +3614,14 @@ async test "note update previews one strict snapshot without authorizing or writ
         args,
         cwd=home,
         inherit_env=false,
-        extra_env={
+        extra_env=fixture_env({
           "HOME": home,
           "USERPROFILE": home,
           "APPDATA": home,
           "XDG_CONFIG_HOME": home,
           "FIXTURE_TERMINALS": "both",
           "FIXTURE_LOAD": "A",
-        },
+        }),
         accepted_exit_code=_ => true,
       ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
     }
@@ -4383,14 +4402,14 @@ async fn check_note_edit_submit(edit : NoteEditCommand) -> Unit {
       json + configured + ["--stdin"],
       cwd=home,
       inherit_env=false,
-      extra_env={
+      extra_env=fixture_env({
         "HOME": home,
         "USERPROFILE": home,
         "APPDATA": home,
         "XDG_CONFIG_HOME": home,
         "FIXTURE_LOAD": "A",
         "ZOTCTL_LIBRARY": "group:0008",
-      },
+      }),
       accepted_exit_code=_ => true,
     ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
     child.stdin.write(@utf8.encode(input))
@@ -5027,14 +5046,14 @@ async test "note append previews complete bodies without authorizing or writing"
       json + ["--library", "group:7", "--stdin"],
       cwd=home,
       inherit_env=false,
-      extra_env={
+      extra_env=fixture_env({
         "HOME": home,
         "USERPROFILE": home,
         "APPDATA": home,
         "XDG_CONFIG_HOME": home,
         "FIXTURE_TERMINALS": "both",
         "FIXTURE_LOAD": "A",
-      },
+      }),
       accepted_exit_code=_ => true,
     ).spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
     child.stdin.write(@utf8.encode("第二行\nA & B"))

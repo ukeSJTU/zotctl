@@ -1,5 +1,6 @@
 ----
 import {
+  "moonbitlang/core/env",
   "moonbitlang/core/async",
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/http",
@@ -87,6 +88,9 @@ async fn library_cli(
   }
   for key, value in extra {
     env[key] = value
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
   }
   @process.Cmd(
     "../_build/native/release/build/cmd/zotctl/zotctl.exe",
