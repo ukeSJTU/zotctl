@@ -134,7 +134,7 @@ fn submission_in_progress(id : ServerId) -> Bool {
 }
 
 ///|
-// Called with the submission lock held, at the first possible POST dispatch.
+// Called with the submission lock held, at the first possible write dispatch.
 fn mark_submission_dispatched(id : ServerId) -> Unit {
   guard! submissions.get(id.0) is Some(gate)
   gate.revision += 1L

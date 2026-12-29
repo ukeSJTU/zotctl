@@ -1663,6 +1663,59 @@ are not snapshots: compare the fulltext versions before joining fragments, and
 restart at offset zero if the version changes. See the offline
 [Native SDK example](examples/groups/group_fulltext_test.mbt).
 
+## Write attachment fulltext from the Native SDK
+
+The CLI remains read-only for fulltext. Use `library.fulltext()` in either a
+personal or a group library to preview and replace the cache of an existing,
+non-trashed, cacheable file attachment. A same-instance cache miss permits a
+write; an unverified 404 does not. The SDK does not extract text, index files,
+or generate statistics.
+
+Build a `FulltextUpdate` from an `ItemKey` and exact `content`. Empty strings,
+newlines and non-BMP characters are allowed. Optional `indexed_chars`,
+`total_chars`, `indexed_pages` and `total_pages` must be nonnegative JS-safe
+integers. When both values of a pair are supplied, indexed cannot exceed
+total. Omitted statistics are neither sent nor compared, and Zotero isn't
+required to preserve them when replacing content.
+
+- `fulltext.preview_put(update)` reads one target. If it needs a write, obtain
+  an explicit grant with `client.authorize(...)` and call
+  `fulltext.put(preview, grant)` once. PUT is unconditional on the server.
+- For `fulltext.preview_write_many(updates, version)`, get `version` from
+  `library.items().list(limit=1).version` **on the same `Library`**. An opaque
+  version value cannot prove its provenance: neither an object version nor a
+  value from `fulltext.changes()` is a library condition. A batch takes 1–10
+  distinct keys, including any later skipped. `fulltext.write_many(preview,
+  grant)` sends one conditional POST for the remaining items, even if only
+  one needs a write, using the original condition. It never splits or
+  advances the condition automatically.
+
+Previews do not authorize and expose no content. Execute with the same
+client and library: the SDK rechecks the target and its complete cache,
+skips exact matches, and will not spend a one-use grant if nothing can be
+dispatched. Preflight is not an atomic snapshot or compare-and-swap. The
+single PUT can race with external indexing; the batch condition is checked
+once at batch entry, not between items. Read a confirmed update back with
+`fulltext.get(key)`.
+
+Reports are in the original input order. `Skipped` is a local no-op;
+`Unchanged` is a server receipt. `NotDispatched` and `TargetChanged` are not
+writes. Inspect `Rejected`, `VersionConflict`, and `Unknown` without assuming
+that an uncertain write had no effects. A `Matches` check compares current
+content and all supplied statistics; it does not establish that the update
+was applied. Do not replay an unconfirmed write. To keep a receipt through
+cancellation, hold `preview.operation()` before calling `operation.submit(grant)`;
+inspect `operation.report()` afterward. Cancellation propagates and does not
+start more recovery reads.
+
+Run the [independent Native example](examples/fulltext_writes/main.mbt) to
+see a PUT, a single conditional POST, and both read-backs against an offline
+loopback fixture:
+
+```sh
+(cd examples/fulltext_writes && moon run . --target native --deny-warn)
+```
+
 ## Review reading material by source
 
 ```sh

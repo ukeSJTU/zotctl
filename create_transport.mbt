@@ -16,6 +16,15 @@ fn Client::item_write_url(self : Client, library : LibraryId) -> String {
 
 ///|
 async fn open_creation(service : String, req : Request) -> CreationWire {
+  open_submission(service, req, Post)
+}
+
+///|
+async fn open_submission(
+  service : String,
+  req : Request,
+  verb : @http.RequestMethod,
+) -> CreationWire {
   let origin = "http://" + service
   // Write URLs are built from the canonical service and a typed library.
   guard req.url.strip_prefix(origin) is Some(path) && path.has_prefix("/api/") else {
@@ -23,7 +32,7 @@ async fn open_creation(service : String, req : Request) -> CreationWire {
   }
   let conn = @http.ClientConnection(origin + "/")
   {
-    start: () => conn.request(Post, path.to_owned(), extra_headers=req.headers),
+    start: () => conn.request(verb, path.to_owned(), extra_headers=req.headers),
     write: bytes => conn.write(bytes),
     response: () => {
       let reply = conn.end_request()

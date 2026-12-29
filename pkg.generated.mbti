@@ -254,6 +254,10 @@ pub struct Failure {
 type Fulltext
 pub async fn Fulltext::changes(Self, Int64) -> FulltextChanges
 pub async fn Fulltext::get(Self, ItemKey, offset? : Int32, length? : Int32) -> FulltextResult
+pub async fn Fulltext::preview_put(Self, FulltextUpdate) -> FulltextWritePreview
+pub async fn Fulltext::preview_write_many(Self, Array[FulltextUpdate], LibraryVersion) -> FulltextWritePreview
+pub async fn Fulltext::put(Self, FulltextWritePreview, Authorization) -> FulltextWriteReport
+pub async fn Fulltext::write_many(Self, FulltextWritePreview, Authorization) -> FulltextWriteReport
 
 pub struct FulltextChanges {
   server_id : ServerId
@@ -298,7 +302,66 @@ pub enum FulltextUnavailableReason {
   Unavailable
 }
 
+pub struct FulltextUpdate {
+  key : ItemKey
+  // private fields
+}
+pub fn FulltextUpdate::new(ItemKey, String, indexed_chars? : Int64, total_chars? : Int64, indexed_pages? : Int64, total_pages? : Int64) -> Self raise ClientError
+
 pub struct FulltextVersion(Int64)
+
+pub enum FulltextWriteCheck {
+  NotChecked
+  Matches
+  Differs
+  Unconfirmed
+}
+
+pub enum FulltextWriteDisposition {
+  NeedsWrite
+  Identical
+  Blocked(Failure)
+}
+
+pub struct FulltextWriteEntry {
+  key : ItemKey
+  disposition : FulltextWriteDisposition
+}
+
+type FulltextWriteOperation
+pub fn FulltextWriteOperation::report(Self) -> FulltextWriteReport?
+pub async fn FulltextWriteOperation::submit(Self, Authorization) -> FulltextWriteReport
+
+pub enum FulltextWriteOutcome {
+  Written
+  Skipped
+  Unchanged
+  NotDispatched(Failure)
+  TargetChanged
+  Rejected(Failure)
+  VersionConflict(Failure)
+  Unknown(Failure)
+}
+
+pub struct FulltextWritePreview {
+  library : LibraryId
+  server_id : ServerId
+  condition : LibraryVersion?
+  entries : ReadOnlyArray[FulltextWriteEntry]
+  // private fields
+}
+pub fn FulltextWritePreview::operation(Self) -> FulltextWriteOperation
+
+pub struct FulltextWriteReport {
+  library_version : LibraryVersion?
+  entries : ReadOnlyArray[FulltextWriteResult]
+}
+
+pub struct FulltextWriteResult {
+  key : ItemKey
+  outcome : FulltextWriteOutcome
+  check : FulltextWriteCheck
+}
 
 pub struct Group {
   server_id : ServerId

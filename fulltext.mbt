@@ -1,5 +1,5 @@
 ///|
-/// Read indexed attachment text in the selected local library.
+/// Read or prepare replacements for indexed attachment text in the selected local library.
 /// ```mbt check
 /// test {
 ///   let text : @zotctl.Fulltext = @zotctl.Client::new()
@@ -39,7 +39,8 @@ pub struct FulltextChanges {
 }
 
 ///|
-/// Select read-only fulltext operations without contacting Zotero.
+/// Select the library's fulltext operations without contacting Zotero.
+/// Reads and previews need no grant; executing a write requires explicit authorization.
 /// ```mbt check
 /// test {
 ///   let library = @zotctl.Client::new().group_library(@zotctl.GroupId::parse("7"))
