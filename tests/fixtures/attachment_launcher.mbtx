@@ -1,0 +1,18 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+async fn main {
+  guard @env.args() is [program, file] else { @env.exit(42) }
+  let directory = @path.Path(program).dirname().to_string()
+  @fs.write_text(directory + "/calls", file + "\n", append=true)
+  @stdio.stderr.text.write("LAUNCHER_SENTINEL\n")
+  @env.exit(@string.parse_int(@fs.read_text(directory + "/status"), radix=10))
+}

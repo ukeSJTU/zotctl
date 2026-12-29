@@ -96,6 +96,7 @@ async fn print_page(
   options : @clap.ArgMatches,
   table : (Array[@sdk.Item]) -> String,
   library~ : String,
+  project~ : (@sdk.Item) -> Json = item => item.raw,
 ) -> Unit {
   print_warnings(options, result.warnings)
   if !options.get_flag("json") {
@@ -115,7 +116,7 @@ async fn print_page(
   }
   let version = result.version.0
   let output : Json = {
-    "data": Json::array(result.entries.map(i => i.raw)),
+    "data": Json::array(result.entries.map(project)),
     "meta": {
       "schema_version": 1,
       "library": library,

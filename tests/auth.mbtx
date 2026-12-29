@@ -41,6 +41,7 @@ async fn fixture_build(root : String, fallback : String) -> String {
         name == "moon.mod" ||
         name == "stage.c" ||
         name == "note_file.c" ||
+        name == "attachment_file.c" ||
         (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
         let path = dir + "/" + name
         let raw = @fs.read_text(".." + path)

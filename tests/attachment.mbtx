@@ -1,0 +1,927 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn attachment_cli(
+  args : Array[String],
+  pages : Array[(Int32, String, String, String)],
+  config_library? : String,
+  launcher_path~ : String = "",
+) -> (@process.ProcessResult, Array[String]) {
+  let home = @fs.tmpdir(prefix="zotctl-attachment-home-")
+  defer @fs.remove(home, recursive=true)
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": launcher_path,
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "NO_PROXY": "",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  if config_library is Some(library) {
+    @fs.mkdir(home + "/zotctl")
+    @fs.write_text(home + "/zotctl/config.toml", "library = \"\{library}\"\n")
+  }
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let mut result = None
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true) <| () => {
+      server.run_forever() <| ((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie",
+          ] {
+          assert_true(req.headers.get(header) is None)
+        }
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "attachment-fixture",
+          "Content-Type": "text/plain; charset=utf-8",
+        }
+        if paths.length() == 1 && req.path == "/api/" {
+          conn.send_response(200, "Fixture", extra_headers=headers)
+        } else {
+          assert_eq(
+            req.headers.get("Zotero-Server-ID"),
+            Some("attachment-fixture"),
+          )
+          if pages.get(paths.length() - 2)
+            is Some((status, version, total, body)) {
+            headers["Last-Modified-Version"] = version
+            headers["Total-Results"] = total
+            conn.send_response(status, "Fixture", extra_headers=headers)
+            conn.text.write(body)
+          } else {
+            conn.send_response(403, "Unexpected request")
+          }
+        }
+        conn.end_response()
+      })
+    }
+    result = Some(
+      @process.Cmd(
+        "../_build/native/release/build/cmd/zotctl/zotctl.exe",
+        [..args, "--base-url", "http://\{server.local_addr()}/api/"],
+        accepted_exit_code=_ => true,
+        inherit_env=false,
+        extra_env=env,
+      ).run(stdin=Empty, stdout=Collect, stderr=Collect),
+    )
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+fn record(key : String, fields : String, group~ : Bool = false) -> String {
+  let library = if group {
+    "\"type\":\"group\",\"id\":7"
+  } else {
+    "\"type\":\"user\",\"id\":0"
+  }
+  let row =
+    $|{"key":"\{key}","version":1,"library":{\{library}},"data":{\{fields}},"meta":{"private":"PATH_SENTINEL"}}
+  row
+}
+
+///|
+fn pdf(
+  key : String,
+  group~ : Bool = false,
+  parent~ : String = "PPPP2345",
+) -> String {
+  record(
+    key,
+    "\"itemType\":\"attachment\",\"parentItem\":\"\{parent}\",\"linkMode\":\"imported_file\",\"contentType\":\"application/pdf\",\"path\":\"PATH_SENTINEL\"",
+    group~,
+  )
+}
+
+///|
+async test "attachment list applies configured group and filtered pagination without exposing raw records" {
+  let parent = record("PPPP2345", "\"itemType\":\"book\"", group=true)
+  let note = record(
+    "NNNN2345",
+    "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\"",
+    group=true,
+  )
+  let a = pdf("AAAA2345", group=true)
+  let b = pdf("BBBB2345", group=true)
+  let (r, paths) = attachment_cli(
+    [
+      "attachment", "list", "--parent", "PPPP2345", "--start", "1", "--limit", "1",
+      "--json",
+    ],
+    [
+      (200, "1", "", parent),
+      (200, "8", "3", "[\{note},\{a}]"),
+      (200, "8", "3", "[\{b}]"),
+    ],
+    config_library="group:7",
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  assert_false(r.stdout_text().contains("PATH_SENTINEL"))
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": [
+        {
+          "key": "BBBB2345",
+          "version": 1,
+          "parent_key": "PPPP2345",
+          "link_mode": "imported_file",
+          ..
+        },
+      ],
+      "meta": {
+        "schema_version": 1,
+        "library": "group:7",
+        "library_version": 8,
+        "start": 1,
+        "limit": 1,
+        "total": 2,
+        "next_start": Null,
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items/PPPP2345", "/api/groups/7/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+    "/api/groups/7/items/PPPP2345/children?start=2&limit=1&sort=dateModified&direction=desc",
+  ])
+}
+
+///|
+async test "attachment get returns controlled personal metadata and never resolves the file" {
+  let (r, paths) = attachment_cli(["attachment", "get", "AAAA2345", "--json"], [
+    (200, "1", "", pdf("AAAA2345")),
+  ])
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  assert_false(r.stdout_text().contains("PATH_SENTINEL"))
+  assert_true(
+    @json.parse(r.stdout_text())
+    is {
+      "data": {
+        "key": "AAAA2345",
+        "library": "personal",
+        "version": 1,
+        "item_type": "attachment",
+        ..
+      },
+      "meta": {
+        "schema_version": 1,
+        "library": "personal",
+        "server_id": "attachment-fixture",
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+fn attachment_file_url(directory : String, filename : String) -> String {
+  let directory = directory.replace_all(old="\\", new="/")
+  let prefix = if directory.has_prefix("/") { "file://" } else { "file:///" }
+  prefix + directory.replace_all(old=" ", new="%20") + "/" + filename
+}
+
+///|
+async test "attachment path decodes space, Unicode, plus and percent exactly once" {
+  let directory = @fs.tmpdir(prefix="zotctl-attachment-file-")
+  defer @fs.remove(directory, recursive=true)
+  @fs.write_text(directory + "/a 中文+%20.txt", "readable")
+  let url = attachment_file_url(directory, "a%20%E4%B8%AD%E6%96%87+%2520.txt")
+  let (r, paths) = attachment_cli(
+    ["attachment", "path", "AAAA2345", "--json"],
+    [(200, "1", "", pdf("AAAA2345")), (200, "", "", url)],
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  guard @json.parse(r.stdout_text())
+    is { "data": { "key": "AAAA2345", "path": String(path), .. }, .. } else {
+    fail("missing path JSON")
+  }
+  assert_true(path.has_suffix("a 中文+%20.txt"))
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/AAAA2345", "/api/users/0/items/AAAA2345/file/view/url",
+  ])
+}
+
+///|
+async test "attachment path rejects a linked URL without asking for an address" {
+  let row = record(
+    "AAAA2345", "\"itemType\":\"attachment\",\"linkMode\":\"linked_url\",\"url\":\"PATH_SENTINEL\"",
+  )
+  let (r, paths) = attachment_cli(
+    ["attachment", "path", "AAAA2345", "--json"],
+    [(200, "1", "", row)],
+  )
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "EXTERNAL_LINK", .. }, .. },
+  )
+  assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+  assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+async test "attachment path rejects malformed or ambiguous encoded paths as protocol errors" {
+  for
+    path in [
+      "%2Ftmp/x", "tmp/%5Cx", "tmp/%2e%2e/x", "tmp/%00x", "tmp/%0Ax", "tmp/%C0%AFx",
+      "tmp/%C2%85x",
+    ] {
+    let (r, paths) = attachment_cli(
+      ["attachment", "path", "AAAA2345", "--json"],
+      [(200, "1", "", pdf("AAAA2345")), (200, "", "", "file:///" + path)],
+    )
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. }, .. },
+    )
+    assert_false(r.stderr_text().contains(path))
+    assert_eq(paths.length(), 3)
+  }
+}
+
+///|
+async test "attachment path distinguishes missing targets from directories" {
+  let directory = @fs.tmpdir(prefix="zotctl-attachment-kind-")
+  defer @fs.remove(directory, recursive=true)
+  @fs.mkdir(directory + "/directory")
+  for
+    (name, code) in [
+      ("missing", "FILE_NOT_FOUND"),
+      ("directory", "NOT_REGULAR_FILE"),
+    ] {
+    let (r, paths) = attachment_cli(
+      ["attachment", "path", "AAAA2345", "--json"],
+      [
+        (200, "1", "", pdf("AAAA2345")),
+        (200, "", "", attachment_file_url(directory, name)),
+      ],
+    )
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_binary(), b"")
+    guard @json.parse(r.stderr_text())
+      is { "error": { "code": String(actual), .. }, .. } else {
+      fail("missing error")
+    }
+    assert_eq(actual, code)
+    assert_false(r.stderr_text().contains(directory))
+    assert_eq(paths.length(), 3)
+  }
+}
+
+///|
+#cfg(not(platform="windows"))
+async fn launcher_fixture(directory : String, exit~ : Int32 = 0) -> String {
+  let bin = directory + "/bin"
+  @fs.mkdir(bin)
+  let target = directory + "/launcher-build"
+  ignore(
+    @process.Cmd("moon", [
+      "build", "fixtures/attachment_launcher.mbtx", "--target", "native", "--release",
+      "--deny-warn", "--frozen", "--target-dir", target,
+    ]).run(stdin=Empty, stdout=Collect, stderr=Collect),
+  )
+  let binary = @fs.read_binary(
+    target + "/attachment_launcher.mbtx/native/release/build/single/single.exe",
+  )
+  for name in ["open", "xdg-open"] {
+    @fs.write_binary(bin + "/" + name, binary[:])
+    @fs.chmod(bin + "/" + name, 0o700)
+  }
+  @fs.write_text(bin + "/status", exit.to_string())
+  bin
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment open launches one verified PDF with its literal path as one argument" {
+  let directory = @fs.tmpdir(prefix="zotctl-attachment-open-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  let name = "PATH_SENTINEL 中文+%20;$(no).PDF"
+  @fs.write_text(directory + "/" + name, "%PDF-1.7\n")
+  let url = attachment_file_url(
+    directory, "PATH_SENTINEL%20%E4%B8%AD%E6%96%87+%2520;%24(no).PDF",
+  )
+  let (r, paths) = attachment_cli(
+    ["attachment", "open", "AAAA2345", "--json"],
+    [(200, "1", "", pdf("AAAA2345")), (200, "", "", url)],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  assert_true(
+    @json.parse(r.stdout_text())
+    is { "data": { "key": "AAAA2345", "library": "personal", .. }, .. },
+  )
+  assert_false(r.stdout_text().contains("PATH_SENTINEL"))
+  let calls = @fs.read_text(bin + "/calls")
+  assert_true(calls.has_prefix("/"))
+  assert_true(calls.has_suffix("/" + name + "\n"))
+  assert_eq(calls[:].split("\n").count(), 2)
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/AAAA2345", "/api/users/0/items/AAAA2345/file/view/url",
+  ])
+}
+
+///|
+fn book_parent(group~ : Bool = false) -> String {
+  record("PPPP2345", "\"itemType\":\"book\"", group~)
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "parent open launches the unique usable member after scanning all child pages" {
+  let directory = @fs.tmpdir(prefix="zotctl-parent-open-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/readable.pdf", "%PDF-1.7\n")
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let (r, paths) = attachment_cli(
+    ["open", "PPPP2345", "--json"],
+    [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{a}]"),
+      (200, "8", "2", "[\{b}]"),
+      (200, "", "", attachment_file_url(directory, "missing.pdf")),
+      (200, "", "", attachment_file_url(directory, "readable.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_eq(r.stderr_binary(), b"")
+  assert_true(
+    @json.parse(r.stdout_text()) is { "data": { "key": "BBBB2345", .. }, .. },
+  )
+  assert_eq(paths, [
+    "/api/", "/api/users/0/items/PPPP2345", "/api/users/0/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+    "/api/users/0/items/PPPP2345/children?start=1&limit=1&sort=dateModified&direction=desc",
+    "/api/users/0/items/AAAA2345/file/view/url", "/api/users/0/items/BBBB2345/file/view/url",
+  ])
+  assert_true(@fs.read_text(bin + "/calls").has_suffix("/readable.pdf\n"))
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "parent open checks only the explicitly selected group member's file" {
+  let directory = @fs.tmpdir(prefix="zotctl-parent-explicit-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/selected.pdf", "%PDF-1.7\n")
+  let a = pdf("AAAA2345", group=true)
+  let b = pdf("BBBB2345", group=true)
+  let (r, paths) = attachment_cli(
+    [
+      "open", "PPPP2345", "--attachment", "BBBB2345", "--library", "group:7", "--json",
+    ],
+    [
+      (200, "1", "", book_parent(group=true)),
+      (200, "8", "2", "[\{a},\{b}]"),
+      (200, "", "", attachment_file_url(directory, "selected.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 0)
+  assert_true(
+    @json.parse(r.stdout_text())
+    is { "data": { "key": "BBBB2345", "library": "group:7", .. }, .. },
+  )
+  assert_eq(paths, [
+    "/api/", "/api/groups/7/items/PPPP2345", "/api/groups/7/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+    "/api/groups/7/items/BBBB2345/file/view/url",
+  ])
+  assert_true(@fs.read_text(bin + "/calls").has_suffix("/selected.pdf\n"))
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "parent open returns ordered candidates and does not launch when two PDFs qualify" {
+  let directory = @fs.tmpdir(prefix="zotctl-parent-multiple-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/first.pdf", "%PDF-1.7\n")
+  @fs.write_text(directory + "/second.pdf", "%PDF-1.7\n")
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let (r, paths) = attachment_cli(
+    ["open", "PPPP2345", "--json"],
+    [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{b},\{a}]"),
+      (200, "", "", attachment_file_url(directory, "first.pdf")),
+      (200, "", "", attachment_file_url(directory, "second.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(r.stderr_text().contains("--attachment"))
+  assert_true(
+    @json.parse(r.stderr_text())
+    is {
+      "error": {
+        "code": "MULTIPLE_PDFS",
+        "details": { "candidates": ["BBBB2345", "AAAA2345"], .. },
+        ..
+      },
+      ..
+    },
+  )
+  assert_false(@fs.exists(bin + "/calls"))
+  assert_eq(paths.length(), 5)
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "parent open aborts instead of launching an available PDF when a second address returns 404" {
+  let directory = @fs.tmpdir(prefix="zotctl-parent-uncertain-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/readable.pdf", "%PDF-1.7\n")
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let (r, paths) = attachment_cli(
+    ["open", "PPPP2345", "--json", "--verbose"],
+    [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{a},\{b}]"),
+      (200, "", "", attachment_file_url(directory, "readable.pdf")),
+      (404, "", "", "PATH_SENTINEL"),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 1)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "HTTP_ERROR", "http_status": 404, .. }, .. },
+  )
+  assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+  assert_false(@fs.exists(bin + "/calls"))
+  assert_eq(paths.length(), 5)
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "parent open reports per-key safe reasons instead of launching fake or absent PDFs" {
+  let directory = @fs.tmpdir(prefix="zotctl-parent-none-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/fake.pdf", "not a PDF")
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let (r, _) = attachment_cli(
+    ["open", "PPPP2345", "--json"],
+    [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{a},\{b}]"),
+      (200, "", "", attachment_file_url(directory, "fake.pdf")),
+      (200, "", "", attachment_file_url(directory, "missing.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 1)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is {
+      "error": {
+        "code": "NO_USABLE_PDF",
+        "details": {
+          "reasons": { "AAAA2345": "NOT_PDF", "BBBB2345": "FILE_NOT_FOUND", .. },
+          ..
+        },
+        ..
+      },
+      ..
+    },
+  )
+  assert_false(@fs.exists(bin + "/calls"))
+}
+
+///|
+async test "parent open rejects nonmembers or wrong-parent metadata before any address lookup" {
+  for bad_parent in [true, false] {
+    let a = if bad_parent {
+      pdf("AAAA2345", parent="QQQQ2345")
+    } else {
+      pdf("AAAA2345")
+    }
+    let (r, paths) = attachment_cli(
+      ["open", "PPPP2345", "--attachment", "BBBB2345", "--json"],
+      [(200, "1", "", book_parent()), (200, "8", "1", "[\{a}]")],
+    )
+    assert_eq(r.stdout_binary(), b"")
+    let diagnostic = @json.parse(r.stderr_text())
+    if bad_parent {
+      assert_eq(r.exit_code, 1)
+      assert_true(
+        diagnostic
+        is {
+          "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. },
+          ..
+        },
+      )
+    } else {
+      assert_eq(r.exit_code, 2)
+      assert_true(
+        diagnostic is { "error": { "code": "INVALID_INPUT", .. }, .. },
+      )
+    }
+    assert_eq(paths, [
+      "/api/", "/api/users/0/items/PPPP2345", "/api/users/0/items/PPPP2345/children?start=0&limit=100&sort=dateModified&direction=desc",
+    ])
+  }
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment open reports launcher failure once without leaking its output or the target path" {
+  let directory = @fs.tmpdir(prefix="zotctl-launch-failure-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory, exit=19)
+  @fs.write_text(directory + "/PATH_SENTINEL.pdf", "%PDF-1.7\n")
+  let (r, _) = attachment_cli(
+    ["attachment", "open", "AAAA2345", "--json", "--verbose"],
+    [
+      (200, "1", "", pdf("AAAA2345")),
+      (200, "", "", attachment_file_url(directory, "PATH_SENTINEL.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 1)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "OPEN_FAILED", .. }, .. },
+  )
+  assert_false(r.stderr_text().contains("SENTINEL"))
+  assert_eq(@fs.read_text(bin + "/calls")[:].split("\n").count(), 2)
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "explicit parent open does not fall back from the selected unavailable member" {
+  let directory = @fs.tmpdir(prefix="zotctl-explicit-missing-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/readable.pdf", "%PDF-1.7\n")
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let (r, paths) = attachment_cli(
+    ["open", "PPPP2345", "--attachment", "AAAA2345", "--json"],
+    [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{a},\{b}]"),
+      (200, "", "", attachment_file_url(directory, "missing.pdf")),
+      (200, "", "", attachment_file_url(directory, "readable.pdf")),
+    ],
+    launcher_path=bin,
+  )
+  assert_eq(r.exit_code, 1)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "FILE_NOT_FOUND", .. }, .. },
+  )
+  assert_eq(paths.length(), 4)
+  assert_true(paths[3].has_suffix("/AAAA2345/file/view/url"))
+  assert_false(@fs.exists(bin + "/calls"))
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment open rejects a final link but uses the same canonical target through a parent alias" {
+  let directory = @fs.tmpdir(prefix="zotctl-open-link-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.mkdir(directory + "/target")
+  @fs.write_text(directory + "/target/actual.pdf", "%PDF-1.7\n")
+  @fs.symlink(directory + "/last.pdf", target=directory + "/target/actual.pdf")
+  @fs.symlink(directory + "/alias", target=directory + "/target")
+  let args = ["attachment", "open", "AAAA2345", "--json"]
+  let reply = (200, "1", "", pdf("AAAA2345"))
+  let (bad, _) = attachment_cli(
+    args,
+    [reply, (200, "", "", attachment_file_url(directory, "last.pdf"))],
+    launcher_path=bin,
+  )
+  assert_eq(bad.exit_code, 2)
+  assert_eq(bad.stdout_binary(), b"")
+  assert_true(
+    @json.parse(bad.stderr_text())
+    is { "error": { "code": "UNSAFE_PATH", .. }, .. },
+  )
+  assert_false(@fs.exists(bin + "/calls"))
+  let url = attachment_file_url(directory, "alias/actual.pdf")
+  let (resolved, _) = attachment_cli(["attachment", "path", "AAAA2345"], [
+    reply,
+    (200, "", "", url),
+  ])
+  let (opened, _) = attachment_cli(
+    args,
+    [reply, (200, "", "", url)],
+    launcher_path=bin,
+  )
+  assert_eq(resolved.exit_code, 0)
+  assert_eq(opened.exit_code, 0)
+  let launched = @fs.read_text(bin + "/calls")
+  assert_true(launched.has_suffix("/target/actual.pdf\n"))
+  assert_eq(launched, resolved.stdout_text())
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment open never blocks on a PDF-named FIFO or launches it" {
+  let directory = @fs.tmpdir(prefix="zotctl-open-fifo-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  let mkfifo = if @fs.exists("/usr/bin/mkfifo") {
+    "/usr/bin/mkfifo"
+  } else {
+    "/bin/mkfifo"
+  }
+  ignore(
+    @process.Cmd(mkfifo, [directory + "/pipe.pdf"], inherit_env=false).run(
+      stdin=Empty,
+      stdout=Discard,
+      stderr=Discard,
+    ),
+  )
+  let (r, _) = @async.with_timeout(5000, () => {
+    attachment_cli(
+      ["attachment", "open", "AAAA2345", "--json"],
+      [
+        (200, "1", "", pdf("AAAA2345")),
+        (200, "", "", attachment_file_url(directory, "pipe.pdf")),
+      ],
+      launcher_path=bin,
+    )
+  })
+  assert_eq(r.exit_code, 1)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "NOT_REGULAR_FILE", .. }, .. },
+  )
+  assert_false(@fs.exists(bin + "/calls"))
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment path reports access denial without disclosing the target" {
+  let directory = @fs.tmpdir(prefix="zotctl-attachment-denied-")
+  defer @fs.remove(directory, recursive=true)
+  let path = directory + "/PATH_SENTINEL.pdf"
+  @fs.write_text(path, "%PDF-1.7\n")
+  @fs.chmod(path, 0)
+  // Elevated test users may bypass mode bits; do not claim access-denial coverage there.
+  let denied = try {
+    ignore(@fs.read_text(path))
+    false
+  } catch {
+    _ => true
+  }
+  if !denied {
+    return
+  }
+  let (r, _) = attachment_cli(["attachment", "path", "AAAA2345", "--json"], [
+    (200, "1", "", pdf("AAAA2345")),
+    (200, "", "", attachment_file_url(directory, "PATH_SENTINEL.pdf")),
+  ])
+  assert_eq(r.exit_code, 3)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "ACCESS_DENIED", .. }, .. },
+  )
+  assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+}
+
+///|
+async test "attachment open requires a PDF declaration before requesting an address" {
+  let row = record(
+    "AAAA2345", "\"itemType\":\"attachment\",\"linkMode\":\"imported_file\",\"contentType\":\"text/plain\"",
+  )
+  let (r, paths) = attachment_cli(
+    ["attachment", "open", "AAAA2345", "--json"],
+    [(200, "1", "", row)],
+  )
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text()) is { "error": { "code": "NOT_PDF", .. }, .. },
+  )
+  assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "attachment open does not launch a PDF signature with the wrong suffix or executable mode" {
+  let directory = @fs.tmpdir(prefix="zotctl-open-target-")
+  defer @fs.remove(directory, recursive=true)
+  let bin = launcher_fixture(directory)
+  @fs.write_text(directory + "/payload.txt", "%PDF-1.7\n")
+  @fs.write_text(directory + "/executable.pdf", "%PDF-1.7\n")
+  @fs.chmod(directory + "/executable.pdf", 0o700)
+  for
+    (name, code) in [
+      ("payload.txt", "NOT_PDF"),
+      ("executable.pdf", "UNSAFE_PATH"),
+    ] {
+    let (r, _) = attachment_cli(
+      ["attachment", "open", "AAAA2345", "--json"],
+      [
+        (200, "1", "", pdf("AAAA2345")),
+        (200, "", "", attachment_file_url(directory, name)),
+      ],
+      launcher_path=bin,
+    )
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    guard @json.parse(r.stderr_text())
+      is { "error": { "code": String(actual), .. }, .. } else {
+      fail("missing error")
+    }
+    assert_eq(actual, code)
+    assert_false(@fs.exists(bin + "/calls"))
+  }
+}
+
+///|
+async test "attachment list keys and refs share the filtered order and empty success" {
+  let a = pdf("AAAA2345")
+  let b = pdf("BBBB2345")
+  let note = record(
+    "NNNN2345", "\"itemType\":\"note\",\"parentItem\":\"PPPP2345\"",
+  )
+  let response = [
+    (200, "1", "", book_parent()),
+    (200, "8", "3", "[\{b},\{note},\{a}]"),
+  ]
+  let base = ["attachment", "list", "--parent", "PPPP2345", "--all"]
+  let (keys, paths) = attachment_cli([..base, "--keys"], response)
+  assert_eq(keys.exit_code, 0)
+  assert_eq(keys.stdout_text(), "BBBB2345\nAAAA2345\n")
+  let (refs, same_paths) = attachment_cli([..base, "--refs"], response)
+  assert_eq(refs.exit_code, 0)
+  assert_true(
+    @json.parse(refs.stdout_text())
+    is {
+      "data": ["BBBB2345", "AAAA2345"],
+      "meta": {
+        "library": "personal",
+        "server_id": "attachment-fixture",
+        "schema_version": 1,
+        ..
+      },
+      ..
+    },
+  )
+  assert_eq(same_paths, paths)
+  let (empty, _) = attachment_cli([..base, "--json"], [
+    (200, "1", "", book_parent()),
+    (200, "8", "0", "[]"),
+  ])
+  assert_eq(empty.exit_code, 0)
+  assert_true(
+    @json.parse(empty.stdout_text())
+    is {
+      "data": [],
+      "meta": { "total": 0, "limit": Null, "next_start": Null, .. },
+      ..
+    },
+  )
+}
+
+///|
+async test "attachment help and invalid arguments never contact the service" {
+  for
+    command in [
+      ["attachment", "list"],
+      ["attachment", "get"],
+      ["attachment", "path"],
+      ["attachment", "open"],
+      ["open"],
+    ] {
+    let (help, paths) = attachment_cli([..command, "--help"], [])
+    assert_eq(help.exit_code, 0)
+    assert_true(help.stdout_text().contains("--library"))
+    assert_true(paths.is_empty())
+  }
+  let (bad, paths) = attachment_cli(
+    [
+      "attachment", "list", "--parent", "PPPP2345", "--all", "--limit", "1", "--json",
+    ],
+    [],
+  )
+  assert_eq(bad.exit_code, 2)
+  assert_eq(bad.stdout_binary(), b"")
+  assert_true(
+    @json.parse(bad.stderr_text())
+    is { "error": { "code": "INVALID_INPUT", .. }, .. },
+  )
+  assert_true(paths.is_empty())
+}
+
+///|
+async test "attachment path rejects unsupported modes separately without leaking mode or probing an address" {
+  let row = record(
+    "AAAA2345", "\"itemType\":\"attachment\",\"linkMode\":\"PATH_SENTINEL\"",
+  )
+  let (r, paths) = attachment_cli(
+    ["attachment", "path", "AAAA2345", "--json"],
+    [(200, "1", "", row)],
+  )
+  assert_eq(r.exit_code, 2)
+  assert_eq(r.stdout_binary(), b"")
+  assert_true(
+    @json.parse(r.stderr_text())
+    is { "error": { "code": "UNSUPPORTED_ATTACHMENT", .. }, .. },
+  )
+  assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+  assert_eq(paths, ["/api/", "/api/users/0/items/AAAA2345"])
+}
+
+///|
+async test "parent open rejects malformed member metadata before any address request" {
+  let valid = pdf("AAAA2345")
+  for
+    fields in [
+      "\"linkMode\":{},\"contentType\":\"application/pdf\"", "\"linkMode\":\"imported_file\",\"contentType\":{}",
+    ] {
+    let malformed = record(
+      "BBBB2345",
+      "\"itemType\":\"attachment\",\"parentItem\":\"PPPP2345\",\{fields}",
+    )
+    let (r, paths) = attachment_cli(["open", "PPPP2345", "--json"], [
+      (200, "1", "", book_parent()),
+      (200, "8", "2", "[\{valid},\{malformed}]"),
+      (404, "", "", "PATH_SENTINEL"),
+    ])
+    assert_eq(paths.length(), 3)
+    assert_eq(r.exit_code, 1)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. }, .. },
+    )
+    assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+  }
+}
+
+///|
+async test "attachment and parent open usage errors do not echo an extra local path" {
+  for
+    args in [
+      ["attachment", "open", "AAAA2345"],
+      ["--no-color", "open", "PPPP2345"],
+    ] {
+    let (r, paths) = attachment_cli(
+      [..args, "/tmp/PATH_SENTINEL.pdf", "--json"],
+      [],
+    )
+    assert_eq(r.exit_code, 2)
+    assert_eq(r.stdout_binary(), b"")
+    assert_true(r.stderr_text().contains("Usage:"))
+    assert_false(r.stderr_text().contains("PATH_SENTINEL"))
+    assert_true(paths.is_empty())
+  }
+}

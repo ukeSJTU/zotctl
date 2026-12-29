@@ -53,6 +53,8 @@ fn command() -> @clap.Command {
   .subcommand(config_command())
   .subcommand(library_command())
   .subcommand(note_command())
+  .subcommand(attachment_command())
+  .subcommand(parent_open_command())
   .subcommand(
     @clap.Command::new("schema")
     .about("Inspect the global Zotero schema")
@@ -369,7 +371,11 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
-        @stdio.stderr.text.write(note_usage(args).unwrap_or(e.message()))
+        @stdio.stderr.text.write(
+          attachment_usage(args).unwrap_or(
+            note_usage(args).unwrap_or(e.message()),
+          ),
+        )
         @env.exit(e.exit_code())
       }
       @stdio.stdout.text.write(e.message())
@@ -473,6 +479,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
             cli.find_subcommand("note").unwrap().render_help(false),
           )
       }
+    Some(("attachment", options)) => run_attachment(options)
+    Some(("open", options)) => run_parent_open(options)
     Some(("schema", schema)) => run_schema(schema.subcommand().unwrap().1)
     Some(("auth", auth)) => {
       let (name, options) = auth.subcommand().unwrap()

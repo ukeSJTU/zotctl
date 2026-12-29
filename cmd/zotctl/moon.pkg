@@ -20,6 +20,11 @@ supported_targets = "+native"
 pkgtype(kind: "executable")
 
 options(
-  "native-stub": [ "stage.c", "note_file.c", "credentials.c" ],
+  "native-stub": [
+    "stage.c",
+    "note_file.c",
+    "attachment_file.c",
+    "credentials.c",
+  ],
   "allow-experimental-packages": true,
 )

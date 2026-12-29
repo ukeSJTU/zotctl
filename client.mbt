@@ -63,7 +63,8 @@ fn Request::conflicts(
 fn Request::rejects_malformed_headers(self : Request) -> Bool {
   self.operation == GET_GROUP ||
   self.operation == GROUP_INFO ||
-  self.attachment_read_mode() is Some(_)
+  self.attachment_read_mode() is Some(_) ||
+  self.requires_attachment_instance()
 }
 
 ///|
@@ -78,7 +79,8 @@ async fn get(req : Request, timeout : Int32) -> Reply {
     let attachment_success = attachment_source.filter(source => {
       header.code == source.status()
     })
-    if attachment_success is Some(_) {
+    if attachment_success is Some(_) ||
+      (header.code == 200 && req.requires_attachment_instance()) {
       // The HTTP parser joins repeated headers with a comma, even when
       // the resulting value would equal the root discovery's instance ID.
       guard instance is Some(id) && !id.trim().is_empty() && !id.contains(",") else {

@@ -1274,6 +1274,72 @@ filesystem behavior:
 (cd examples/groups && moon test --target native --deny-warn . --filter '*group attachment*')
 ```
 
+## Find and open local attachments
+
+```sh
+zotctl attachment list --parent ABCD2345 --all --json
+zotctl attachment list --parent ABCD2345 --start 0 --limit 10 --refs
+zotctl attachment get EFGH5678 --library "group:$GROUP_ID" --json
+zotctl attachment path EFGH5678
+zotctl attachment open EFGH5678
+zotctl open ABCD2345 --attachment EFGH5678
+```
+
+Use the same `--library`, `ZOTCTL_LIBRARY`, or config `library` setting as for
+`item get`. All requests use the selected library; nothing falls back to the
+personal library. `attachment list` validates a bibliographic parent and its
+complete direct children before filtering attachments and applying pagination.
+`--keys` and `--refs` use the same filtered page; empty lists succeed. `list`
+and `get` show controlled metadata (library, key, version, parent, type and
+mode), without probing files or displaying raw data.
+
+`attachment path` alone prints the resolved, readable regular-file path (a
+single line, or `data.path` with `--json`). It does not download or follow HTTP
+redirects. It rejects external links and unsupported attachment modes before
+requesting an address; only `imported_file`, `imported_url`, and `linked_file`
+are supported. The encoded local file URL is decoded once as UTF-8; `+` stays
+literal. Invalid UTF-8, encoded separators, controls, dot components and
+ambiguous Windows paths are rejected. Treat the returned path as sensitive.
+
+`attachment open KEY` requires a declared `application/pdf`, a case-insensitive
+`.pdf` suffix, and a `%PDF-` signature from a read-only regular-file handle.
+`open PARENT` scans all direct members and starts the reader only when exactly
+one qualifies and all others are known to be unusable. Use `--attachment KEY`
+to check only the selected member's file, with no fallback. Multiple eligible
+PDFs return ordered `error.details.candidates`; zero return
+`error.details.reasons` keyed by attachment. An uncertain I/O failure, HTTP
+failure (including address 404), or invalid response stops the operation.
+
+On POSIX, the CLI resolves parent-directory aliases, rejects final symlinks and
+executable files for `open`, and passes the same canonical absolute path as one
+argument to `open` (macOS) or `xdg-open` (Linux). The launcher is looked up in
+absolute `PATH` entries with no fallback, and called once without a shell.
+Both `path` and `open` check the filesystem of the canonical path before opening
+it and recheck the file handle. macOS requires `MNT_LOCAL`; Linux allows ext2/3/4,
+XFS, Btrfs, F2FS, ZFS, tmpfs, ramfs, and overlayfs by filesystem type. Unknown or
+network filesystems are rejected. On Windows the path must be drive-absolute on a fixed or RAM drive,
+without reparse points, device names or alternate streams; the system PDF
+association is invoked with `ShellExecuteW`. These checks cannot establish
+what medium backs a local filesystem or eliminate a concurrent replacement
+between the check and launch. Launcher success means the system accepted the
+request, not that a reader rendered the document. Launcher output is not
+forwarded; successful `open` reports the library and key, never the path.
+
+For scripts, `--json` uses query/error envelopes with `meta.schema_version: 1`.
+Failures leave stdout empty and retain applicable HTTP status on stderr.
+`INVALID_INPUT`, `EXTERNAL_LINK`, `UNSUPPORTED_ATTACHMENT`, `NOT_PDF`,
+`UNSAFE_PATH`, and `MULTIPLE_PDFS` exit 2; `ACCESS_DENIED` exits 3;
+`FILE_NOT_FOUND`, `NOT_REGULAR_FILE`, `NO_USABLE_PDF`, `OPEN_FAILED`, and
+`IO_ERROR` exit 1. Service errors use the existing mappings; a malformed file
+URL response is `INVALID_RESPONSE`, not a missing file.
+
+The SDK's `Library::attachments().list(parent, start?/limit?/all)` and
+`Attachments::get(key)` return `Page[Item]` and `Item` respectively, preserving
+raw metadata and versions. They bind each successful response to the selected
+instance and reject conflicting, incomplete or changing child scans. They do
+not probe the filesystem. The independent group example above demonstrates
+record discovery → detail → `file_url` entirely on synthetic loopback data.
+
 ## Search across pages
 
 ```sh
@@ -1390,6 +1456,7 @@ moon test
 moon build --release
 moon test tests/item.mbtx --deny-warn
 moon test tests/children.mbtx --deny-warn  # direct children and synthetic attachment annotations
+moon test tests/attachment.mbtx --deny-warn  # synthetic service, temp files and POSIX launcher substitutes
 moon test tests/search.mbtx --deny-warn
 moon test tests/export.mbtx --deny-warn
 moon test tests/config.mbtx --deny-warn

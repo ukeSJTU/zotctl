@@ -35,6 +35,8 @@ pub struct AttachmentLocation {
 type Attachments
 pub async fn Attachments::file_location(Self, ItemKey) -> AttachmentLocation
 pub async fn Attachments::file_url(Self, ItemKey) -> AttachmentLocation
+pub async fn Attachments::get(Self, ItemKey) -> Item
+pub async fn Attachments::list(Self, ItemKey, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Attachments::view_location(Self, ItemKey) -> AttachmentLocation
 
 pub struct Authorization {
