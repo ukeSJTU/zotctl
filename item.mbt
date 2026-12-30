@@ -56,7 +56,7 @@ pub fn Client::personal_library(self : Client) -> Library {
 ///|
 /// Obtain an item handle without connecting, sharing the client's binding.
 /// Group libraries support `get`, `get_if_modified`, `get_many`, `list`,
-/// `list_if_modified`, `children`, `search`, `export_items`, `export_keys`,
+/// `list_if_modified`, `children`, `search`, `tags`, `export_items`, `export_keys`,
 /// and `preview_create`. With explicit authorization, they also support
 /// single-note `create`, single-batch `create_batch`, and successive batches
 /// with `create_many`. Use `Library::notes` to preview and strictly replace

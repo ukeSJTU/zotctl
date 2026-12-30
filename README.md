@@ -9,7 +9,8 @@ The SDK and CLI can identify a local Zotero service. Use `library list` to
 discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
 library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
-and `search` to read items, or `export` to produce BibTeX.
+and `search` to read items, [`tag list` and `tag get`](#browse-tags) to read
+tags, or `export` to produce BibTeX.
 Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
@@ -1517,6 +1518,82 @@ path and reads its members using only a temporary loopback service:
 ```sh
 (cd examples/collection_browse && moon run . --target native --deny-warn)
 moon test tests/collections.mbtx --target native --deny-warn
+```
+
+## Browse tags
+
+```sh
+zotctl tag list --query 'read' --starts-with --limit 10
+zotctl tag list --include-trashed --all --json
+zotctl tag list --items --item-query 'Alice 2024' --item-query-mode titleCreatorYear --query 'paper'
+zotctl tag list --top --library group:7 --item-type book --item-tag 'Reading' --item-key BKKK2345
+zotctl tag get 'C++ 中文 || notes' --library group:7 --json
+```
+
+These are read-only loopback commands; they never request authorization or use
+saved credentials. `--library` selects `personal` (the default) or `group:ID`,
+using the same settings precedence as item reads. `tag list` matches exact-case
+substrings, or prefixes with `--starts-with`. It orders by exact name, then type
+(manual `0` before automatic `1` for the same name). `--start` and `--limit`
+page the verified matches, not the server's raw results. JSON `meta.total` is the
+number of matches before pagination. `--all` ignores the configured limit and
+cannot be combined with explicit page bounds.
+
+`--items` and `--top` are mutually exclusive. The former accepts tags on
+matching active items and active annotations of matched attachments. The latter
+accepts only direct tags on matching top-level items, not tags exclusive to an
+attachment's annotations. `--item-query` selects members of Zotero's quick-search
+results independently of `--query`, which searches the returned tag names.
+`--item-query-mode` accepts `titleCreatorYear` (default) or `everything`. The
+`everything` results can include children of matching parents without a text
+match on each child. Those children must still meet the other item conditions;
+`--top` excludes them. Repeat `--item-tag` to require all
+the specified literal labels (use `--item-tag=-name` for a leading hyphen), or
+repeat `--item-key` to restrict to those item keys. `--item-type` accepts Zotero's
+type filter syntax. An item must satisfy every requested item tag directly; a
+parent and child cannot supply different parts of that filter. An item-tag name
+containing `||`, leading/trailing whitespace, or the literal prefix `\-` cannot
+be represented in the filter; `tag get` handles such names as literal path
+segments.
+
+The SDK's `library.tags().list()` reads the entire tag directory, including tags
+attached only to trashed items. The CLI's default `tag list` instead uses
+`active_only=true`: it reads complete active item data, including an annotation
+read when attachments are present, and verifies direct membership. An item-scoped
+list reads the complete tag aggregate and verifies membership against item data;
+ordinary filtered item scopes can require both a full active read and a separate
+matching-item read. When combining an item keyword with keys, types, or tags,
+the SDK intersects the combined results with a separate keyword-only result set
+from Zotero. It does not fetch full text or verify individual text matches.
+Expanded children identified as trashed contribute no tags, but contradictory
+responses are still rejected. These reads can be expensive. They must agree on
+instance and library version, but do not create a snapshot or expose item bodies.
+Tag rows normally lack a library identifier, so the SDK relies on the selected
+route and response metadata; it does not infer an account from links or follow
+links supplied by Zotero.
+
+Zotero omits the tags array on some active records such as embedded images. If
+there are unresolved candidates when this happens, the command fails with
+`TAG_MEMBERSHIP_UNAVAILABLE` and no stdout rather than silently dropping tags.
+Use `--include-trashed` without `--items` or `--top` to read the full directory
+without membership verification. A present empty tag array is not an omission.
+Neither filtering nor verifying membership changes `numItems`: it is the count
+reported by Zotero for the library, not the number of matching/untrashed items.
+
+`tag get NAME` returns one object, not a list. Its count can aggregate both
+types even though the returned type defaults to manual; it is not a manual-only
+count. A matching row with count zero is absent in the selected library. A
+404 from the bound instance in a group can mean the group or tag is missing;
+an empty HTTP 500 is a service error, not a missing tag. Failures go to stderr.
+No command falls back to a different library or loads an external tag link.
+
+The [standalone Native SDK example](examples/tag_browse/main.mbt) uses only
+synthetic loopback data:
+
+```sh
+(cd examples/tag_browse && moon run . --target native --deny-warn)
+moon test tests/tags_sdk.mbtx --target native --deny-warn
+moon test tests/tags.mbtx --target native --deny-warn
 ```
 
 ## Add or remove direct collection memberships

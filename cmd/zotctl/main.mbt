@@ -53,6 +53,7 @@ fn command() -> @clap.Command {
   .subcommand(config_command())
   .subcommand(library_command())
   .subcommand(collection_command())
+  .subcommand(tag_command())
   .subcommand(note_command())
   .subcommand(annotation_command())
   .subcommand(attachment_command())
@@ -372,6 +373,9 @@ async fn main {
     }
   }
   normalize_set_value(args)
+  if parsing_tag_command(args) {
+    normalize_tag_values(args)
+  }
   let cli = command()
   let matches = cli.try_get_matches_from(args) catch {
     e => {
@@ -533,6 +537,14 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
+    Some(("tag", tag)) => {
+      let (action, options) = tag.subcommand().unwrap()
+      if action == "list" {
+        run_tag_list(options)
+      } else {
+        run_tag_get(options)
+      }
+    }
     Some(("collection", collection)) => {
       let (action, options) = collection.subcommand().unwrap()
       match action {

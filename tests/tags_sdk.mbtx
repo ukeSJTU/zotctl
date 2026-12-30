@@ -1,0 +1,837 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_tag_sdk(
+  source : String,
+  target : String,
+  dependencies : Bool,
+) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let from = source + "/" + name
+    let to = target + "/" + name
+    if dependencies ||
+      name is ("moon.mod" | "moon.pkg") ||
+      (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+      match @fs.kind(from, follow_symlink=false) {
+        Directory => copy_tag_sdk(from, to, true)
+        Regular => @fs.write_binary(to, @fs.read_binary(from))
+        _ => fail("unexpected fixture dependency entry")
+      }
+    }
+  }
+}
+
+///|
+async fn sdk_case(body : String) -> Unit {
+  let temp = @fs.tmpdir(prefix="zotctl-tag-sdk-")
+  defer @fs.remove(temp, recursive=true)
+  let root = temp + "/sdk"
+  copy_tag_sdk("..", root, false)
+  @fs.mkdir(root + "/internal")
+  copy_tag_sdk("../internal/credential", root + "/internal/credential", true)
+  let consumer = temp + "/consumer"
+  @fs.mkdir(consumer)
+  copy_tag_sdk("../.mooncakes", consumer + "/.mooncakes", true)
+  for name in ["moon.mod", "moon.pkg"] {
+    @fs.write_binary(
+      consumer + "/" + name,
+      @fs.read_binary("../examples/tag_browse/" + name),
+    )
+  }
+  @fs.write_text(consumer + "/moon.work", "members = [\"../sdk\", \".\"]")
+  @fs.write_text(consumer + "/main.mbt", fixture + "\n" + body)
+  let run = @process.Cmd(
+    "moon",
+    ["run", "--target", "native", "--frozen", "--deny-warn", "."],
+    cwd=consumer,
+    accepted_exit_code=_ => true,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(run.exit_code, 0, msg=run.stderr_text())
+}
+
+///|
+let fixture : String =
+  #|async fn with_service(
+  #|  respond : async (String, @http.ServerConnection) -> Unit,
+  #|  exercise : async (@sdk.Client) -> Unit,
+  #|  offline~ : Bool = false,
+  #|) -> Unit {
+  #|  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  #|  @async.with_timeout(7000, () => {
+  #|    @async.with_task_group(tasks => {
+  #|      tasks.spawn_bg(no_wait=true, () => {
+  #|        server.run_forever((req, conn) => {
+  #|          assert_false(offline)
+  #|          assert_true(req.meth is Get)
+  #|          assert_eq(conn.read_all(), b"")
+  #|          for name in ["Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token"] {
+  #|            assert_eq(req.headers.get(name), None)
+  #|          }
+  #|          if req.path == "/api/" {
+  #|            conn.send_response(200, "Fixture", extra_headers={
+  #|              "X-Zotero-Version": "10.0.11", "Zotero-API-Version": "3",
+  #|              "Zotero-Schema-Version": "44", "Zotero-Server-ID": "sdk-tag-fixture",
+  #|            })
+  #|          } else {
+  #|            assert_eq(req.headers.get("Zotero-Server-ID"), Some("sdk-tag-fixture"))
+  #|            respond(req.path, conn)
+  #|          }
+  #|          conn.end_response()
+  #|        })
+  #|      })
+  #|      exercise(@sdk.Client::new(base_url="http://\{server.local_addr()}/api/"))
+  #|    })
+  #|  })
+  #|}
+  #|
+  #|async fn send_rows(conn : @http.ServerConnection, count : String, body : String) -> Unit {
+  #|  conn.send_response(200, "Fixture", extra_headers={
+  #|    "Zotero-Server-ID": "sdk-tag-fixture", "Last-Modified-Version": "9", "Total-Results": count,
+  #|  })
+  #|  conn.text.write(body)
+  #|}
+
+///|
+async test "SDK directory reads the full collection and pages exact names and types" {
+  let body =
+    #|async fn main {
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/tags" => send_rows(conn, "4",
+    #|        "[{\"tag\":\"abc\",\"meta\":{\"type\":0,\"numItems\":8}}," +
+    #|        "{\"tag\":\"Abc\",\"meta\":{\"type\":1,\"numItems\":7}}," +
+    #|        "{\"tag\":\"Abc\",\"meta\":{\"type\":0,\"numItems\":4},\"links\":{\"self\":{\"href\":\"http://127.0.0.1:1/never-follow\"}}}," +
+    #|        "{\"tag\":\"ZAbc\",\"meta\":{\"type\":0,\"numItems\":2}}]"
+    #|      )
+    #|      "/api/groups/7/tags" => send_rows(conn, "0", "[]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let tags = client.personal_library().tags()
+    #|    let first = tags.list(query="Abc", limit=1)
+    #|    assert_eq(first.total, 3)
+    #|    assert_eq(first.next_start, Some(1))
+    #|    assert_eq(first.entries.map(t => (t.tag, t.tag_type, t.num_items)), [("Abc",0L,4L)])
+    #|    let second = tags.list(query="Abc", starts_with=true, start=1, limit=1)
+    #|    assert_eq(second.total, 2)
+    #|    assert_eq(second.next_start, None)
+    #|    assert_eq(second.entries.map(t => (t.tag, t.tag_type)), [("Abc",1L)])
+    #|    let empty = client.group_library(@sdk.GroupId::parse("7")).tags().list(all=true)
+    #|    assert_eq(empty.total, 0)
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK details encode each literal tag name as one path segment" {
+  let body =
+    #|async fn main {
+    #|  with_service((path, conn) => {
+    #|    let name = match path {
+    #|      "/api/users/0/tags/C%2B%2B" => "C++"
+    #|      "/api/groups/7/tags/%E4%B8%AD%E6%96%87%20a%7C%7Cb%2F%25" => "中文 a||b/%"
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|    send_rows(conn, "1", "[{\"tag\":\"" + name + "\",\"meta\":{\"type\":0,\"numItems\":12}}]")
+    #|  }, client => {
+    #|    let personal = client.personal_library().tags().get("C++")
+    #|    assert_eq((personal.tag, personal.tag_type, personal.num_items), ("C++",0L,12L))
+    #|    let group = client.group_library(@sdk.GroupId::parse("7")).tags().get("中文 a||b/%")
+    #|    assert_eq(group.tag, "中文 a||b/%")
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK distinguishes a zero-count tag, a bound 404 and an empty 500" {
+  let body =
+    #|async fn main {
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/tags/OtherLibrary" => send_rows(conn, "1", "[{\"tag\":\"OtherLibrary\",\"meta\":{\"type\":0,\"numItems\":0}}]")
+    #|      "/api/groups/7/tags/Gone" => conn.send_response(404, "Fixture", extra_headers={"Zotero-Server-ID":"sdk-tag-fixture"})
+    #|      "/api/groups/7/tags/Missing" => conn.send_response(500, "Fixture", extra_headers={"Zotero-Server-ID":"sdk-tag-fixture"})
+    #|      "/api/groups/7/tags/Unbound" => conn.send_response(404, "Fixture")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let tags = client.group_library(@sdk.GroupId::parse("7")).tags()
+    #|    for (name, status) in [("OtherLibrary",200), ("Gone",404), ("Missing",500), ("Unbound",404)] {
+    #|      let result = Ok(tags.get(name)) catch { e => Err(e) }
+    #|      guard result is Err(@sdk.ClientError(error)) else { fail("expected failure for " + name) }
+    #|      assert_true(match (name, error.reason) {
+    #|        ("OtherLibrary" | "Gone", NotFound) | ("Missing", HttpError) | ("Unbound", InvalidResponse) => true
+    #|        _ => false
+    #|      })
+    #|      assert_eq(error.http_status, Some(status))
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK top filters both query namespaces and uses direct top-level tags in both libraries" {
+  let body =
+    #|async fn main {
+    #|  let paths = []
+    #|  with_service((path, conn) => {
+    #|    paths.push(path)
+    #|    let (root, kind, id) = if path.has_prefix("/api/users/0/") {
+    #|      ("/api/users/0/", "user", "47")
+    #|    } else { ("/api/groups/7/", "group", "7") }
+    #|    let matched = "{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"" + kind + "\",\"id\":" + id +
+    #|      "},\"data\":{\"itemType\":\"attachment\",\"title\":\"research +\",\"tags\":[{\"tag\":\"NameA\"},{\"tag\":\"Other\"},{\"tag\":\"-leading\"},{\"tag\":\"C++\"}]}}"
+    #|    if path == root + "items/top/tags?itemQ=research%20%2B&itemQMode=everything&itemTag=%5C-leading&itemTag=C%2B%2B&itemType=attachment&itemKey=ATTA2345&q=Name&qmode=startsWith" {
+    #|      // An otherwise valid extra name exercises the caller's exact prefix filter.
+    #|      send_rows(conn, "4", "[{\"tag\":\"NameA\",\"meta\":{\"type\":0,\"numItems\":3}}," +
+    #|        "{\"tag\":\"NameA\",\"meta\":{\"type\":1,\"numItems\":6}}," +
+    #|        "{\"tag\":\"NameAnnotationOnly\",\"meta\":{\"type\":0,\"numItems\":8}}," +
+    #|        "{\"tag\":\"Other\",\"meta\":{\"type\":0,\"numItems\":2}}]")
+    #|    } else if path == root + "items/top?q=research%20%2B&qmode=everything" {
+    #|      send_rows(conn, "1", "[" + matched + "]")
+    #|    } else {
+    #|      assert_eq(path, root + "items/top?q=research%20%2B&qmode=everything&tag=%5C-leading&tag=C%2B%2B&itemType=attachment&itemKey=ATTA2345")
+    #|      send_rows(conn, "2", "[" + matched + "," +
+    #|        "{\"key\":\"CHLD2345\",\"version\":2,\"library\":{\"type\":\"" + kind + "\",\"id\":" + id +
+    #|        "},\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"BKKK2345\",\"tags\":[{\"tag\":\"NameAnnotationOnly\"}]}}]")
+    #|    }
+    #|  }, client => {
+    #|    for library in [client.personal_library(), client.group_library(@sdk.GroupId::parse("7"))] {
+    #|      let result = library.items().tags(top=true, query="Name", starts_with=true, item_query="research +",
+    #|        item_query_mode="everything", item_tags=["-leading", "C++"], item_type="attachment",
+    #|        item_keys=[@sdk.ItemKey::parse("ATTA2345")])
+    #|      assert_eq(result.total, 1)
+    #|      assert_eq(result.entries.map(t => (t.tag, t.tag_type, t.num_items)), [("NameA",0L,3L)])
+    #|    }
+    #|  })
+    #|  assert_eq(paths.length(), 6)
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK active directory supplements omitted annotations without admitting recycled tags" {
+  let body =
+    #|async fn main {
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/tags" => send_rows(conn, "3", "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":3}}," +
+    #|        "{\"tag\":\"Annotation\",\"meta\":{\"type\":1,\"numItems\":6}}," +
+    #|        "{\"tag\":\"RecycledAnnotation\",\"meta\":{\"type\":0,\"numItems\":8}}]")
+    #|      "/api/users/0/items" => send_rows(conn, "1", "[{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"user\",\"id\":47}," +
+    #|        "\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"Live\"}]}}]")
+    #|      "/api/users/0/items?itemType=annotation" => send_rows(conn, "1", "[{\"key\":\"ANNA2345\",\"version\":3,\"library\":{\"type\":\"user\",\"id\":47}," +
+    #|        "\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"tags\":[{\"tag\":\"Annotation\",\"type\":1}]}}]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let tags = client.personal_library().tags()
+    #|    let active = tags.list(active_only=true, limit=1)
+    #|    assert_eq(active.total, 2)
+    #|    assert_eq(active.entries.map(t => (t.tag, t.num_items)), [("Annotation",6L)])
+    #|    assert_eq(tags.list(all=true).entries.map(t => (t.tag, t.num_items)), [("Annotation",6L), ("Live",3L), ("RecycledAnnotation",8L)])
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK scoped item tags require active matched items or their active annotations" {
+  let body =
+    #|async fn main {
+    #|  let attachment = "{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"attachment\",\"tags\":[]}}"
+    #|  let unrelated = "{\"key\":\"BKKK2345\",\"version\":3,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"Elsewhere\"}]}}"
+    #|  let live = "{\"key\":\"ANNA2345\",\"version\":3,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"tags\":[{\"tag\":\"Live\"}]}}"
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/tags?itemQ=report" => send_rows(conn, "3", "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":3}}," +
+    #|        "{\"tag\":\"Elsewhere\",\"meta\":{\"type\":0,\"numItems\":6}}," +
+    #|        "{\"tag\":\"Recycled\",\"meta\":{\"type\":0,\"numItems\":8}}]")
+    #|      "/api/groups/7/items" => send_rows(conn, "2", "[" + attachment + "," + unrelated + "]")
+    #|      "/api/groups/7/items?itemType=annotation" => send_rows(conn, "1", "[" + live + "]")
+    #|      "/api/groups/7/items?q=report" => send_rows(conn, "1", "[" + attachment + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let result = client.group_library(@sdk.GroupId::parse("7")).items().tags(item_query="report", all=true)
+    #|    assert_eq(result.entries.map(t => (t.tag, t.num_items)), [("Live",3L)])
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK rejects options that cannot be represented without contacting Zotero" {
+  let body =
+    #|async fn main {
+    #|  with_service((_, conn) => send_rows(conn, "0", "[]"), client => {
+    #|    let library = client.personal_library()
+    #|    let read : Array[async () -> Unit] = [
+    #|      () => ignore(library.tags().list(starts_with=true)),
+    #|      () => ignore(library.tags().list(query="")),
+    #|      () => ignore(library.tags().list(all=true, limit=1)),
+    #|      () => ignore(library.items().tags(item_query_mode="everything")),
+    #|      () => ignore(library.items().tags(item_query="x", item_query_mode="invalid")),
+    #|      () => ignore(library.items().tags(item_tags=["A||B"])),
+    #|      () => ignore(library.items().tags(item_tags=[" padded "])),
+    #|      () => ignore(library.items().tags(item_tags=["\\-escape"])),
+    #|      () => ignore(library.items().tags(item_type="book||")),
+    #|      () => ignore(library.tags().get("..")),
+    #|      () => ignore(library.tags().get(" ")),
+    #|      () => ignore(library.tags().get("escape\u{001B}")),
+    #|    ]
+    #|    for action in read {
+    #|      let result = Ok(action()) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InputError, http_status:None, ..})))
+    #|    }
+    #|  }, offline=true)
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK rejects malformed, incomplete or contradictory tag collections" {
+  let body =
+    #|async fn main {
+    #|  let cases = [
+    #|    ("2", "[{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":1}}]"),
+    #|    ("1, 1", "[{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":1}}]"),
+    #|    ("1", "{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":1}}"),
+    #|    ("1", "[{\"tag\":\"a\",\"tag\":\"b\",\"meta\":{\"type\":0,\"numItems\":1}}]"),
+    #|    ("1", "[{\"tag\":\"a\",\"meta\":{\"type\":2,\"numItems\":1}}]"),
+    #|    ("1", "[{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":-1}}]"),
+    #|    ("2", "[{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":1}},{\"tag\":\"a\",\"meta\":{\"type\":0,\"numItems\":2}}]"),
+    #|    ("1", "[{\"tag\":\"a\",\"library\":{\"type\":\"group\",\"id\":8},\"meta\":{\"type\":0,\"numItems\":1}}]"),
+    #|  ]
+    #|  let calls = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    assert_eq(path, "/api/groups/7/tags")
+    #|    let (total, rows) = cases[calls.val]
+    #|    calls.val += 1
+    #|    send_rows(conn, total, rows)
+    #|  }, client => {
+    #|    for i in 0..<cases.length() {
+    #|      let result = Ok(client.group_library(@sdk.GroupId::parse("7")).tags().list()) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InvalidResponse | LibraryMismatch, ..})), msg="invalid fixture \{i}")
+    #|    }
+    #|  })
+    #|  assert_eq(calls.val, cases.length())
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK never combines top-level evidence across changes or inconsistent item responses" {
+  let body =
+    #|async fn main {
+    #|  let response = Ref(0)
+    #|  let top = "{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"user\",\"id\":47},\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"Live\"}]}}"
+    #|  with_service((path, conn) => {
+    #|    if path == "/api/users/0/items/top/tags" {
+    #|      send_rows(conn, "1", "[{\"tag\":\"Live\",\"library\":{\"type\":\"user\",\"id\":47},\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      return
+    #|    }
+    #|    assert_eq(path, "/api/users/0/items/top")
+    #|    let (version, server, total, rows) = match response.val {
+    #|      0 => ("10", "sdk-tag-fixture", "1", "[" + top + "]")
+    #|      1 => ("9", "replacement", "1", "[" + top + "]")
+    #|      2 => ("9", "sdk-tag-fixture", "1", "[" + top.replace(old="47", new="48") + "]")
+    #|      3 => ("9", "sdk-tag-fixture", "2", "[" + top + "]")
+    #|      4 => ("9", "sdk-tag-fixture, sdk-tag-fixture", "1", "[" + top + "]")
+    #|      _ => ("9", "sdk-tag-fixture", "1", "[" + top.replace(old="\"tags\"", new="\"parentItem\":\"PRNT2345\",\"tags\"") + "]")
+    #|    }
+    #|    response.val += 1
+    #|    conn.send_response(200, "Fixture", extra_headers={
+    #|      "Last-Modified-Version":version, "Zotero-Server-ID":server, "Total-Results":total,
+    #|    })
+    #|    conn.text.write(rows)
+    #|  }, client => {
+    #|    for i in 0..<6 {
+    #|      let result = Ok(client.personal_library().items().tags(top=true)) catch { e => Err(e) }
+    #|      guard result is Err(@sdk.ClientError(error)) else { fail("expected rejected evidence") }
+    #|      assert_true(match (i,error.reason) {
+    #|        (0, VersionConflict) | (1, InstanceChanged) | (2, LibraryMismatch) | (3 | 4 | 5, InvalidResponse) => true
+    #|        _ => false
+    #|      })
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK cannot use an orphaned or contradictory annotation as active evidence" {
+  let body =
+    #|async fn main {
+    #|  let attachment = "{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"user\",\"id\":47},\"data\":{\"itemType\":\"attachment\",\"tags\":[]}}"
+    #|  let child = "{\"key\":\"ANNA2345\",\"version\":2,\"library\":{\"type\":\"user\",\"id\":47},\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"tags\":[{\"tag\":\"Candidate\"}]}}"
+    #|  let pass = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/items/tags" => send_rows(conn, "1", "[{\"tag\":\"Candidate\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items" if pass.val == 0 => send_rows(conn, "1", "[" + attachment + "]")
+    #|      "/api/users/0/items" => send_rows(conn, "2", "[" + attachment + "," + child + "]")
+    #|      "/api/users/0/items?itemType=annotation" => {
+    #|        let row = if pass.val == 0 { child.replace(old="ATTA2345",new="WRNG2345") }
+    #|          else { child.replace(old="Candidate",new="Contradiction") }
+    #|        pass.val += 1
+    #|        send_rows(conn, "1", "[" + row + "]")
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    for _ in 0..<2 {
+    #|      let result = Ok(client.personal_library().items().tags()) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InvalidResponse, ..})))
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK tags share the local read cooldown without trying alternate routes" {
+  let body =
+    #|async fn main {
+    #|  let requested = []
+    #|  with_service((path, conn) => {
+    #|    requested.push(path)
+    #|    if path == "/api/users/0/tags" {
+    #|      conn.send_response(503, "Fixture", extra_headers={"Zotero-Server-ID":"sdk-tag-fixture", "Retry-After":"90"})
+    #|    } else {
+    #|      send_rows(conn, "0", "[]")
+    #|    }
+    #|  }, client => {
+    #|    let first = Ok(client.personal_library().tags().list()) catch { e => Err(e) }
+    #|    assert_true(first is Err(@sdk.ClientError({reason:HttpError, http_status:Some(503), retry_after_seconds:Some(90N), ..})))
+    #|    let group = client.group_library(@sdk.GroupId::parse("7"))
+    #|    let second = Ok(group.tags().get("C++")) catch { e => Err(e) }
+    #|    assert_true(second is Err(@sdk.ClientError({reason:HttpError, http_status:None, retry_after_seconds:Some(_), ..})))
+    #|  })
+    #|  assert_eq(requested, ["/api/users/0/tags"])
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK cancellation interrupts in-flight membership verification without a replay" {
+  let body =
+    #|async fn main {
+    #|  let entered = @async.Semaphore(1, initial_value=0)
+    #|  let requests = []
+    #|  with_service((path, conn) => {
+    #|    requests.push(path)
+    #|    match path {
+    #|      "/api/groups/7/items/top/tags" => send_rows(conn, "1", "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/groups/7/items/top" => {
+    #|        conn.send_response(200, "Fixture", extra_headers={
+    #|          "Zotero-Server-ID":"sdk-tag-fixture","Last-Modified-Version":"9","Total-Results":"1",
+    #|        })
+    #|        conn.flush_partial_data()
+    #|        entered.release()
+    #|        @async.sleep(9000)
+    #|      }
+    #|      "/api/groups/7/tags" => send_rows(conn, "0", "[]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let group = client.group_library(@sdk.GroupId::parse("7"))
+    #|    @async.with_task_group(tasks => {
+    #|      let pending = tasks.spawn(() => group.items().tags(top=true))
+    #|      entered.acquire()
+    #|      pending.cancel()
+    #|      let result = Ok(pending.wait()) catch { e => Err(e) }
+    #|      assert_true(result is Err(@async.WaitedTaskAlreadyCancelled))
+    #|      assert_eq(group.tags().list().total, 0)
+    #|    })
+    #|  })
+    #|  assert_eq(requests, ["/api/groups/7/items/top/tags", "/api/groups/7/items/top", "/api/groups/7/tags"])
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK details require exactly one row matching the literal requested name" {
+  let body =
+    #|async fn main {
+    #|  let correct = "{\"tag\":\"exact\",\"meta\":{\"type\":0,\"numItems\":2}}"
+    #|  let different = correct.replace(old="exact",new="Exact")
+    #|  let calls = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    assert_eq(path, "/api/users/0/tags/exact")
+    #|    match calls.val {
+    #|      0 => send_rows(conn, "0", "[]")
+    #|      1 => send_rows(conn, "2", "[" + correct + "," + correct + "]")
+    #|      _ => send_rows(conn, "1", "[" + different + "]")
+    #|    }
+    #|    calls.val += 1
+    #|  }, client => {
+    #|    for _ in 0..<3 {
+    #|      let result = Ok(client.personal_library().tags().get("exact")) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InvalidResponse, http_status:Some(200), ..})))
+    #|    }
+    #|  })
+    #|  assert_eq(calls.val, 3)
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK tag-name substring can be a literal space" {
+  let body =
+    #|async fn main {
+    #|  with_service((path, conn) => {
+    #|    assert_eq(path, "/api/users/0/tags")
+    #|    send_rows(conn, "2", "[{\"tag\":\"with spaces\",\"meta\":{\"type\":0,\"numItems\":3}}," +
+    #|      "{\"tag\":\"joined\",\"meta\":{\"type\":0,\"numItems\":2}}]")
+    #|  }, client => {
+    #|    let result = client.personal_library().tags().list(query=" ")
+    #|    assert_eq(result.entries.map(tag => tag.tag), ["with spaces"])
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK repeated item tags must coexist directly on one item before expanding its annotations" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"group\",\"id\":7}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"A\"}]}}"
+    #|  let split = "{\"key\":\"CHLD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"tags\":[{\"tag\":\"B\"},{\"tag\":\"ResultSplit\"}]}}"
+    #|  let matched = "{\"key\":\"ATTA2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"A\"},{\"tag\":\"B\",\"type\":1}]}}"
+    #|  let wrong = "{\"key\":\"NATE2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"CHLD2345\",\"tags\":[{\"tag\":\"ResultWrongAnnotation\"}]}}"
+    #|  let right = "{\"key\":\"RITE2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"ATTA2345\",\"tags\":[{\"tag\":\"ResultRightAnnotation\"}]}}"
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/tags?itemTag=A&itemTag=B&q=Result" => send_rows(conn, "3",
+    #|        "[{\"tag\":\"ResultSplit\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+    #|        "{\"tag\":\"ResultWrongAnnotation\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+    #|        "{\"tag\":\"ResultRightAnnotation\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/groups/7/items" => send_rows(conn, "3", "[" + parent + "," + split + "," + matched + "]")
+    #|      "/api/groups/7/items?itemType=annotation" => send_rows(conn, "2", "[" + wrong + "," + right + "]")
+    #|      "/api/groups/7/items?tag=A&tag=B" => send_rows(conn, "2", "[" + split + "," + matched + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let page = client.group_library(@sdk.GroupId::parse("7")).items().tags(item_tags=["A", "B"], query="Result")
+    #|    assert_eq(page.entries.map(tag => tag.tag), ["ResultRightAnnotation"])
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK item key filters discard scope-expanded rows with other keys" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"user\",\"id\":47}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"Parent\"}]}}"
+    #|  let child = "{\"key\":\"CHLD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"note\",\"parentItem\":\"PRNT2345\",\"tags\":[{\"tag\":\"Child\"}]}}"
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/items/tags?itemKey=PRNT2345" => send_rows(conn, "2",
+    #|        "[{\"tag\":\"Parent\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+    #|        "{\"tag\":\"Child\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items" | "/api/users/0/items?itemKey=PRNT2345" => send_rows(conn, "2", "[" + parent + "," + child + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let page = client.personal_library().items().tags(item_keys=[@sdk.ItemKey::parse("PRNT2345")])
+    #|    assert_eq(page.entries.map(tag => tag.tag), ["Parent"])
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK verifies actual item types in nested search scopes" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"group\",\"id\":7}"
+    #|  let book = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"A\"},{\"tag\":\"ResultBook\"}]}}"
+    #|  let note = "{\"key\":\"CHLD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"note\",\"parentItem\":\"PRNT2345\",\"tags\":[{\"tag\":\"A\"},{\"tag\":\"ResultNote\"}]}}"
+    #|  let article = "{\"key\":\"ARTC2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"journalArticle\",\"tags\":[{\"tag\":\"A\"},{\"tag\":\"ResultArticle\"}]}}"
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/tags?itemTag=A&itemType=book%20%7C%7C%20journalArticle&q=Result" |
+    #|      "/api/groups/7/items/tags?itemTag=A&itemType=-note&q=Result" => send_rows(conn, "3",
+    #|        "[{\"tag\":\"ResultBook\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+    #|        "{\"tag\":\"ResultNote\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+    #|        "{\"tag\":\"ResultArticle\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/groups/7/items" | "/api/groups/7/items?tag=A&itemType=book%20%7C%7C%20journalArticle" |
+    #|      "/api/groups/7/items?tag=A&itemType=-note" => send_rows(conn, "3", "[" + book + "," + note + "," + article + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    for expression in ["book || journalArticle", "-note"] {
+    #|      let page = client.group_library(@sdk.GroupId::parse("7")).items().tags(item_tags=["A"], item_type=expression, query="Result")
+    #|      assert_eq(page.entries.map(tag => tag.tag), ["ResultArticle", "ResultBook"])
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK distinguishes missing item-tag evidence from an empty array or a confirmed candidate" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"user\",\"id\":47}"
+    #|  let omitted = "{\"key\":\"EMBD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"embedded_image\"}}"
+    #|  let present = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"A\"},{\"tag\":\"Result\"}]}}"
+    #|  let read = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/items/top/tags?itemTag=A" => send_rows(conn, "1", "[{\"tag\":\"Result\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items/top?tag=A" => {
+    #|        match read.val {
+    #|          0 => send_rows(conn, "1", "[" + omitted + "]")
+    #|          1 => send_rows(conn, "2", "[" + omitted + "," + present + "]")
+    #|          _ => send_rows(conn, "1", "[" + omitted.replace(old="\"linkMode\":\"embedded_image\"", new="\"tags\":[]") + "]")
+    #|        }
+    #|        read.val += 1
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let items = client.personal_library().items()
+    #|    let unknown = Ok(items.tags(top=true, item_tags=["A"])) catch { e => Err(e) }
+    #|    assert_true(unknown is Err(@sdk.ClientError({operation:"tags.membership_unavailable", ..})))
+    #|    assert_eq(items.tags(top=true, item_tags=["A"]).entries.map(tag => tag.tag), ["Result"])
+    #|    assert_eq(items.tags(top=true, item_tags=["A"]).total, 0)
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK rejects evidence newer than equal library version headers before filtering" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"user\",\"id\":47}"
+    #|  let top = "{\"key\":\"ATTA2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"Live\"}]}}"
+    #|  let newer_child = "{\"key\":\"CHLD2345\",\"version\":10," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"tags\":[]}}"
+    #|  let call = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/items/top/tags?itemType=attachment" => send_rows(conn, "1", "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items/top?itemType=attachment" => {
+    #|        if call.val == 0 { send_rows(conn, "1", "[" + top.replace(old="\"version\":2", new="\"version\":10") + "]") }
+    #|        else { send_rows(conn, "2", "[" + top + "," + newer_child + "]") }
+    #|        call.val += 1
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    for row in ["top item", "expanded child"] {
+    #|      let result = Ok(client.personal_library().items().tags(top=true, item_type="attachment")) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InvalidResponse, http_status:Some(200), ..})), msg=row)
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK keyword and type combination excludes a child that only matches the type" {
+  let body =
+    #|async fn main {
+    #|  let library = "\"library\":{\"type\":\"user\",\"id\":47}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + library + ",\"data\":{\"itemType\":\"book\",\"title\":\"Alpha\",\"tags\":[]}}"
+    #|  let child = "{\"key\":\"CHLD2345\",\"version\":2," + library + ",\"data\":{\"itemType\":\"note\",\"parentItem\":\"PRNT2345\",\"note\":\"Unrelated\",\"tags\":[{\"tag\":\"ChildOnly\"}]}}"
+    #|  let paths = []
+    #|  with_service((path, conn) => {
+    #|    paths.push(path)
+    #|    match path {
+    #|      "/api/users/0/items/tags?itemQ=Alpha&itemType=note" => send_rows(conn, "1", "[{\"tag\":\"ChildOnly\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items" => send_rows(conn, "2", "[" + parent + "," + child + "]")
+    #|      "/api/users/0/items?q=Alpha&itemType=note" => send_rows(conn, "1", "[" + child + "]")
+    #|      "/api/users/0/items?q=Alpha" => send_rows(conn, "1", "[" + parent + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let page = client.personal_library().items().tags(item_query="Alpha", item_type="note", all=true)
+    #|    assert_eq(page.entries.map(tag => tag.tag), [])
+    #|    assert_eq(page.total, 0)
+    #|  })
+    #|  assert_eq(paths, ["/api/users/0/items/tags?itemQ=Alpha&itemType=note", "/api/users/0/items", "/api/users/0/items?q=Alpha&itemType=note", "/api/users/0/items?q=Alpha"])
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK keyword corroboration rejects contradictory or incomplete item evidence" {
+  let body =
+    #|async fn main {
+    #|  let item = "{\"key\":\"BKKK2345\",\"version\":2,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"book\",\"title\":\"Alpha\",\"tags\":[{\"tag\":\"Candidate\"}]}}"
+    #|  let call = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/top/tags?itemQ=Alpha&itemQMode=everything&itemType=book" => send_rows(conn, "1", "[{\"tag\":\"Candidate\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/groups/7/items/top?q=Alpha&qmode=everything&itemType=book" => send_rows(conn, "1", "[" + item + "]")
+    #|      "/api/groups/7/items/top?q=Alpha&qmode=everything" => {
+    #|        let (version, instance, count, row) = match call.val {
+    #|          0 => ("9", "sdk-tag-fixture", "1", item.replace(old="Candidate", new="Other"))
+    #|          1 => ("10", "sdk-tag-fixture", "1", item)
+    #|          2 => ("9", "replacement", "1", item)
+    #|          3 => ("9", "sdk-tag-fixture", "2", item)
+    #|          _ => ("9", "sdk-tag-fixture", "1", item.replace(old="\"id\":7", new="\"id\":8"))
+    #|        }
+    #|        call.val += 1
+    #|        conn.send_response(200, "Fixture", extra_headers={
+    #|          "Last-Modified-Version":version, "Zotero-Server-ID":instance, "Total-Results":count,
+    #|        })
+    #|        conn.text.write("[" + row + "]")
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let items = client.group_library(@sdk.GroupId::parse("7")).items()
+    #|    for i in 0..<5 {
+    #|      let result = Ok(items.tags(top=true, item_query="Alpha", item_query_mode="everything", item_type="book")) catch { e => Err(e) }
+    #|      guard result is Err(@sdk.ClientError(error)) else { fail("accepted contradictory keyword evidence: \{i}") }
+    #|      assert_true(match (i,error.reason) {
+    #|        (0 | 3 | 4, InvalidResponse) | (1, VersionConflict) | (2, InstanceChanged) => true
+    #|        _ => false
+    #|      })
+    #|    }
+    #|  })
+    #|  assert_eq(call.val, 5)
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK everything membership keeps a parent-expanded attachment and its annotation but not in top" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"group\",\"id\":7}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"title\":\"Alpha\",\"tags\":[]}}"
+    #|  let child = "{\"key\":\"CHLD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"title\":\"Unrelated\",\"tags\":[{\"tag\":\"Child\"}]}}"
+    #|  let note = "{\"key\":\"ANNA2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"annotation\",\"parentItem\":\"CHLD2345\",\"tags\":[{\"tag\":\"ChildAnnotation\"}]}}"
+    #|  let candidates = "[{\"tag\":\"Child\",\"meta\":{\"type\":0,\"numItems\":1}},{\"tag\":\"ChildAnnotation\",\"meta\":{\"type\":0,\"numItems\":1}}]"
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/tags?itemQ=Alpha&itemQMode=everything&itemType=attachment" |
+    #|      "/api/groups/7/items/top/tags?itemQ=Alpha&itemQMode=everything&itemType=attachment" => send_rows(conn, "2", candidates)
+    #|      "/api/groups/7/items" | "/api/groups/7/items?q=Alpha&qmode=everything" => send_rows(conn, "2", "[" + parent + "," + child + "]")
+    #|      "/api/groups/7/items?itemType=annotation" => send_rows(conn, "1", "[" + note + "]")
+    #|      "/api/groups/7/items?q=Alpha&qmode=everything&itemType=attachment" |
+    #|      "/api/groups/7/items/top?q=Alpha&qmode=everything&itemType=attachment" => send_rows(conn, "1", "[" + child + "]")
+    #|      "/api/groups/7/items/top?q=Alpha&qmode=everything" => send_rows(conn, "1", "[" + parent + "]")
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let items = client.group_library(@sdk.GroupId::parse("7")).items()
+    #|    let page = items.tags(item_query="Alpha", item_query_mode="everything", item_type="attachment", all=true)
+    #|    assert_eq(page.entries.map(tag => tag.tag), ["Child", "ChildAnnotation"])
+    #|    let top = items.tags(item_query="Alpha", item_query_mode="everything", item_type="attachment", top=true, all=true)
+    #|    assert_eq(top.total, 0)
+    #|  })
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK everything excludes confirmed trashed expanded attachments without losing active results" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"user\",\"id\":47}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"title\":\"Alpha\",\"tags\":[]}}"
+    #|  let alive = "{\"key\":\"LIVE2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"tags\":[{\"tag\":\"Live\"}]}}"
+    #|  let trashed = "{\"key\":\"DEAD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"deleted\":true,\"tags\":[{\"tag\":\"TrashOnly\"}]}}"
+    #|  let call = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/users/0/items/tags?itemQ=Alpha&itemQMode=everything&itemType=attachment" |
+    #|      "/api/users/0/items/tags?itemQ=Alpha&itemQMode=everything" => send_rows(conn, "3", "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":5}}," +
+    #|        "{\"tag\":\"TrashOnly\",\"meta\":{\"type\":0,\"numItems\":1}},{\"tag\":\"TrashAnnotation\",\"meta\":{\"type\":0,\"numItems\":1}}]")
+    #|      "/api/users/0/items" => send_rows(conn, "2", "[" + parent + "," + alive + "]")
+    #|      "/api/users/0/items?itemType=annotation" => send_rows(conn, "0", "[]")
+    #|      "/api/users/0/items?q=Alpha&qmode=everything&itemType=attachment" => {
+    #|        if call.val == 0 { send_rows(conn, "1", "[" + alive + "]") }
+    #|        else { send_rows(conn, "2", "[" + alive + "," + trashed + "]") }
+    #|      }
+    #|      "/api/users/0/items?q=Alpha&qmode=everything" => {
+    #|        call.val += 1
+    #|        send_rows(conn, "3", "[" + parent + "," + alive + "," + trashed + "]")
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let items = client.personal_library().items()
+    #|    for _ in 0..<2 {
+    #|      let page = items.tags(item_query="Alpha", item_query_mode="everything", item_type="attachment")
+    #|      assert_eq(page.entries.map(tag => (tag.tag, tag.num_items)), [("Live", 5L)])
+    #|    }
+    #|    let page = items.tags(item_query="Alpha", item_query_mode="everything")
+    #|    assert_eq(page.entries.map(tag => (tag.tag, tag.num_items)), [("Live", 5L)])
+    #|  })
+    #|  assert_eq(call.val, 3)
+    #|}
+  sdk_case(body)
+}
+
+///|
+async test "SDK rejects contradictory evidence before excluding a trashed expansion" {
+  let body =
+    #|async fn main {
+    #|  let lib = "\"library\":{\"type\":\"group\",\"id\":7}"
+    #|  let parent = "{\"key\":\"PRNT2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"book\",\"title\":\"Alpha\",\"tags\":[]}}"
+    #|  let live = "{\"key\":\"LIVE2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"tags\":[{\"tag\":\"Live\"}]}}"
+    #|  let trash = "{\"key\":\"DEAD2345\",\"version\":2," + lib + ",\"data\":{\"itemType\":\"attachment\",\"parentItem\":\"PRNT2345\",\"deleted\":true,\"tags\":[]}}"
+    #|  let candidate = "[{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":1}}]"
+    #|  let defect = Ref(0)
+    #|  let keyword_reads = Ref(0)
+    #|  with_service((path, conn) => {
+    #|    match path {
+    #|      "/api/groups/7/items/tags?itemQ=Alpha&itemQMode=everything&itemType=attachment" => send_rows(conn, "1", candidate)
+    #|      "/api/groups/7/items" => send_rows(conn, "2", "[" + parent + "," + live + "]")
+    #|      "/api/groups/7/items?itemType=annotation" => send_rows(conn, "0", "[]")
+    #|      "/api/groups/7/items?q=Alpha&qmode=everything&itemType=attachment" => send_rows(conn, "2", "[" + live + "," + trash + "]")
+    #|      "/api/groups/7/items?q=Alpha&qmode=everything" => {
+    #|        keyword_reads.val += 1
+    #|        let (count, row) = match defect.val {
+    #|          0 => ("4", trash)
+    #|          1 => ("3", trash.replace(old="\"id\":7", new="\"id\":8"))
+    #|          2 => ("3", trash.replace(old="\"version\":2", new="\"version\":10"))
+    #|          3 => ("3", trash.replace(old="\"version\":2", new="\"version\":3"))
+    #|          4 => ("4", trash + "," + trash.replace(old="\"version\":2", new="\"version\":3"))
+    #|          5 => ("2", trash.replace(old="DEAD2345", new="LIVE2345"))
+    #|          6 => ("3", trash.replace(old="\"deleted\":true,", new=""))
+    #|          7 => ("3", trash.replace(old="\"parentItem\":\"PRNT2345\",", new=""))
+    #|          _ => ("3", trash.replace(old="\"deleted\":true", new="\"deleted\":\"true\""))
+    #|        }
+    #|        let rows = if defect.val == 5 { parent + "," + row } else { parent + "," + live + "," + row }
+    #|        send_rows(conn, count, "[" + rows + "]")
+    #|      }
+    #|      _ => fail("unexpected path: " + path)
+    #|    }
+    #|  }, client => {
+    #|    let items = client.group_library(@sdk.GroupId::parse("7")).items()
+    #|    for i in 0..<9 {
+    #|      defect.val = i
+    #|      let result = Ok(items.tags(item_query="Alpha", item_query_mode="everything", item_type="attachment")) catch { e => Err(e) }
+    #|      assert_true(result is Err(@sdk.ClientError({reason:InvalidResponse, http_status:Some(200), ..})), msg="defect \{i}")
+    #|      assert_eq(keyword_reads.val, i + 1)
+    #|    }
+    #|  })
+    #|}
+  sdk_case(body)
+}

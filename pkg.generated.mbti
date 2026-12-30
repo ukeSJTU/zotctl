@@ -647,6 +647,7 @@ pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePrevie
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
+pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 
 type KeyedItemOperation
 pub fn KeyedItemOperation::report(Self) -> KeyedItemReport
@@ -692,6 +693,7 @@ pub async fn Library::group_info(Self) -> Group
 pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes
 pub async fn Library::reading_resources(Self) -> ReadingResources
+pub fn Library::tags(Self) -> Tags
 
 pub enum LibraryEntry {
   Personal
@@ -910,6 +912,19 @@ pub struct ServerInfo {
   zotero_schema_version : Int32
   server_id : ServerId
 }
+
+pub struct Tag {
+  tag : String
+  tag_type : Int64
+  num_items : Int64
+  server_id : ServerId
+  version : LibraryVersion
+  raw : @json.Json
+}
+
+type Tags
+pub async fn Tags::get(Self, String) -> Tag
+pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 
 pub struct UnconfirmedAnnotationWrite {
   server_id : ServerId

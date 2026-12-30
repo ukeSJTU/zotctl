@@ -1,0 +1,576 @@
+---
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+---
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_tag_deps(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = target + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_tag_deps(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn tag_release(root : String, base : String) -> String {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/reading"] {
+    @fs.mkdir(root + dir, recursive=true)
+  }
+  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+    for name in @fs.readdir(".." + dir) {
+      if name
+        is ("moon.pkg"
+        | "moon.mod"
+        | "stage.c"
+        | "note_file.c"
+        | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let source = @fs.read_text(".." + path).replace(
+          old="http://localhost:23119/api/",
+          new=base,
+        )
+        assert_false(source.contains(":23119/"))
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(
+    root + "/cmd/zotctl/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_tag_deps("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+async fn tag_process(
+  executable : String,
+  home : String,
+  args : Array[String],
+) -> @process.ProcessResult {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "FIXTURE_LOAD": "A",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let result = @process.Cmd(
+    executable,
+    ["tag", ..args],
+    cwd=home,
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdin=Empty, stdout=Collect, stderr=Collect)
+  let markers = @fs.readdir(home)
+  assert_false(markers.contains("reads"))
+  for marker in ["writes", "clears"] {
+    assert_false(markers.contains(marker))
+  }
+  result
+}
+
+///|
+async fn with_tag_process(
+  respond : async (String, @http.ServerConnection) -> Unit,
+  exercise : async (String, String, Array[String]) -> Unit,
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-tag-home-")
+  defer @fs.remove(home, recursive=true)
+  let root = @fs.tmpdir(prefix="zotctl-tag-release-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let executable = tag_release(root, "http://\{server.local_addr()}/api/")
+  let paths = []
+  @async.with_timeout(10000, () => {
+    @async.with_task_group(tasks => {
+      tasks.spawn_bg(no_wait=true, () => {
+        server.run_forever((req, conn) => {
+          paths.push(req.path)
+          assert_true(req.meth is Get)
+          assert_eq(conn.read_all(), b"")
+          for
+            key in [
+              "Authorization", "Cookie", "Zotero-API-Key", "Zotero-Write-Token",
+            ] {
+            assert_eq(req.headers.get(key), None)
+          }
+          if req.path == "/api/" {
+            conn.send_response(200, "Fixture", extra_headers={
+              "X-Zotero-Version": "10.0.11",
+              "Zotero-API-Version": "3",
+              "Zotero-Schema-Version": "44",
+              "Zotero-Server-ID": "tag-fixture",
+            })
+          } else {
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some("tag-fixture"))
+            respond(req.path, conn)
+          }
+          conn.end_response()
+        })
+      })
+      exercise(executable, home, paths)
+    })
+  })
+}
+
+///|
+async fn tag_rows(
+  conn : @http.ServerConnection,
+  total : String,
+  rows : String,
+) -> Unit {
+  conn.send_response(200, "Fixture", extra_headers={
+    "Zotero-Server-ID": "tag-fixture",
+    "Last-Modified-Version": "9",
+    "Total-Results": total,
+  })
+  conn.text.write(rows)
+}
+
+///|
+async test "Release tag get returns one literal group tag object without links or credentials" {
+  with_tag_process(
+    (path, conn) => {
+      assert_eq(path, "/api/groups/7/tags/C%2B%2B%20%E4%B8%AD%E6%96%87%7C%7C")
+      tag_rows(
+        conn, "1", "[{\"tag\":\"C++ 中文||\",\"meta\":{\"type\":0,\"numItems\":12},\"links\":{\"self\":{\"href\":\"http://127.0.0.1:1/never-fetch\"}}}]",
+      )
+    },
+    (exe, home, paths) => {
+      let result = tag_process(exe, home, [
+        "get", "C++ 中文||", "--library", "group:7", "--json",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": {
+            "tag": "C++ 中文||",
+            "meta": { "type": Number(0, ..), "numItems": Number(12, ..), .. },
+            ..
+          },
+          "meta": {
+            "library": "group:7",
+            "server_id": "tag-fixture",
+            "schema_version": Number(1, ..),
+            ..
+          },
+          ..
+        },
+        msg=result.stdout_text(),
+      )
+      assert_false(result.stdout_text().contains("never-fetch"))
+      assert_eq(paths.length(), 2)
+    },
+  )
+}
+
+///|
+async test "Release tag list excludes a live attachment's recycled annotation unless explicitly asked" {
+  with_tag_process(
+    (path, conn) => {
+      match path {
+        "/api/users/0/tags" =>
+          tag_rows(
+            conn,
+            "2",
+            "[{\"tag\":\"Recycled\",\"meta\":{\"type\":0,\"numItems\":41}}," +
+            "{\"tag\":\"Live\",\"meta\":{\"type\":0,\"numItems\":3}}]",
+          )
+        "/api/users/0/items" =>
+          tag_rows(
+            conn,
+            "1",
+            "[{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"user\",\"id\":47}," +
+            "\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"Live\"}],\"title\":\"no-body-output\"}}]",
+          )
+        "/api/users/0/items?itemType=annotation" => tag_rows(conn, "0", "[]")
+        _ => fail("unexpected path: " + path)
+      }
+    },
+    (exe, home, paths) => {
+      let result = tag_process(exe, home, ["list", "--json", "--limit", "1"])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": Array([{ "tag": "Live", .. }]),
+          "meta": {
+            "library": "personal",
+            "total": Number(1, ..),
+            "next_start": Null,
+            ..
+          },
+          ..
+        },
+      )
+      assert_false(result.stdout_text().contains("no-body-output"))
+      let full = tag_process(exe, home, [
+        "list", "--include-trashed", "--all", "--json",
+      ])
+      assert_eq(full.exit_code, 0, msg=full.stderr_text())
+      assert_eq(full.stderr_text(), "")
+      assert_true(
+        @json.parse(full.stdout_text())
+        is {
+          "data": Array(
+            [
+              { "tag": "Live", .. },
+              {
+                "tag": "Recycled",
+                "meta": { "numItems": Number(41, ..), .. },
+                ..
+              },
+            ],
+          ),
+          "meta": {
+            "total": Number(2, ..),
+            "limit": Null,
+            "next_start": Null,
+            ..
+          },
+          ..
+        },
+      )
+      let second = tag_process(exe, home, [
+        "list", "--include-trashed", "--start", "1", "--limit", "1", "--json",
+      ])
+      assert_eq(second.exit_code, 0, msg=second.stderr_text())
+      assert_true(
+        @json.parse(second.stdout_text())
+        is {
+          "data": Array([{ "tag": "Recycled", .. }]),
+          "meta": {
+            "start": Number(1, ..),
+            "total": Number(2, ..),
+            "next_start": Null,
+            ..
+          },
+          ..
+        },
+      )
+      assert_eq(paths, [
+        "/api/", "/api/users/0/tags", "/api/users/0/items", "/api/users/0/items?itemType=annotation",
+        "/api/", "/api/users/0/tags", "/api/", "/api/users/0/tags",
+      ])
+    },
+  )
+}
+
+///|
+async test "Release tags report unprovable embedded-image membership and permit a full directory read" {
+  with_tag_process(
+    (path, conn) => {
+      match path {
+        "/api/groups/7/tags" =>
+          tag_rows(
+            conn,
+            "2",
+            "[{\"tag\":\"ImageOnly\",\"meta\":{\"type\":0,\"numItems\":1}}," +
+            "{\"tag\":\"Confirmed\",\"meta\":{\"type\":1,\"numItems\":2}}]",
+          )
+        "/api/groups/7/items" =>
+          tag_rows(
+            conn,
+            "2",
+            "[{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"group\",\"id\":7}," +
+            "\"data\":{\"itemType\":\"attachment\",\"linkMode\":\"embedded_image\"}}," +
+            "{\"key\":\"BKKK2345\",\"version\":2,\"library\":{\"type\":\"group\",\"id\":7}," +
+            "\"data\":{\"itemType\":\"book\",\"tags\":[{\"tag\":\"Confirmed\",\"type\":1}]}}]",
+          )
+        "/api/groups/7/items?itemType=annotation" => tag_rows(conn, "0", "[]")
+        _ => fail("unexpected path: " + path)
+      }
+    },
+    (exe, home, _) => {
+      let limited = tag_process(exe, home, [
+        "list", "--library", "group:7", "--json",
+      ])
+      assert_eq(limited.exit_code, 1)
+      assert_eq(limited.stdout_text(), "")
+      assert_true(limited.stderr_text().contains("TAG_MEMBERSHIP_UNAVAILABLE"))
+      assert_true(limited.stderr_text().contains("--include-trashed"))
+      let confirmed = tag_process(exe, home, [
+        "list", "--library", "group:7", "--query", "Confirmed",
+      ])
+      assert_eq(confirmed.exit_code, 0, msg=confirmed.stderr_text())
+      assert_true(confirmed.stdout_text().contains("Confirmed"))
+      let full = tag_process(exe, home, [
+        "list", "--library", "group:7", "--include-trashed",
+      ])
+      assert_eq(full.exit_code, 0, msg=full.stderr_text())
+      assert_true(full.stdout_text().contains("ImageOnly"))
+    },
+  )
+}
+
+///|
+async test "Release item and top modes send independent tag and item conditions on each library" {
+  with_tag_process(
+    (path, conn) => {
+      let (kind, id, base) = if path.has_prefix("/api/users/0/") {
+        ("user", "47", "/api/users/0/")
+      } else {
+        ("group", "7", "/api/groups/7/")
+      }
+      let item = "[{\"key\":\"ATTA2345\",\"version\":2,\"library\":{\"type\":\"" +
+        kind +
+        "\",\"id\":" +
+        id +
+        "},\"data\":{\"itemType\":\"attachment\",\"tags\":[{\"tag\":\"Name\"},{\"tag\":\"-leading\"},{\"tag\":\"C++\"}],\"title\":\"title DO_NOT_PRINT\"}}]"
+      let relative = path.strip_prefix(base).unwrap()
+      let route = if relative.has_prefix("items/top") {
+        "items/top"
+      } else {
+        "items"
+      }
+      match relative {
+        p if p ==
+          route +
+          "/tags?itemQ=title&itemQMode=titleCreatorYear&itemTag=%5C-leading&itemTag=C%2B%2B&itemType=attachment&itemKey=ATTA2345&q=Na&qmode=startsWith" =>
+          tag_rows(
+            conn,
+            "2",
+            "[{\"tag\":\"Name\",\"meta\":{\"type\":0,\"numItems\":5}}," +
+            "{\"tag\":\"NameChild\",\"meta\":{\"type\":0,\"numItems\":1}}]",
+          )
+        p if p ==
+          route +
+          "?q=title&qmode=titleCreatorYear&tag=%5C-leading&tag=C%2B%2B&itemType=attachment&itemKey=ATTA2345" =>
+          tag_rows(conn, "1", item)
+        p if p == route + "?q=title&qmode=titleCreatorYear" =>
+          tag_rows(conn, "1", item)
+        "items" => tag_rows(conn, "1", item)
+        "items?itemType=annotation" => tag_rows(conn, "0", "[]")
+        _ => fail("unexpected path: " + path)
+      }
+    },
+    (exe, home, paths) => {
+      for
+        (mode, library) in [
+          ("--items", "personal"),
+          ("--top", "personal"),
+          ("--items", "group:7"),
+          ("--top", "group:7"),
+        ] {
+        let listed = tag_process(exe, home, [
+          "list", mode, "--library", library, "--json", "--all", "--query", "Na",
+          "--starts-with", "--item-query", "title", "--item-query-mode", "titleCreatorYear",
+          "--item-tag", "-leading", "--item-tag", "C++", "--item-type", "attachment",
+          "--item-key", "ATTA2345",
+        ])
+        assert_eq(listed.exit_code, 0, msg=listed.stderr_text())
+        assert_eq(listed.stderr_text(), "")
+        assert_true(
+          @json.parse(listed.stdout_text())
+          is {
+            "data": Array(
+              [{ "tag": "Name", "meta": { "numItems": Number(5, ..), .. }, .. }],
+            ),
+            "meta": { "library": String(actual), "total": Number(1, ..), .. },
+            ..
+          } &&
+          actual == library,
+        )
+        assert_false(listed.stdout_text().contains("DO_NOT_PRINT"))
+      }
+      for base in ["/api/users/0/", "/api/groups/7/"] {
+        for route in ["items", "items/top"] {
+          assert_eq(
+            paths
+            .iter()
+            .filter(path => {
+              path == base + route + "?q=title&qmode=titleCreatorYear"
+            })
+            .count(),
+            1,
+          )
+        }
+      }
+    },
+  )
+}
+
+///|
+async test "Release detail failures keep stdout empty and group 404 ambiguous" {
+  with_tag_process(
+    (path, conn) => {
+      match path {
+        "/api/groups/7/tags/Zero" =>
+          tag_rows(
+            conn, "1", "[{\"tag\":\"Zero\",\"meta\":{\"type\":0,\"numItems\":0}}]",
+          )
+        "/api/groups/7/tags/Missing" =>
+          conn.send_response(404, "Fixture", extra_headers={
+            "Zotero-Server-ID": "tag-fixture",
+          })
+        "/api/groups/7/tags/ServerError" =>
+          conn.send_response(500, "Fixture", extra_headers={
+            "Zotero-Server-ID": "tag-fixture",
+          })
+        _ => fail("unexpected path: " + path)
+      }
+    },
+    (exe, home, _) => {
+      for
+        (name, code, status) in [
+          ("Zero", "TAG_NOT_FOUND", 200),
+          ("Missing", "TAG_RESOURCE_NOT_FOUND", 404),
+          ("ServerError", "HTTP_ERROR", 500),
+        ] {
+        let result = tag_process(exe, home, [
+          "get", name, "--library", "group:7", "--json",
+        ])
+        assert_eq(result.exit_code, 1)
+        assert_eq(result.stdout_text(), "")
+        assert_true(
+          @json.parse(result.stderr_text())
+          is {
+            "error": {
+              "code": String(actual),
+              "http_status": Number(http, ..),
+              ..
+            },
+            ..
+          } &&
+          actual == code &&
+          http == status.to_double(),
+          msg=result.stderr_text(),
+        )
+        if name == "Missing" {
+          assert_true(result.stderr_text().contains("Group library or tag"))
+        }
+      }
+      let text = tag_process(exe, home, [
+        "get", "ServerError", "--library", "group:7",
+      ])
+      assert_eq(text.exit_code, 1)
+      assert_eq(text.stdout_text(), "")
+      assert_true(
+        text.stderr_text().contains("HTTP 500"),
+        msg=text.stderr_text(),
+      )
+    },
+  )
+}
+
+///|
+async test "Release tag help and invalid option combinations never contact the service" {
+  with_tag_process((path, _) => fail("unexpected path: " + path), (
+    exe,
+    home,
+    paths,
+  ) => {
+    let help = tag_process(exe, home, ["list", "--help"])
+    assert_eq(help.exit_code, 0)
+    assert_eq(help.stderr_text(), "")
+    for field in ["--items", "--top", "--item-query", "--include-trashed"] {
+      assert_true(help.stdout_text().contains(field))
+    }
+    for
+      boundary in [
+        "Zotero quick-search results", "not a per-item text match", "children of matching parents",
+        "--top excludes children",
+      ] {
+      assert_true(help.stdout_text().contains(boundary), msg=boundary)
+    }
+    for
+      args in [
+        ["list", "--items", "--top"],
+        ["list", "--top", "--include-trashed"],
+        ["list", "--items", "--include-trashed"],
+        ["list", "--items", "--item-query-mode", "everything"],
+        ["list", "--starts-with"],
+        ["list", "--all", "--start", "0"],
+      ] {
+      let result = tag_process(exe, home, [..args, "--json"])
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_true(
+        result.stderr_text().contains("Usage: zotctl tag list"),
+        msg=result.stderr_text(),
+      )
+      assert_false(result.stderr_text().has_prefix("{"))
+    }
+    for
+      args in [
+        ["list", "--item-query", "TEXT"],
+        ["list", "--top", "--item-tag", "not||representable"],
+        ["list", "--top", "--item-key", "bad"],
+        ["list", "--start", "-1"],
+        ["list", "--limit", "0"],
+        ["get", "  "],
+        ["get", ".."],
+      ] {
+      let result = tag_process(exe, home, [..args, "--json"])
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "code": "INVALID_INPUT", .. }, .. },
+      )
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "Release tag text quotes names and neutralizes terminal controls without printing links" {
+  with_tag_process(
+    (path, conn) => {
+      assert_eq(path, "/api/users/0/tags")
+      tag_rows(
+        conn,
+        "1",
+        "[{\"tag\":\"Visible\\u001b[31m\\nNext\\u202e\",\"meta\":{\"type\":1,\"numItems\":3}," +
+        "\"links\":{\"alternate\":{\"href\":\"https://example.invalid/NEVER_PRINT\"}}}]",
+      )
+    },
+    (exe, home, _) => {
+      let result = tag_process(exe, home, ["list", "--include-trashed"])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      let output = result.stdout_text()
+      assert_true(
+        output.to_lower().contains("visible\\u001b[31m\\nnext\\u202e"),
+        msg=output,
+      )
+      assert_false(output.contains("\u{1b}"))
+      assert_false(output.contains("\u{202e}"))
+      assert_false(output.contains("NEVER_PRINT"))
+    },
+  )
+}
