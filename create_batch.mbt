@@ -9,7 +9,13 @@ struct CreateBatchOperation {
   items : Items
   drafts : Array[NewItem]
   token : String
+  import_snapshot : ImportSnapshot?
+  import_indices : Array[Int32]?
   mut result : Array[CreateOutcome]?
+  mut receipt_version : Int64?
+  mut receipt_user : Int64?
+  mut import_account_conflict : Bool
+  mut import_cooldown_filter : ((BigInt) -> Bool)?
   mut running : Bool
 }
 
@@ -44,7 +50,13 @@ fn prepare_create_batch(
     items,
     drafts: drafts.to_owned(),
     token: creation_token(),
+    import_snapshot: None,
+    import_indices: None,
     result: None,
+    receipt_version: None,
+    receipt_user: None,
+    import_account_conflict: false,
+    import_cooldown_filter: None,
     running: false,
   }
 }
@@ -69,6 +81,9 @@ pub fn CreateBatchOperation::outcomes(
         Unknown(u) =>
           Unknown({
             ..u,
+            index: self.import_indices
+            .map(indices => indices[u.index])
+            .unwrap_or(u.index),
             response_keys: u.response_keys.copy(),
             candidates: u.candidates.copy(),
           })
@@ -115,7 +130,6 @@ async fn CreateBatchOperation::submit_batch(
   history_secrets~ : Set[String] = Set([]),
 ) -> Unit {
   let library = self.items.library
-  let client = library.client
   guard !self.running && self.result is None else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
@@ -123,20 +137,46 @@ async fn CreateBatchOperation::submit_batch(
   defer {
     self.running = false
   }
+  let token = self.token
+  let importing = self.import_snapshot is Some(_)
   let allowed = value => {
-    is_not_batch_write_secret(value, grant, self.token, history_secrets)
+    is_not_batch_write_secret(value, grant, token, history_secrets) &&
+    (
+      !importing ||
+      (
+        grant.allows_import_identifier(value) &&
+        !value.contains(token) &&
+        !history_secrets.iter().any(secret => value.contains(secret))
+      )
+    )
   }
-  guard self.valid_identifiers(grant.server_id, allowed) else {
+  if importing {
+    self.import_cooldown_filter = Some(seconds => !allowed(seconds.to_string()))
+  }
+  let client = self.batch_client()
+  guard self.valid_identifiers(grant.server_id, allowed) &&
+    !(self.import_snapshot is Some(snapshot) &&
+    (
+      (snapshot.user_id is Some(user) && !allowed(user.to_string())) ||
+      !snapshot.versions.keys().all(allowed)
+    )) else {
     raise diagnostic(InputError, operation=CREATE_BATCH)
   }
-  guard client.service == grant.service else {
+  guard client.service == grant.service &&
+    !(self.import_snapshot is Some(snapshot) &&
+    snapshot.server_id.0 != grant.server_id.0) else {
     raise diagnostic(InstanceChanged, operation=CREATE_BATCH)
   }
   guard !grant.used.val else {
     raise diagnostic(AuthRequired, operation=CREATE_BATCH)
   }
+  let route = library
+    .target_id()
+    .collection_api_path(
+      self.import_snapshot.bind(snapshot => snapshot.user_id),
+    )
   let request : Request = {
-    url: client.item_write_url(library.target_id()),
+    url: "http://\{client.service}/api/\{route}/items",
     operation: CREATE_BATCH,
     require_instance_on_success: false,
     headers: {
@@ -146,6 +186,9 @@ async fn CreateBatchOperation::submit_batch(
       "Zotero-API-Key": grant.key,
       "Zotero-Write-Token": self.token,
     },
+  }
+  if self.import_snapshot is Some(snapshot) {
+    request.headers["If-Unmodified-Since-Version"] = snapshot.version.0.to_string()
   }
   let before = async fn() {
     wait_for_submission(grant.server_id)
@@ -205,6 +248,15 @@ async fn CreateBatchOperation::submit_batch(
 }
 
 ///|
+fn CreateBatchOperation::batch_client(self : CreateBatchOperation) -> Client {
+  let client = self.items.library.client
+  match self.import_cooldown_filter {
+    Some(hide) => client.with_cooldown_privacy(hide)
+    None => client
+  }
+}
+
+///|
 priv struct CreateBatchPlan {
   parents : Map[String, ObjectVersion]
   rows : Array[Json]
@@ -217,7 +269,7 @@ async fn CreateBatchOperation::preflight(
   grant : Authorization,
   initial_collections : Ref[Map[String, (Int64, Int64)]?],
 ) -> CreateBatchPlan? {
-  let client = self.items.library.client
+  let client = self.batch_client()
   let info = client.server_info()
   guard info.server_id.0 == grant.server_id.0 else {
     raise diagnostic(InstanceChanged, operation=CREATE_BATCH)
@@ -237,6 +289,9 @@ async fn CreateBatchOperation::preflight(
     Some(observed.schema_at(info))
   } else {
     None
+  }
+  if self.import_snapshot is Some(snapshot) {
+    snapshot.check_import_snapshot(items, schema)
   }
   let rows = self.drafts.map(draft => {
     let data = draft.to_json()
@@ -262,7 +317,12 @@ async fn CreateBatchOperation::preflight(
       }
     }
   }
-  let library_id = if schema is Some(_) {
+  let library_id = if self.import_snapshot is Some(snapshot) {
+    if waited {
+      return None
+    }
+    snapshot.user_id
+  } else if schema is Some(_) {
     let collections = items.create_collections(
       info.server_id,
       rows,

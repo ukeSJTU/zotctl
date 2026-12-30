@@ -27,6 +27,7 @@ fn bibliography_draft(
   fields : Map[String, Json],
   names : Map[String, String],
   roles : Set[String],
+  allow_incomplete~ : Bool = false,
 ) -> NewItem raise ClientError {
   let invalid = diagnostic(InputError, operation="new_bibliography.fields")
   let data : Map[String, Json] = { "itemType": Json::string(item_type) }
@@ -59,10 +60,24 @@ fn bibliography_draft(
     guard value is String(text) && !data.contains(canonical) else {
       raise diagnostic(InputError, operation="new_bibliography." + canonical)
     }
-    data[canonical] = Json::string(bibliography_text(text, canonical))
+    let allows_blank = names.get("title") == Some(canonical) ||
+      names.get("DOI") == Some(canonical)
+    data[canonical] = if allow_incomplete &&
+      allows_blank &&
+      text.trim().is_empty() {
+      Json::string(text)
+    } else {
+      Json::string(bibliography_text(text, canonical))
+    }
     has_content = true
   }
-  guard has_content else { raise invalid }
+  guard has_content || allow_incomplete else { raise invalid }
+  if allow_incomplete &&
+    names.get("DOI") is Some(field) &&
+    data.get(field) is Some(String(value)) &&
+    value.trim().is_empty() {
+    data.remove(field)
+  }
   { content: BibliographyDraft(Json::object(data).stringify()), parent: None, }
 }
 
@@ -223,6 +238,23 @@ fn bibliography_creators(
     }
     Json::object(result)
   })
+}
+
+///|
+/// Trim the whitespace Zotero removes from both ends before storing text.
+///
+/// ```mbt check
+/// test {
+///   assert_eq(@zotctl.import_trim_text("\u{00A0}Reading").to_owned(), "Reading")
+/// }
+/// ```
+pub fn import_trim_text(text : String) -> StringView {
+  zotero_trim(text)
+}
+
+///|
+fn zotero_trim(text : String) -> StringView {
+  text.trim(chars=TAG_DELETE_TRIM)
 }
 
 ///|

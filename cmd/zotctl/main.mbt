@@ -90,6 +90,7 @@ fn command() -> @clap.Command {
   )
   .subcommand(search_command())
   .subcommand(export_command())
+  .subcommand(import_command())
   .subcommand(
     local_options(
       @clap.Command::new("status").about(
@@ -381,6 +382,16 @@ async fn main {
   let matches = cli.try_get_matches_from(args) catch {
     e => {
       if e.use_stderr() {
+        if parsing_import(args) {
+          let json = args
+            .iter()
+            .take_while(arg => arg != "--")
+            .any(arg => arg == "--json")
+          return report(
+            json, "INVALID_INPUT", "Invalid import options; see zotctl import --help",
+            2,
+          )
+        }
         if parsing_item_action(args, "update") {
           @stdio.stderr.text.write(
             "Usage: zotctl item update [OPTIONS] [KEY]...; see zotctl item update --help\n",
@@ -595,6 +606,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     }
     Some(("search", options)) => run_search(options)
     Some(("export", options)) => run_export(options)
+    Some(("import", options)) => run_import_command(options)
     Some(("item", item)) => {
       let (action, options) = item.subcommand().unwrap()
       if action == "create" {

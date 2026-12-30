@@ -9,6 +9,11 @@ async fn CreateBatchOperation::reconcile_batch(
   prior_created : Set[String],
   allowed : (String) -> Bool,
 ) -> Unit {
+  if self.import_snapshot is Some(snapshot) {
+    return self.reconcile_import_batch(
+      snapshot, results, plan, prior_created, allowed,
+    )
+  }
   let client = self.items.library.client
   let id = client.server_info().server_id
   guard id.0 == grant.server_id.0 else { return }
@@ -75,5 +80,71 @@ async fn CreateBatchOperation::reconcile_batch(
       break
     }
     continue next, Some(current)
+  }
+}
+
+///|
+async fn CreateBatchOperation::reconcile_import_batch(
+  self : CreateBatchOperation,
+  snapshot : ImportSnapshot,
+  results : Array[CreateOutcome],
+  plan : CreateBatchPlan,
+  prior_created : Set[String],
+  allowed : (String) -> Bool,
+) -> Unit {
+  let user = self.import_user_id()
+  guard !self.import_account_conflict &&
+    !(snapshot.library is Personal && user is None) else {
+    return
+  }
+  let client = self.batch_client()
+  let info = client.discover_server(strict_instance=true)
+  guard info.server_id.0 == snapshot.server_id.0 &&
+    snapshot.schema is Some(previous) &&
+    info.zotero_schema_version == previous.zotero_schema_version else {
+    return
+  }
+  let library = { ..self.items.library, client, }
+  let observed = library.items().scan_import_rechecked(user, Some(previous))
+  let created = prior_created.copy()
+  for outcome in results {
+    if outcome is Created(key, _) {
+      created.insert(key.0)
+    }
+  }
+  for index, outcome in results {
+    guard outcome is Unknown(evidence) &&
+      !(evidence.failure.reason is InstanceChanged) else {
+      continue
+    }
+    let candidates = []
+    for row in observed.entries {
+      let item = row.item
+      let key = item.key.0
+      guard allowed(key) &&
+        !created.contains(key) &&
+        !snapshot.versions.contains(key) else {
+        continue
+      }
+      let candidate = if row.recycled &&
+        item.raw is Object(raw) &&
+        raw.get("data") is Some(Object(data)) {
+        let raw = raw.copy()
+        let data = data.copy()
+        data.remove("deleted")
+        raw["data"] = Json::object(data)
+        { ..item, raw: Json::object(raw), }
+      } else {
+        item
+      }
+      if self.drafts[index].matches_create_candidate(
+          candidate,
+          plan.rows[index],
+        ) {
+        candidates.push(item.key)
+      }
+    }
+    candidates.sort_by_key(key => key.0)
+    results[index] = Unknown({ ..evidence, candidates, checked_complete: true, })
   }
 }

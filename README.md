@@ -10,7 +10,8 @@ discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
 library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
 and `search` to read items, [`tag list` and `tag get`](#browse-tags) to read
-tags, or `export` to produce BibTeX.
+tags, `export` to produce BibTeX, or [`import`](#import-zotero-json) to plan
+and safely create bibliographies from editable Zotero JSON.
 Only `auth` and actual writes access the system credential store.
 
 ## Try the demo
@@ -83,8 +84,8 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
-`note list/get`, `annotation list/get`, and `check` accept a group target. Without `--dry-run`, `note create`,
-`note update`, `note append`, `item create`, and `item update` can write to the effective library without
+`note list/get`, `annotation list/get`, `import`, and `check` accept a group target. Without `--dry-run`, `note create`,
+`note update`, `note append`, `item create`, `item update`, and `import` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
 CLI safety notes for [creating](#preview-a-note-from-the-terminal),
@@ -174,6 +175,73 @@ configuration file.
 For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
 [independent group child-note preview example](examples/groups/groups_test.mbt).
+
+## Import Zotero JSON
+
+```sh
+zotctl import --file books.json --library group:7 --collection 'name:Reading' \
+  --tag 'C++' --tag '||' --dry-run --json
+zotctl import --file books.json --library group:7 --on-existing skip
+zotctl import --stdin --format zotero --non-interactive < books.json
+```
+
+Supply one editable Zotero bibliographic object or a JSON array in UTF-8.
+Zotctl reads through EOF and rejects malformed documents and duplicate JSON
+keys. Use `--format zotero` when it cannot infer the format; wrapped API
+responses, CSL JSON, DOI lists, notes, and attachments are not import formats.
+Source `key` and `version` are never used as target identity. This command
+does not resolve DOIs or fetch URLs. A selected collection and manual tags
+are added only to new items; literal tags must not contain controls or
+require trimming. An existing tag keeps its type when its trimmed name matches.
+If Unicode normalization could make an appended tag replace an automatic tag,
+the row needs review instead of being written. Input collection keys must exist
+in the selected library.
+
+The preview reports one decision per input row, including the target, the
+proposed data for creates, and zero-based duplicate and candidate positions.
+Zotctl checks the whole selected library, including other collections and
+its trash, not just the destination collection. One active exact DOI match
+is skipped without modification. Recycled or multiple exact matches and
+possible metadata matches are for review: nothing is restored or overwritten.
+Repeated DOIs in one input refer to the first eligible row, including when
+that first row needs review. Zotero normalizes stored Unicode. When the DOI
+would be written with non-ASCII characters, the importer asks for review
+rather than create an item it cannot reliably recognize on a rerun. An exact
+stored match still skips; ASCII percent-encoded DOI URLs are kept as written.
+Preview and plans without writes do not read
+credentials. `--stdin` never opens an authorization prompt.
+
+Each write batch contains at most 50 creates and uses the checked library
+version as a precondition. Zotctl checks again before authorizing and before
+dispatching; a new invocation builds a fresh plan. Zotero checks the condition
+at the start of a batch, not atomically with every save, so another writer
+can still race within the batch. A new empty personal library may expose no
+account ID; its first write can only be bound to the instance and the local
+personal route. After observing a positive ID, the importer uses that numeric
+account route. A response loss leaves `unknown` evidence for inspection.
+Without an observed personal account or a trusted receipt identifying it, Zotctl
+leaves the result unchecked. Read-back candidates are not proof that this write
+created them. Do not
+blindly replay. Later batches can be left `not_dispatched` while earlier
+confirmed results remain in the report.
+
+Reports are written to stdout; `--json` emits `data` in input order plus
+`meta.dry_run` and the number actually written. Preview creates do not count
+as writes. Complete imports and successful skips exit 0; an incomplete
+report (including failed, review, or unknown rows) exits 5. Missing
+permission without a dispatch exits 3; initial usage, service, and target
+errors use the normal CLI error codes.
+
+For the independent SDK, see the [offline example](examples/import/main.mbt):
+
+```sh
+(cd examples/import && moon run --target native --release --deny-warn .)
+```
+
+It runs a synthetic loopback service, parses a snapshot with `ImportInput`,
+plans with `plan_import`, submits via a per-batch authorization callback, and
+reads the result back independently. Keep the single-use `ImportOperation`
+to inspect its `report()` after cancellation.
 
 ## Create a bibliographic item
 

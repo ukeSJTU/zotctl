@@ -33,14 +33,14 @@ async fn copy_collection_deps(source : String, target : String) -> Unit {
 async fn collection_release(root : String, base : String) -> String {
   for
     dir in [
-      "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates",
+      "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates", "/import",
     ] {
     @fs.mkdir(root + dir, recursive=true)
   }
   for
     dir in [
       "", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading",
-      "/duplicates",
+      "/duplicates", "/import",
     ] {
     for name in @fs.readdir(".." + dir) {
       if name

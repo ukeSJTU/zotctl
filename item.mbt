@@ -187,10 +187,11 @@ pub async fn Items::get_if_modified(
 async fn Client::bound_headers(
   client : Client,
   strict_instance~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> (ServerId, Map[@http.CaseInsensitiveString, String]) {
   let id = match client.instance {
     Some(id) => id
-    None => client.discover_server(strict_instance~).server_id
+    None => client.discover_server(strict_instance~, hide_delay?).server_id
   }
   guard !strict_instance || valid_record_instance(id.0) else {
     raise diagnostic(InvalidResponse, operation="server_info")

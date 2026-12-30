@@ -62,6 +62,15 @@ fn CreateBatchOperation::decode_batch(
     has_valid_batch_indices(same, count) else {
     return results
   }
+  let version = collection_version(reply, CREATE_BATCH) catch {
+    _ => return results
+  }
+  if self.import_snapshot is Some(snapshot) &&
+    (version < snapshot.version.0 || version > MAX_IMPORT_INTEGER) {
+    return results
+  }
+  self.receipt_version = Some(version)
+  let mut users = NoPersonalUser
   let require_positive_version = self.drafts
     .iter()
     .any(NewItem::is_bibliography)
@@ -82,12 +91,45 @@ fn CreateBatchOperation::decode_batch(
       !shared.contains(key) &&
       allowed(key) {
       let item = decode_item(obj, id, library~) catch { _ => continue }
+      if self.import_snapshot is Some(snapshot) &&
+        (
+          snapshot.versions.contains(key) ||
+          item.version.0 <= snapshot.version.0 ||
+          item.version.0 > version
+        ) {
+        continue
+      }
       if item.key.0 == key &&
         (!require_positive_version || item.version.0 > 0L) &&
         item.matches_create_source(plan.library_id) &&
         draft.matches_creation_receipt(item, plan.rows[index]) {
+        users = users.observe(item)
         results[index] = Created(item.key, item.version)
       }
+    }
+  }
+  if self.import_snapshot is Some(_) {
+    self.receipt_user = users.selection_user_id(CREATE_BATCH) catch {
+      _ => {
+        // A mixed-account receipt cannot prove any of its successes belong here.
+        self.import_account_conflict = true
+        for index, result in results {
+          if result is Created(key, _) {
+            results[index] = match
+              self.unconfirmed(id, plan.parents, invalid)[index] {
+              Unknown(u) => Unknown({ ..u, response_keys: [key], })
+              other => other
+            }
+          }
+        }
+        None
+      }
+    }
+    if self.receipt_user is Some(user) &&
+      (user > MAX_IMPORT_INTEGER || !allowed(user.to_string())) {
+      self.receipt_user = None
+      self.import_account_conflict = true
+      return self.unconfirmed(id, plan.parents, invalid)
     }
   }
   results

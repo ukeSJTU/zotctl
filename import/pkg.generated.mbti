@@ -1,0 +1,107 @@
+// Generated file, DON'T EDIT IT
+package "ukeSJTU/zotctl/import"
+
+import {
+  "moonbitlang/core/json",
+  "ukeSJTU/zotctl",
+}
+
+// Values
+pub async fn plan_import(@zotctl.Library, ImportInput, tags? : ArrayView[String], collection? : @zotctl.CollectionSelector) -> ImportPlan
+
+// Errors
+pub suberror InputError {
+  InvalidZoteroJson
+  AmbiguousImportFormat
+  InvalidImportTag
+}
+
+pub suberror OperationError {
+  AlreadySubmitted
+  ReusedAuthorization
+}
+
+// Types and methods
+pub enum ImportAction {
+  Create
+  Existing
+  Duplicate(Int32)
+  Review
+  Failed
+}
+
+pub enum ImportCandidate {
+  ExactLibraryCandidate(@zotctl.ItemKey, Bool)
+  MetadataLibraryCandidate(@zotctl.ItemKey, Bool)
+  MetadataInputCandidate(Int32)
+}
+
+pub struct ImportEntry {
+  index : Int32
+  action : ImportAction
+  issue : ImportIssue?
+  key : @zotctl.ItemKey?
+  write : @json.Json?
+  candidates : Array[ImportCandidate]
+}
+
+type ImportInput
+pub fn ImportInput::parse_zotero(BytesView, explicit_format? : Bool) -> Self raise InputError
+pub fn ImportInput::rows(Self) -> Array[@json.Json]
+
+pub enum ImportIssue {
+  InvalidRow
+  UnavailableCollection
+  InvalidDoi
+  UnstableDoi
+  UncertainTagName
+  UnsupportedType
+  IncompleteMetadata
+  ExactMatches
+  MetadataMatches
+}
+
+type ImportOperation
+pub fn ImportOperation::allows_identifier(Self, String) -> Bool
+pub fn ImportOperation::report(Self) -> ImportReport
+pub async fn ImportOperation::submit(Self, async () -> @zotctl.Authorization?) -> ImportReport
+
+type ImportPlan
+pub fn ImportPlan::entries(Self) -> Array[ImportEntry]
+pub fn ImportPlan::operation(Self) -> ImportOperation
+pub fn ImportPlan::source_rows(Self) -> Array[@json.Json]
+pub fn ImportPlan::target(Self) -> (@zotctl.ServerId, @zotctl.LibraryId, Int64?, @zotctl.LibraryVersion)
+
+pub struct ImportReport {
+  entries : Array[ImportResult]
+  failure : @zotctl.Failure?
+  authorization_missing : Bool
+}
+
+pub struct ImportResult {
+  entry : ImportEntry
+  before_version : @zotctl.LibraryVersion?
+  personal_user_id : Int64?
+  write_result : ImportWriteOutcome?
+}
+
+pub struct ImportUnknown {
+  server_id : @zotctl.ServerId?
+  library : @zotctl.LibraryId?
+  index : Int32
+  failure : @zotctl.Failure
+  response_keys : Array[@zotctl.ItemKey]
+  candidates : Array[@zotctl.ItemKey]
+  checked_complete : Bool
+}
+
+pub enum ImportWriteOutcome {
+  Created(@zotctl.ItemKey?, @zotctl.ObjectVersion)
+  Failed(Int32)
+  Rejected(@zotctl.Failure)
+  Unknown(ImportUnknown)
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,307 @@
+---
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+---
+
+///|
+fn main {
+}
+
+///|
+async fn copy_dependencies(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = target + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_dependencies(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn import_executable(root : String, base : String) -> String {
+  let dirs = ["", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates", "/import"]
+  for dir in dirs {
+    if !dir.is_empty() { @fs.mkdir(root + dir, recursive=true) }
+    for name in @fs.readdir(".." + dir) {
+      if name is ("moon.pkg" | "moon.mod" | "stage.c" | "note_file.c" | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let source = @fs.read_text(".." + path).replace(old="http://localhost:23119/api/", new=base)
+        assert_false(source.contains(":23119/"))
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(root + "/cmd/zotctl/credentials.c", @fs.read_binary("credential_fixture.c"))
+  copy_dependencies("../.mooncakes", root + "/.mooncakes")
+  ignore(@process.Cmd("moon", ["build", "--target", "native", "--frozen", "--release", "--deny-warn"], cwd=root).run())
+  root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+fn import_command(executable : String, home : String, args : Array[String], saved~ : Bool = true) -> @process.Cmd {
+  let vars = {
+    "HOME": home, "USERPROFILE": home, "APPDATA": home, "XDG_CONFIG_HOME": home,
+    "FIXTURE_LOAD": if saved { "A" } else { "empty" }, "FIXTURE_TERMINALS": "both",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) { vars["SystemRoot"] = root }
+  @process.Cmd(executable, args, cwd=home, inherit_env=false, extra_env=vars, accepted_exit_code=_ => true)
+}
+
+///|
+async fn with_import_process(
+  run : async (String, String, Array[Json], Array[Json]) -> Unit,
+  deny_prompt~ : Bool = false,
+  unknown_write~ : Bool = false,
+  chinese_automatic_tag~ : Bool = false,
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-import-home-")
+  defer @fs.remove(home, recursive=true)
+  let root = @fs.tmpdir(prefix="zotctl-import-build-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let executable = import_executable(root, "http://\{server.local_addr()}/api/")
+  let personal = []
+  let group_rows = []
+  @async.with_timeout(15000, () => {
+    @async.with_task_group(tasks => {
+      tasks.spawn_bg(no_wait=true, () => {
+        server.run_forever((req, conn) => {
+          let headers : Map[@http.CaseInsensitiveString, String] = {
+            "X-Zotero-Version": "10.0.11", "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44", "Zotero-Server-ID": "A:1",
+          }
+          let mut doc = Json::empty_object()
+          let path = req.path
+          if deny_prompt && path == "/api/local/authorize" {
+            assert_true(req.meth is Post)
+            ignore(conn.read_all())
+            conn.send_response(403, "Synthetic denial", extra_headers=headers)
+            conn.write(b"{\"denied\":true,\"message\":\"Private response marker\"}")
+            conn.end_response()
+            return
+          }
+          if req.meth is Get {
+            assert_eq(req.headers.get("Zotero-API-Key"), None)
+          }
+          if path == "/api/schema" {
+            doc = { "version": 44, "itemTypes": [{
+              "itemType": "book", "fields": [{ "field": "title" }, { "field": "DOI" }], "creatorTypes": [],
+            }] }
+          } else if path != "/api/" {
+            let is_group = path.has_prefix("/api/groups/7/items")
+            assert_true(is_group || path.has_prefix("/api/users/0/items"))
+            let route = if is_group { "/api/groups/7/items" } else { "/api/users/0/items" }
+            let rows = if is_group { group_rows } else { personal }
+            if req.meth is Post {
+              assert_eq(path, route)
+              assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some(rows.length().to_string()))
+              assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+              assert_true(req.headers.get("Zotero-Write-Token") is Some(token) && token.length() >= 5 && token.length() <= 32)
+              guard @json.parse(conn.text.read_all()) is Array([Object(fields)]) else { fail("expected one create") }
+              assert_false(fields.contains("key") || fields.contains("version"))
+              if chinese_automatic_tag {
+                assert_true(fields.get("tags") is Some([{"tag": "组会", "type": 1, ..}, {"tag": "C++", ..}, {"tag": "||", ..}]))
+              } else {
+                assert_true(fields.get("tags") is Some([{ "tag": "C++", .. }, { "tag": "||", .. }]))
+              }
+              if unknown_write {
+                conn.send_response(412, "Synthetic unknown", extra_headers=headers)
+                conn.end_response()
+                return
+              }
+              let key = if is_group { "GRUP2345" } else { "PERS2345" }
+              let row : Json = {
+                "key": Json::string(key), "version": rows.length() + 1,
+                "library": if is_group { { "type": "group", "id": 7 } } else { { "type": "user", "id": 17 } },
+                "data": Json::object(fields),
+              }
+              rows.push(row)
+              doc = { "successful": { "0": row }, "success": { "0": Json::string(key) }, "unchanged": {}, "failed": {} }
+            } else if path.has_suffix("&format=versions") {
+              let table = Map([])
+              for row in rows {
+                guard row is { "key": String(key), "version": version, .. } else { fail("invalid fixture row") }
+                table[key] = version
+              }
+              doc = Json::object(table)
+            } else if path.has_prefix(route + "/") {
+              doc = rows[0]
+            } else {
+              doc = Json::array(rows)
+            }
+            headers["Total-Results"] = rows.length().to_string()
+            headers["Last-Modified-Version"] = rows.length().to_string()
+          }
+          conn.send_response(200, "Synthetic", extra_headers=headers)
+          conn.text.write(doc.stringify())
+          conn.end_response()
+        })
+      })
+      run(executable, home, personal, group_rows)
+    })
+  })
+}
+
+///|
+const INPUT = "[{\"key\":\"SOURCE22\",\"version\":923,\"itemType\":\"book\",\"title\":\"Example\",\"DOI\":\"10.42/CLI\"},{\"itemType\":\"book\",\"title\":\"Copy\",\"DOI\":\"doi:10.42/cli\"}]"
+
+///|
+async test "import stdin dry run reports ordered scrubbed decisions and does not load a credential" {
+  with_import_process((exe, home, personal, group_rows) => {
+    let file = home + "/input.json"
+    @fs.write_text(file, INPUT)
+    let result = import_command(exe, home, ["import", "--stdin", "--dry-run", "--json", "--library", "group:7"])
+      .run(stdin=FromFile(file), stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0)
+    assert_eq(result.stderr_text(), "")
+    assert_true(@json.parse(result.stdout_text()) is {
+      "meta": { "dry_run": true, "library": "group:7", .. },
+      "data": [
+        { "index": 0, "action": "create", "after": { "itemType": "book", "title": "Example", .. }, .. },
+        { "index": 1, "action": "duplicate", "duplicate_of": 0, .. },
+      ], ..
+    })
+    assert_false(result.stdout_text().contains("SOURCE22") || @fs.exists(home + "/reads"))
+    assert_true(personal.is_empty() && group_rows.is_empty())
+  })
+}
+
+///|
+async test "import file writes literal tags, reads back independently, and reruns without a write to the same library" {
+  with_import_process((exe, home, personal, group_rows) => {
+    let file = home + "/input.json"
+    @fs.write_text(file, INPUT)
+    let result = import_command(exe, home, [
+      "import", "--file", file, "--library", "group:7", "--tag", "C++", "--tag", "||", "--tag", "C++", "--json",
+    ]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0)
+    assert_eq(result.stderr_text(), "")
+    assert_true(@json.parse(result.stdout_text()) is {
+      "meta": { "dry_run": false, "written": 1, .. },
+      "data": [
+        { "index": 0, "status": "created", "key": "GRUP2345", .. },
+        { "index": 1, "status": "duplicate", "key": "GRUP2345", "duplicate_of": 0, .. },
+      ], ..
+    })
+    assert_true(@fs.exists(home + "/reads"))
+    @fs.remove(home + "/reads")
+    let read = import_command(exe, home, ["item", "get", "GRUP2345", "--library", "group:7", "--json"])
+      .run(stdout=Collect, stderr=Collect)
+    assert_eq(read.exit_code, 0)
+    assert_true(read.stdout_text().contains("10.42/CLI"))
+    let again = import_command(exe, home, ["import", "--file", file, "--library", "group:7"])
+      .run(stdout=Collect, stderr=Collect)
+    assert_eq(again.exit_code, 0)
+    assert_true(again.stdout_text().contains("\"status\":\"existing\"") && again.stdout_text().contains("\"status\":\"duplicate\""))
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty() && group_rows.length() == 1)
+  })
+}
+
+///|
+async test "import sends a stable Chinese automatic tag alongside C++ and double-bar tags" {
+  with_import_process((exe, home, _, rows) => {
+    let file = home + "/typed-tags.json"
+    @fs.write_text(file, "{\"itemType\":\"book\",\"title\":\"Tags\",\"DOI\":\"10.42/typed-tags\",\"tags\":[{\"tag\":\"组会\",\"type\":1}]}")
+    let result = import_command(exe, home, ["import", "--file", file, "--library", "group:7", "--tag", "C++", "--tag", "||", "--json"])
+      .run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0)
+    assert_eq(result.stderr_text(), "")
+    assert_eq(rows.length(), 1)
+  }, chinese_automatic_tag=true)
+}
+
+///|
+async test "import does not echo invalid CLI argument material" {
+  with_import_process((exe, home, personal, group_rows) => {
+    let result = import_command(exe, home, ["import", "--json", "--stdin=SensitiveMarker"])
+      .run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 2)
+    assert_eq(result.stdout_text(), "")
+    assert_false(result.stderr_text().contains("SensitiveMarker"))
+    assert_true(@json.parse(result.stderr_text()) is { "error": { "code": "INVALID_INPUT", .. }, .. })
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty() && group_rows.is_empty())
+  })
+}
+
+///|
+async test "import piped stdin with no saved authorization never opens a prompt" {
+  with_import_process((exe, home, personal, group_rows) => {
+    @async.with_task_group(group => {
+      let child = import_command(exe, home, ["import", "--stdin", "--json"], saved=false)
+        .spawn(group, stdin=FeedFromParent, stdout=Collect, stderr=Collect)
+      child.stdin.write(@utf8.encode(INPUT))
+      child.stdin.close()
+      let out = @utf8.decode(child.stdout.read_all())
+      let err = @utf8.decode(child.stderr.read_all())
+      assert_eq(child.wait(), 3)
+      assert_true(@json.parse(out) is { "data": [{ "status": "not_dispatched", .. }, { "status": "duplicate", .. }], .. })
+      assert_true(@json.parse(err) is { "error": { "code": "AUTH_REQUIRED", .. }, .. })
+    })
+    assert_true(personal.is_empty() && group_rows.is_empty())
+  })
+}
+
+///|
+async test "import personal stdin reports ordered text for a partial result and exits 5" {
+  with_import_process((exe, home, personal, group_rows) => {
+    let file = home + "/partial.json"
+    @fs.write_text(file, "[null,{\"itemType\":\"book\",\"title\":\"Partial\",\"DOI\":\"10.42/partial\"}]")
+    let result = import_command(exe, home, ["import", "--stdin", "--tag", "C++", "--tag", "||"])
+      .run(stdin=FromFile(file), stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5)
+    assert_eq(result.stderr_text(), "")
+    guard result.stdout_text().split("\n").collect() is [heading, failed, created, ..] else {
+      fail("expected text heading and ordered rows")
+    }
+    assert_true(heading.contains("library: personal; written: 1"))
+    assert_true(@json.parse(failed.to_owned()) is { "index": 0, "status": "failed", .. })
+    assert_true(@json.parse(created.to_owned()) is { "index": 1, "status": "created", "key": "PERS2345", "user_id": 17, .. })
+    assert_true(personal.length() == 1 && group_rows.is_empty())
+  })
+}
+
+///|
+async test "import text Unknown includes the sanitized instance of the dispatch" {
+  with_import_process((exe, home, _, rows) => {
+    let file = home + "/unknown.json"
+    @fs.write_text(file, INPUT)
+    let result = import_command(exe, home, ["import", "--file", file, "--library", "group:7", "--tag", "C++", "--tag", "||"])
+      .run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5)
+    guard result.stdout_text().split("\n").collect() is [_, unknown, ..] else { fail("missing Unknown row") }
+    assert_true(@json.parse(unknown.to_owned()) is { "status": "unknown", "server_id": "A:1", .. })
+    assert_true(rows.is_empty())
+  }, unknown_write=true)
+}
+
+///|
+async test "import reports denied authorization with exit 3 before any dispatch" {
+  with_import_process(
+    (exe, home, personal, group_rows) => {
+      let file = home + "/input.json"
+      @fs.write_text(file, INPUT)
+      let result = import_command(exe, home, ["import", "--file", file, "--json"], saved=false)
+        .run(stdout=Collect, stderr=Collect)
+      assert_eq(result.exit_code, 3)
+      assert_true(@json.parse(result.stderr_text()) is { "error": { "code": "AUTH_DENIED", .. }, .. })
+      assert_false(result.stderr_text().contains("Private response marker"))
+      assert_true(personal.is_empty() && group_rows.is_empty())
+    },
+    deny_prompt=true,
+  )
+}

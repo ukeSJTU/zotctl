@@ -8,7 +8,7 @@ async fn CreateBatchOperation::send_batch(
   allowed : (String) -> Bool,
 ) -> Unit {
   let parents = plan.parents
-  let client = self.items.library.client
+  let client = self.batch_client()
   let id = grant.server_id
   let mut status = None
   let response = @async.with_timeout(client.timeout, () => {
@@ -67,6 +67,19 @@ async fn CreateBatchOperation::send_batch(
   // Classify only after the transfer: a transport error may replace pending
   // evidence, never a completed report.
   if response is Some(reply) {
+    if self.import_snapshot is Some(_) &&
+      !(reply.headers.get("Zotero-Server-ID") is Some(actual) &&
+      valid_record_instance(actual)) {
+      let delay = client.record_cooldown(reply)
+      let ClientError(failure) = diagnostic(
+        InvalidResponse,
+        operation=CREATE_BATCH,
+        status=reply.status,
+        delay?,
+      )
+      self.result = Some(self.unconfirmed(id, parents, failure))
+      return
+    }
     match client.classify_creation_reply(id, reply, CREATE_BATCH) {
       CreationReport =>
         self.result = Some(self.decode_batch(id, plan, reply, allowed))

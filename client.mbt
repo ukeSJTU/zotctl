@@ -32,6 +32,7 @@ struct Client {
   timeout : Int32
   service : String
   cooldowns : Map[String, BigInt]
+  cooldown_privacy : (BigInt) -> Bool
   now_ms : () -> Int64
   start_elapsed_us : () -> () -> Double
   wait : async (Int32) -> Unit noraise
@@ -310,6 +311,7 @@ pub fn Client::new(
     open_creation,
     service,
     cooldowns: deadlines,
+    cooldown_privacy: _ => false,
     now_ms: () => @env.now().reinterpret_as_int64(),
     start_elapsed_us: () => {
       let start = @bench.monotonic_clock_start()
@@ -456,13 +458,17 @@ pub async fn Client::server_info(self : Client) -> ServerInfo {
 async fn Client::discover_server(
   self : Client,
   strict_instance~ : Bool,
+  hide_delay? : (BigInt) -> Bool,
 ) -> ServerInfo {
-  let reply = self.read({
-    url: self.url,
-    operation: "server_info",
-    headers: {},
-    require_instance_on_success: strict_instance,
-  })
+  let reply = self.read(
+    {
+      url: self.url,
+      operation: "server_info",
+      headers: {},
+      require_instance_on_success: strict_instance,
+    },
+    hide_delay?,
+  )
   guard reply.status == 200 else {
     let reason = match reply.status {
       403 => ApiDisabled

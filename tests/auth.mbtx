@@ -38,10 +38,11 @@ async fn fixture_build(root : String, fallback : String) -> String {
   @fs.mkdir(root + "/internal/httpdate")
   @fs.mkdir(root + "/reading")
   @fs.mkdir(root + "/duplicates")
+  @fs.mkdir(root + "/import")
   for
     dir in [
       "", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading",
-      "/duplicates",
+      "/duplicates", "/import",
     ] {
     for name in @fs.readdir(".." + dir) {
       if name == "moon.pkg" ||

@@ -250,12 +250,10 @@ fn check_bibliography_link(
   page : Page[Item],
   limit : Int32,
   sort : String,
+  include_trashed~ : Bool = false,
+  operation~ : String = SCAN_ACTIVE_BIBLIOGRAPHY,
 ) -> Unit raise ClientError {
-  let invalid = diagnostic(
-    InvalidResponse,
-    operation=SCAN_ACTIVE_BIBLIOGRAPHY,
-    status=200,
-  )
+  let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let target = StringBuilder()
   let param = StringBuilder()
   let mut in_target = false
@@ -300,6 +298,7 @@ fn check_bibliography_link(
             offset,
             limit,
             sort,
+            include_trashed,
           ) else {
           raise invalid
         }
@@ -357,6 +356,7 @@ fn valid_bibliography_page_link(
   offset : Int32,
   limit : Int32,
   sort : String,
+  include_trashed : Bool,
 ) -> Bool {
   try {
     let request = @url.parse(request_url)
@@ -382,11 +382,14 @@ fn valid_bibliography_page_link(
         "limit" if decimal(value) == Some(limit) => ()
         "sort" if value == sort => ()
         "direction" if value == "desc" => ()
+        "includeTrashed" if include_trashed && value == "1" => ()
         _ => return false
       }
     }
     // Zotero preserves the requested limit; omitting it means all remaining rows.
-    names.contains("limit") && linked_start == offset
+    names.contains("limit") &&
+    linked_start == offset &&
+    (!include_trashed || names.contains("includeTrashed"))
   } catch {
     _ => false
   }

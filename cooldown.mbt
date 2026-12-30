@@ -6,6 +6,28 @@ let deadlines : Map[String, BigInt] = Map([])
 let private_cooldown_deadlines : Map[String, BigInt] = Map([])
 
 ///|
+fn Client::with_cooldown_privacy(
+  self : Client,
+  hide : (BigInt) -> Bool,
+) -> Client {
+  {
+    ..self,
+    cooldown_privacy: seconds => {
+      (self.cooldown_privacy)(seconds) || hide(seconds)
+    },
+  }
+}
+
+///|
+fn Client::hides_cooldown(
+  self : Client,
+  seconds : BigInt,
+  extra : ((BigInt) -> Bool)?,
+) -> Bool {
+  (self.cooldown_privacy)(seconds) || (extra is Some(hide) && hide(seconds))
+}
+
+///|
 // The attempt returns None if a response extended the cooldown while
 // acquiring a read slot or submission lock. Wait outside both gates.
 async fn[T] Client::dispatch(
@@ -29,7 +51,7 @@ async fn[T] Client::dispatch(
     }
     if ms > BigInt::from_int(30000 - spent) {
       let seconds = (ms + 999) / 1000
-      let delay = if hide_delay is Some(hide) && hide(seconds) {
+      let delay = if self.hides_cooldown(seconds, hide_delay) {
         if self.cooldowns.get(self.service) is Some(deadline) {
           private_cooldown_deadlines[self.service] = deadline
         }
@@ -75,7 +97,7 @@ fn Client::public_cooldown_delay(
   hide_delay? : (BigInt) -> Bool,
 ) -> BigInt? {
   guard seconds is Some(delay) else { return None }
-  if (hide_delay is Some(hide) && hide(delay)) ||
+  if self.hides_cooldown(delay, hide_delay) ||
     (
       private_cooldown_deadlines.get(self.service) is Some(end) &&
       end > BigInt::from_int64((self.now_ms)())
@@ -121,7 +143,7 @@ fn Client::observe_cooldown(
   if active_until > now &&
     (
       private_cooldown_deadlines.contains(id) ||
-      (hide_delay is Some(hide) && hide(seconds))
+      self.hides_cooldown(seconds, hide_delay)
     ) {
     private_cooldown_deadlines[id] = active_until
   }

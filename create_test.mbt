@@ -36,13 +36,18 @@ async fn create_service(
   discovered_id~ : () -> String = () => id,
   active_key~ : () -> String = () => key,
   write_paths~ : Array[String] = ["/api/users/0/items"],
+  version_condition~ : String? = None,
   get? : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
 ) -> Unit {
   if !nested {
     creation_fixture_lock.acquire()
   }
   defer (if !nested { creation_fixture_lock.release() })
-  let server = listen_loopback_http()
+  let server = if version_condition is Some(_) {
+    @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  } else {
+    listen_loopback_http()
+  }
   let paths = []
   let tokens = []
   let payloads = []
@@ -52,9 +57,8 @@ async fn create_service(
         paths.push(req.path)
         for
           name in [
-            "Authorization", "Cookie", "If-Unmodified-Since-Version", "If-Modified-Since-Version",
-            "If-None-Match", "If-Match", "If-Modified-Since", "If-Unmodified-Since",
-            "If-Range", "Proxy-Authorization",
+            "Authorization", "Cookie", "If-Modified-Since-Version", "If-None-Match",
+            "If-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Proxy-Authorization",
           ] {
           assert_true(req.headers.get(name) is None)
         }
@@ -65,6 +69,10 @@ async fn create_service(
           assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
         }
         if req.meth is Post && write_paths.contains(req.path) {
+          assert_eq(
+            req.headers.get("If-Unmodified-Since-Version"),
+            version_condition,
+          )
           assert_true(req.headers.get("Zotero-API-Key") == Some(active_key()))
           assert_eq(req.headers.get("Content-Type"), Some("application/json"))
           let bytes = conn.read_all()
@@ -82,6 +90,7 @@ async fn create_service(
           payloads.push(@json.parse(@utf8.decode(bytes)))
           submit(conn)
         } else {
+          assert_true(req.headers.get("If-Unmodified-Since-Version") is None)
           assert_true(
             req.headers.get("Zotero-API-Key") is None &&
             req.headers.get("Zotero-Write-Token") is None,

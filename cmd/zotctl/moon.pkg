@@ -4,6 +4,7 @@ import {
   "ukeSJTU/zotctl" @sdk,
   "ukeSJTU/zotctl/reading",
   "ukeSJTU/zotctl/duplicates",
+  "ukeSJTU/zotctl/import" @importer,
   "moonbitlang/core/async/stdio",
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/os_error",

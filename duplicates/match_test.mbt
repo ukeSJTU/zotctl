@@ -53,6 +53,79 @@ test "find_matches requires genuinely missing DOI for metadata and never closes 
 }
 
 ///|
+test "find_matches can emit only selected metadata and cross-set evidence" {
+  let named = @duplicates.MatchInput::new(
+    doi="10.42/example",
+    title="Study",
+    first_author="Lee",
+    date="2026",
+  )
+  let missing = @duplicates.MatchInput::new(
+    title="Study",
+    first_author="Lee",
+    date="2026",
+  )
+  let inputs = [named, named, missing, named, missing]
+  let metadata = @duplicates.find_matches(
+    inputs,
+    selected=i => i == 2,
+    exact_doi=false,
+  )
+  assert_eq(metadata.map(pair => (pair.first, pair.second)), [
+    (0, 2),
+    (1, 2),
+    (2, 3),
+    (2, 4),
+  ])
+  assert_true(metadata.iter().all(pair => pair.kind is MetadataCandidate))
+  let crossing = @duplicates.find_matches(
+    inputs,
+    selected=i => i < 2,
+    crossing=true,
+  )
+  assert_eq(crossing.map(pair => (pair.first, pair.second)), [
+    (0, 2),
+    (0, 3),
+    (0, 4),
+    (1, 2),
+    (1, 3),
+    (1, 4),
+  ])
+}
+
+///|
+test "Selective metadata matching does not enumerate unrelated dense library pairs" {
+  let duplicate = @duplicates.MatchInput::new(
+    doi="10.42/dense",
+    title="Dense",
+    first_author="Lee",
+    date="2026",
+  )
+  let missing = @duplicates.MatchInput::new(
+    title="Dense",
+    first_author="Lee",
+    date="2026",
+  )
+  let input = @duplicates.MatchInput::new(
+    title="Separate",
+    first_author="Lee",
+    date="2026",
+  )
+  let records = Array::makei(20001, i => {
+    if i == 0 {
+      input
+    } else if i % 2 == 0 {
+      duplicate
+    } else {
+      missing
+    }
+  })
+  assert_true(
+    @duplicates.find_matches(records, selected=i => i == 0, exact_doi=false).is_empty(),
+  )
+}
+
+///|
 test "find_matches folds only whitespace and ASCII case in a complete, dated tuple" {
   let dates = [
     "120245 invalid; May 2024", "2024 then 2025", "2025 then 2024", "120245", "2024",

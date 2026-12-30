@@ -52,6 +52,8 @@ async fn Collections::read_collection_tree(
   actual : Int64?,
   pin_personal~ : Bool = false,
   hide_delay? : (BigInt) -> Bool,
+  catalog_version? : Int32,
+  max_route_id? : Int64,
 ) -> CollectionTree {
   let operation = "collections.tree"
   async fn read(
@@ -69,6 +71,7 @@ async fn Collections::read_collection_tree(
         "collections.list",
         write_library?=route_id,
         hide_delay?,
+        catalog_version?,
       ) {
       Modified(page) => page
       NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
@@ -83,6 +86,9 @@ async fn Collections::read_collection_tree(
     first.entries.get(0).map(row => row.library_id)
   } else {
     actual
+  }
+  if max_route_id is Some(maximum) && route_id is Some(id) && id > maximum {
+    raise invalid
   }
   let mut actual = None
   for page = first {

@@ -13,6 +13,26 @@ pub struct Authorization {
 }
 
 ///|
+/// Check an import report identifier without returning credential material.
+///
+/// ```mbt check
+/// #warnings("-alert_internal")
+/// test {
+///   let allowed = (grant : @zotctl.Authorization, id : String) => {
+///     grant.allows_import_identifier(id)
+///   }
+///   ignore(allowed)
+/// }
+/// ```
+#internal(internal, "for import report sanitization only")
+pub fn Authorization::allows_import_identifier(
+  self : Authorization,
+  id : String,
+) -> Bool {
+  !id.contains(self.key)
+}
+
+///|
 #internal(internal, "for the bundled CLI credential adapter only")
 #doc(hidden)
 pub fn Authorization::store_remembered(
@@ -159,13 +179,23 @@ pub async fn Client::authorize(
   self : Client,
   app_name : String,
 ) -> Authorization {
+  self.request_authorization(app_name, serialized=true)
+}
+
+///|
+async fn Client::request_authorization(
+  self : Client,
+  app_name : String,
+  serialized~ : Bool,
+  hide_delay? : (BigInt) -> Bool,
+) -> Authorization {
   let name = app_name.trim(
     chars=" \t\n\r\u000b\u000c\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
   )
   guard !name.is_empty() else {
     raise diagnostic(InputError, operation="authorize")
   }
-  let (server_id, headers) = self.bound_headers()
+  let (server_id, headers) = self.bound_headers(hide_delay?)
   headers["Content-Type"] = "application/json"
   let data : Json = { "appName": name.to_owned() }
   let payload = @utf8.encode(data.stringify())
@@ -176,15 +206,27 @@ pub async fn Client::authorize(
     operation: "authorize",
     require_instance_on_success: false,
   }
-  let response = self.dispatch(request, None, () => {
-    serialize_submission(server_id, () => {
-      if self.remaining() > 0 {
-        return None
-      }
+  let send = async fn() {
+    if self.remaining() > 0 {
+      return None
+    }
+    if serialized {
       mark_submission_dispatched(server_id)
-      Some((self.send_auth)(request, payload, 120000))
-    })
-  }) catch {
+    }
+    Some((self.send_auth)(request, payload, 120000))
+  }
+  let response = self.dispatch(
+    request,
+    None,
+    () => {
+      if serialized {
+        serialize_submission(server_id, send)
+      } else {
+        send()
+      }
+    },
+    hide_delay?,
+  ) catch {
     e => raise prompt_failure(e, None)
   }
   if response.status == 403 {
@@ -207,7 +249,7 @@ pub async fn Client::authorize(
       501 => UnsupportedVersion
       _ => HttpError
     }
-    let delay = self.record_cooldown(response)
+    let delay = self.record_cooldown(response, hide_delay?)
     raise diagnostic(
       reason,
       status=response.status,
@@ -240,6 +282,27 @@ pub async fn Client::authorize(
   }
   guard valid_grant_key(grant.key) else { raise invalid }
   grant
+}
+
+///|
+/// Request a fresh import grant. A pending desktop prompt does not hold
+/// the library submission gate; the import rechecks its plan after approval.
+///
+/// ```mbt check
+/// test {
+///   let ask : async (@zotctl.Client) -> @zotctl.Authorization = client => {
+///     client.authorize_import("Example importer")
+///   }
+///   ignore(ask)
+/// }
+/// ```
+pub async fn Client::authorize_import(
+  self : Client,
+  app_name : String,
+) -> Authorization {
+  // A later prompt can run on an unscoped client with no import history.
+  // Enforce the cooldown without publishing a potentially sensitive delay.
+  self.request_authorization(app_name, serialized=false, hide_delay=_ => true)
 }
 
 ///|

@@ -36,14 +36,14 @@ async fn copy_update_dependencies(
 async fn update_release(root : String, base : String) -> String {
   for
     dir in [
-      "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates",
+      "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates", "/import",
     ] {
     @fs.mkdir(root + dir, recursive=true)
   }
   for
     dir in [
       "", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading",
-      "/duplicates",
+      "/duplicates", "/import",
     ] {
     for name in @fs.readdir(".." + dir) {
       if name

@@ -13,6 +13,8 @@ pub const VERSION : String = "0.1.0"
 
 pub fn bibliographic_year(String) -> String?
 
+pub fn import_trim_text(String) -> StringView
+
 pub fn is_item_tag_name(String) -> Bool
 
 // Errors
@@ -163,6 +165,7 @@ pub struct Authorization {
   remember : Bool
   // private fields
 }
+pub fn Authorization::allows_import_identifier(Self, String) -> Bool
 
 pub struct BibliographicData {
   title : String
@@ -186,6 +189,7 @@ pub struct BibliographySnapshot {
 
 type Client
 pub async fn Client::authorize(Self, String) -> Authorization
+pub async fn Client::authorize_import(Self, String) -> Authorization
 pub async fn Client::get_group(Self, GroupId) -> Group
 pub fn Client::group_library(Self, GroupId) -> Library
 pub async fn Client::list_groups(Self, start? : Int32, limit? : Int32) -> GroupList
@@ -416,8 +420,12 @@ pub enum ConditionalRead[T] {
 }
 
 type CreateBatchOperation
+pub fn CreateBatchOperation::allows_import_identifier(Self, String) -> Bool
+pub async fn CreateBatchOperation::import_checkpoint(Self, verify? : (ImportSnapshot) -> Bool) -> ImportSnapshot
+pub fn CreateBatchOperation::import_user_id(Self) -> Int64?
 pub fn CreateBatchOperation::outcomes(Self) -> Array[CreateOutcome]?
 pub async fn CreateBatchOperation::submit(Self, Authorization) -> Array[CreateOutcome]
+pub async fn CreateBatchOperation::submit_import(Self, Authorization, ArrayView[Authorization], ArrayView[Self]) -> Array[CreateOutcome]
 
 type CreateManyOperation
 pub fn CreateManyOperation::next_index(Self) -> Int32?
@@ -482,6 +490,7 @@ pub struct Failure {
   http_status : Int32?
   retry_after_seconds : @bigint.BigInt?
 }
+pub fn Failure::filter_import_evidence(Self, (String) -> Bool) -> Self
 
 type Fulltext
 pub async fn Fulltext::changes(Self, Int64) -> FulltextChanges
@@ -616,6 +625,32 @@ pub struct GroupList {
 
 pub struct GroupMetadataVersion(Int64)
 
+pub struct ImportDraft {
+  data : BibliographicData
+  mapped : Bool
+  doi_write_stable : Bool
+  draft : NewItem?
+}
+
+pub struct ImportLibraryItem {
+  item : Item
+  recycled : Bool
+}
+
+pub struct ImportSnapshot {
+  entries : Array[ImportLibraryItem]
+  server_id : ServerId
+  library : LibraryId
+  user_id : Int64?
+  version : LibraryVersion
+  schema : Schema?
+  // private fields
+}
+pub async fn ImportSnapshot::bind_collections(Self, selector? : CollectionSelector) -> (Self, CollectionKey?)
+pub fn ImportSnapshot::contains_collection(Self, CollectionKey) -> Bool
+pub fn ImportSnapshot::create_batch(Self, Array[NewItem], indices? : ArrayView[Int32]) -> CreateBatchOperation raise ClientError
+pub async fn ImportSnapshot::revalidate(Self) -> Unit
+
 pub struct Item {
   key : ItemKey
   library : LibraryId
@@ -738,6 +773,7 @@ pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePrevie
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
 pub async fn Items::scan_active_bibliography(Self) -> BibliographySnapshot
+pub async fn Items::scan_import(Self, with_schema? : Bool) -> ImportSnapshot
 pub async fn Items::scan_library_check(Self, files? : Bool, doi? : Bool, item_type? : String) -> LibraryCheckSnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
@@ -984,6 +1020,7 @@ pub struct Schema {
   // private fields
 }
 pub fn Schema::new_item(Self, String) -> NewItem raise ClientError
+pub fn Schema::prepare_import_draft(Self, @json.Json) -> ImportDraft raise ClientError
 
 type SchemaCatalog
 pub async fn SchemaCatalog::creator_fields(Self) -> SchemaCatalogResult

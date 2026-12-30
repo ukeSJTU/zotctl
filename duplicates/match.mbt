@@ -39,6 +39,23 @@ pub fn MatchInput::new(
 }
 
 ///|
+/// Whether this record has a usable title, first author and year for matching.
+///
+/// ```mbt check
+/// test {
+///   let input = @duplicates.MatchInput::new(
+///     title="Example",
+///     first_author="Lee",
+///     date="2026",
+///   )
+///   assert_true(input.has_metadata())
+/// }
+/// ```
+pub fn MatchInput::has_metadata(self : MatchInput) -> Bool {
+  self.metadata is Some(_)
+}
+
+///|
 fn fold_metadata(value : String) -> String {
   let out = StringBuilder()
   let mut any = false
@@ -90,6 +107,8 @@ pub struct MatchPair {
 ///|
 /// Find pairwise evidence without choosing a winner or merging entries.
 /// Pairs are ordered by smallest input position, then by partner position.
+/// `selected` requires at least one selected endpoint; `crossing` requires
+/// exactly one. Set `exact_doi` to false when exact DOI lookups are separate.
 ///
 /// ```mbt check
 /// test {
@@ -98,33 +117,44 @@ pub struct MatchPair {
 ///   assert_true(pairs is [{ first: 0, second: 1, kind: ExactDoi, }])
 /// }
 /// ```
-pub fn find_matches(inputs : ArrayView[MatchInput]) -> Array[MatchPair] {
-  let by_doi : Map[String, Array[Int32]] = Map([])
+pub fn find_matches(
+  inputs : ArrayView[MatchInput],
+  selected~ : (Int32) -> Bool = _ => true,
+  exact_doi~ : Bool = true,
+  crossing~ : Bool = false,
+) -> Array[MatchPair] {
+  let by_doi : Map[String, PairPositions] = Map([])
+  let by_metadata : Map[(String, String, String), MetadataBucket] = Map([])
   let pairs = []
   for position, input in inputs {
-    if input.doi is Valid(doi) {
-      let others = by_doi.get_or_init(doi, () => [])
-      for first in others {
-        pairs.push({ first, second: position, kind: ExactDoi, })
+    let current_selected = selected(position)
+    fn add(positions : PairPositions, kind : MatchKind) -> Unit {
+      if !current_selected || !crossing {
+        for first in positions.selected {
+          pairs.push({ first, second: position, kind, })
+        }
       }
-      others.push(position)
+      if current_selected {
+        for first in positions.other {
+          pairs.push({ first, second: position, kind, })
+        }
+      }
     }
-  }
-  let by_metadata : Map[(String, String, String), MetadataBucket] = Map([])
-  for position, input in inputs {
+    if exact_doi && input.doi is Valid(doi) {
+      let positions = by_doi.get_or_init(doi, PairPositions::empty)
+      add(positions, ExactDoi)
+      positions.push(position, current_selected)
+    }
     if input.metadata is Some(metadata) {
       let bucket = by_metadata.get_or_init(metadata, () => {
-        seen: [],
-        missing: [],
+        seen: PairPositions::empty(),
+        missing: PairPositions::empty(),
       })
       let missing = input.doi is Missing
-      let others = if missing { bucket.seen } else { bucket.missing }
-      for first in others {
-        pairs.push({ first, second: position, kind: MetadataCandidate, })
-      }
-      bucket.seen.push(position)
+      add(if missing { bucket.seen } else { bucket.missing }, MetadataCandidate)
+      bucket.seen.push(position, current_selected)
       if missing {
-        bucket.missing.push(position)
+        bucket.missing.push(position, current_selected)
       }
     }
   }
@@ -133,9 +163,33 @@ pub fn find_matches(inputs : ArrayView[MatchInput]) -> Array[MatchPair] {
 }
 
 ///|
+priv struct PairPositions {
+  selected : Array[Int32]
+  other : Array[Int32]
+}
+
+///|
+fn PairPositions::empty() -> PairPositions {
+  { selected: [], other: [], }
+}
+
+///|
+fn PairPositions::push(
+  self : PairPositions,
+  position : Int32,
+  selected : Bool,
+) -> Unit {
+  if selected {
+    self.selected.push(position)
+  } else {
+    self.other.push(position)
+  }
+}
+
+///|
 priv struct MetadataBucket {
-  seen : Array[Int32]
-  missing : Array[Int32]
+  seen : PairPositions
+  missing : PairPositions
 }
 
 ///|

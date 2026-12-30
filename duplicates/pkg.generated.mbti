@@ -10,7 +10,7 @@ pub async fn check_library(@zotctl.Library) -> DuplicateReport
 
 pub async fn check_library_rules(@zotctl.Library, rules? : ArrayView[CheckRule], item_type? : String) -> CheckReport
 
-pub fn find_matches(ArrayView[MatchInput]) -> Array[MatchPair]
+pub fn find_matches(ArrayView[MatchInput], selected? : (Int32) -> Bool, exact_doi? : Bool, crossing? : Bool) -> Array[MatchPair]
 
 pub fn normalize_doi(String) -> Doi
 
@@ -66,6 +66,7 @@ pub struct MatchInput {
   // private fields
 }
 pub fn MatchInput::from_bibliography(@zotctl.BibliographicData) -> Self
+pub fn MatchInput::has_metadata(Self) -> Bool
 pub fn MatchInput::new(doi? : String, title? : String, first_author? : String, date? : String) -> Self
 
 pub enum MatchKind {

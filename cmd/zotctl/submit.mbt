@@ -38,6 +38,7 @@ async fn write_authorization(
   client : @sdk.Client,
   options : @clap.ArgMatches,
   allow_prompt~ : Bool = true,
+  for_import~ : Bool = false,
 ) -> (@sdk.Authorization, String)? {
   let mut missing = false
   let saved = client.restore_saved(
@@ -56,7 +57,11 @@ async fn write_authorization(
         terminal_pair() != 1 {
         return None
       }
-      let g = client.authorize("Zotctl")
+      let g = if for_import {
+        client.authorize_import("Zotctl")
+      } else {
+        client.authorize("Zotctl")
+      }
       let state = if !g.remember {
         "single_use"
       } else if missing &&
