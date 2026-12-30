@@ -59,24 +59,8 @@ pub struct DuplicateReport {
 /// ```
 pub async fn check_library(library : @sdk.Library) -> DuplicateReport {
   let scan = library.items().scan_active_bibliography()
-  let input = scan.entries.map(item => {
-    guard item.data is Bibliography(data) else {
-      abort("expected bibliography from scan")
-    }
-    MatchInput::from_bibliography(data)
-  })
-  let partners : Map[Int32, Array[DuplicatePartner]] = Map([])
-  for pair in find_matches(input) {
-    partners
-    .get_or_init(pair.first, () => [])
-    .push({ key: scan.entries[pair.second].key, kind: pair.kind, })
-    partners
-    .get_or_init(pair.second, () => [])
-    .push({ key: scan.entries[pair.first].key, kind: pair.kind, })
-  }
   let entries = []
-  for index, peers in partners {
-    peers.sort_by_key(peer => peer.key.0)
+  for index, peers in library_duplicate_partners(scan.entries) {
     entries.push({ key: scan.entries[index].key, partners: peers, })
   }
   entries.sort_by_key(entry => entry.key.0)
@@ -87,4 +71,29 @@ pub async fn check_library(library : @sdk.Library) -> DuplicateReport {
     version: scan.version,
     entries,
   }
+}
+
+///|
+fn library_duplicate_partners(
+  items : Array[@sdk.Item],
+) -> Map[Int32, Array[DuplicatePartner]] {
+  let input = items.map(item => {
+    guard item.data is Bibliography(data) else {
+      abort("expected bibliography from scan")
+    }
+    MatchInput::from_bibliography(data)
+  })
+  let partners : Map[Int32, Array[DuplicatePartner]] = Map([])
+  for pair in find_matches(input) {
+    partners
+    .get_or_init(pair.first, () => [])
+    .push({ key: items[pair.second].key, kind: pair.kind, })
+    partners
+    .get_or_init(pair.second, () => [])
+    .push({ key: items[pair.first].key, kind: pair.kind, })
+  }
+  for _, peers in partners {
+    peers.sort_by_key(peer => peer.key.0)
+  }
+  partners
 }

@@ -438,6 +438,12 @@ async fn main {
       cli.find_subcommand(name).unwrap().render_help(false),
     )
   }
+  if name == "check" &&
+    sub.subcommand() is Some(_) &&
+    check_has_parent_options(sub) {
+    @stdio.stderr.text.write(CHECK_USAGE)
+    @env.exit(2)
+  }
   if name != "demo" {
     let mut seen = false
     for arg in args {
@@ -458,7 +464,11 @@ async fn main {
     }
   }
   let strict_findings = if name == "check" {
-    run_check_duplicates(leaf)
+    if command == "check duplicates" {
+      run_check_duplicates(leaf)
+    } else {
+      run_library_check(leaf, command)
+    }
   } else {
     dispatch(cli, matches)
     false

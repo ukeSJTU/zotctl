@@ -83,7 +83,7 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
-`note list/get`, `annotation list/get`, and `check duplicates` accept a group target. Without `--dry-run`, `note create`,
+`note list/get`, `annotation list/get`, and `check` accept a group target. Without `--dry-run`, `note create`,
 `note update`, `note append`, `item create`, and `item update` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
@@ -2452,6 +2452,64 @@ loopback fixture:
 
 ```sh
 (cd examples/fulltext_writes && moon run . --target native --deny-warn)
+```
+
+## Check a library
+
+```sh
+zotctl check
+zotctl check --library group:7 --json
+zotctl check missing-doi --type journalArticle
+zotctl check missing-attachment --refs | zotctl tag add 待下载 --stdin --dry-run
+```
+
+Bare `check` runs all three rules in one complete, read-only scan of the selected
+library. The table and JSON contain one row per affected key, sorted by key.
+Each row lists all matching rules in this order: `duplicates`, `missing-doi`,
+`missing-attachment`. JSON uses `data` rows with `key`, `reasons`, and
+`partners` (key plus match kind for each duplicate partner); `meta` identifies
+the instance, library and library version. The `check duplicates` subcommand
+keeps its existing table and JSON formats (see below).
+
+- **`missing-doi`:** a field declared applicable by the instance's Schema is
+  absent or whitespace-only. Invalid nonblank DOI values are not missing;
+  `extra`, URLs and other fields are not searched for DOIs. Schema 44 declares
+  DOI for all 37 bibliographic types; notes, attachments and annotations are not
+  checked. Other versions require an explicit, unambiguous DOI field or
+  base-field mapping for each checked type. A combined duplicate check uses
+  the same mapped value. Missing or conflicting evidence is an error, not proof
+  of inapplicability. Without `--type`, any active item whose type the SDK
+  cannot classify fails the check, even if the Schema omits that type.
+  Discovery, the Schema document, and every item page (including a rescan)
+  must provide the same Schema version.
+- **`missing-attachment`:** no active `imported_file`, `imported_url`, or
+  `linked_file` attachment record directly names the bibliography as its
+  `parentItem`. Web links, standalone files, embedded images and trashed records
+  do not count. This does not check MIME type, file paths, downloads or whether
+  any file can be opened. For the serialization contract, see Zotero desktop
+  10.0.11's `app/omni.ja`: `server_localAPI.js` (`Items` and `toResponseJSON`),
+  `item.js` (`Item.toJSON`, which omits `parentItem` for standalone items in the
+  default response), and `attachments.js` (`linkModeToName`).
+
+Any check accepts `--type TYPE` for one known bibliographic item type; duplicate
+matching is then limited to that type on both sides. The bare command and each
+subcommand support `--keys`, `--refs`, or `--json` (choose at most one). When
+using a subcommand, put check-specific options after it (for example,
+`check missing-attachment --library group:7 --refs`). Global options such as
+`--config` still work on either side. `--strict` only changes the success exit code, to 6 when there are findings; an
+empty report still exits 0. Errors never produce a partial report or selection.
+Run `zotctl check --help` or `zotctl check <rule> --help` offline for options.
+Review selections before writing; when piping in automation, ensure the check
+succeeded and account for exit 6 if using `--strict`.
+
+SDK callers can use `ukeSJTU/zotctl/duplicates.check_library_rules` with an SDK
+`Library`, optional `rules` and optional `item_type`. See the independent
+[synthetic loopback example](examples/library_check/main.mbt):
+
+```sh
+mkdir -p examples/library_check/.mooncakes
+cp -R .mooncakes/. examples/library_check/.mooncakes/
+(cd examples/library_check && moon run --frozen --target native --deny-warn .)
 ```
 
 ## Check for duplicate bibliographies

@@ -1,43 +1,4 @@
 ///|
-fn check_usage(args : Array[String]) -> String? {
-  for i = 1; i < args.length(); {
-    match args[i] {
-      "--config" => continue i + 2
-      "--" => break None
-      arg if arg.has_prefix("-") => continue i + 1
-      "check" =>
-        break Some(
-          "Usage: zotctl check duplicates [OPTIONS]; see zotctl check duplicates --help\n",
-        )
-      _ => break None
-    }
-  } nobreak {
-    None
-  }
-}
-
-///|
-fn check_command() -> @clap.Command {
-  @clap.Command::new("check")
-  .about("Check the selected Zotero library")
-  .subcommand_required(true)
-  .subcommand(
-    selection_options(
-      @clap.Command::new("duplicates").about(
-        "Find exact DOI duplicates and metadata candidates across the selected library. No edits are made. Select personal (default) or group:<id> with --library, ZOTCTL_LIBRARY, or config library.",
-      ),
-    ).arg(
-      @clap.Arg::new("strict")
-      .long("strict")
-      .action(SetTrue)
-      .help(
-        "Exit 6 when duplicates or candidates are found, without changing output",
-      ),
-    ),
-  )
-}
-
-///|
 fn duplicate_reason(kind : @duplicates.MatchKind) -> String {
   match kind {
     ExactDoi => "exact DOI"
@@ -50,7 +11,11 @@ async fn run_check_duplicates(options : @clap.ArgMatches) -> Bool {
   let json = options.get_flag("json")
   let values = request_item_settings(options)
   let (selected, library) = item_library(values, request_client(values))
-  let result = @duplicates.check_library(selected) catch {
+  let result = @duplicates.check_library_rules(
+    selected,
+    rules=[Duplicates],
+    item_type?=options.get_one("type"),
+  ) catch {
     @sdk.ClientError(f) => return report_failure(json, f, library~)
     e => raise e
   }
@@ -83,31 +48,19 @@ async fn run_check_duplicates(options : @clap.ArgMatches) -> Bool {
 
 ///|
 async fn print_duplicates_json(
-  result : @duplicates.DuplicateReport,
+  result : @duplicates.CheckReport,
   library : String,
 ) -> Unit {
-  let meta : Map[String, Json] = {
-    "schema_version": 1,
-    "library": library,
-    "server_id": result.server_id.0,
-    "library_version": Json::number(
-      result.version.0.to_double(),
-      repr=result.version.0.to_string(),
-    ),
-  }
-  if result.user_id is Some(user) {
-    meta["user_id"] = Json::number(user.to_double(), repr=user.to_string())
-  }
+  let meta = check_json_meta(
+    result.server_id,
+    result.version,
+    library,
+    result.user_id,
+  )
   let entries : Array[Json] = result.entries.map(entry => {
-    let partners : Array[Json] = entry.partners.map(peer => {
-      let kind = match peer.kind {
-        ExactDoi => "exact_doi"
-        MetadataCandidate => "metadata_candidate"
-      }
-      { "key": Json::string(peer.key.0), "kind": Json::string(kind) }
-    })
-    { "key": Json::string(entry.key.0), "partners": Json::array(partners) }
+    "key": Json::string(entry.key.0),
+    "partners": check_json_partners(entry.partners),
   })
-  let doc : Json = { "data": Json::array(entries), "meta": Json::object(meta) }
+  let doc : Json = { "data": Json::array(entries), "meta": meta }
   @stdio.stdout.text.write(doc.stringify() + "\n")
 }

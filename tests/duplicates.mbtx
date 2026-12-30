@@ -156,12 +156,16 @@ async fn send_duplicate_page(
   body : String,
   link? : String,
   version~ : String = "9",
+  schema_version? : String,
   instance~ : String = "duplicates-cli",
 ) -> Unit {
   let headers : Map[@http.CaseInsensitiveString, String] = {
     "Zotero-Server-ID": instance,
     "Last-Modified-Version": version,
     "Total-Results": total.to_string(),
+  }
+  if schema_version is Some(value) {
+    headers["Zotero-Schema-Version"] = value
   }
   if link is Some(value) {
     headers["Link"] = value
@@ -694,5 +698,285 @@ async test "check duplicates usage errors never echo raw URL credentials or cont
       assert_true(result.stderr_text().contains("zotctl check"))
     }
     assert_true(paths.is_empty())
+  })
+}
+
+///|
+async fn send_check_schema(conn : @http.ServerConnection) -> Unit {
+  conn.send_response(200, "Fixture", extra_headers={
+    "Zotero-Server-ID": "duplicates-cli", "Zotero-Schema-Version": "44",
+  })
+  let schema =
+    #|{"version":44,"itemTypes":[{"itemType":"book","fields":[{"field":"DOI"}],"creatorTypes":[]},{"itemType":"journalArticle","fields":[{"field":"DOI"}],"creatorTypes":[]}]}
+  conn.text.write(schema)
+}
+
+///|
+async test "check without a subcommand scans all rules in one snapshot and prints one table row per key" {
+  let data = "\"itemType\":\"book\",\"title\":\"Fixture\",\"date\":\"2024\",\"creators\":[{\"creatorType\":\"author\",\"name\":\"Lee\"}]"
+  let a = cli_duplicate_row("AAAA2345", data)
+  let b = cli_duplicate_row("BBBB2345", data + ",\"DOI\":\"10.42/fixture\"")
+  let attachment = cli_duplicate_row("ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\",\"linkMode\":\"linked_file\"")
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else if req.path.has_prefix("/api/users/0/items?") {
+      send_duplicate_page(conn, 3, "[\{attachment},\{b},\{a}]", schema_version="44")
+    } else { fail("unexpected check route") }
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check"])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(result.stderr_text(), "")
+    let text = result.stdout_text()
+    let rows = text.split("\n").filter(line => line.contains("missing-doi, missing-attachment" )).to_array()
+    assert_eq(rows.length(), 1, msg=text)
+    assert_true(rows[0].contains("duplicates, missing-doi, missing-attachment"), msg=text)
+    assert_true(rows[0].contains("AAAA2345") && rows[0].contains("metadata candidate"), msg=text)
+    assert_eq(paths.length(), 3)
+  })
+}
+
+///|
+async test "check missing-doi JSON reports only DOI findings and snapshot provenance" {
+  let a = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"DOI\":\"not a DOI\"")
+  let b = cli_duplicate_row("BBBB2345", "\"itemType\":\"book\",\"DOI\":\" \"")
+  let attachment = cli_duplicate_row("ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\"")
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else if req.path.has_prefix("/api/users/0/items?") {
+      send_duplicate_page(conn, 3, "[\{attachment},\{b},\{a}]", schema_version="44")
+    } else { fail("unexpected check route") }
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check", "missing-doi", "--json"])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(result.stderr_text(), "")
+    assert_true(@json.parse(result.stdout_text()) is {
+      "data": [{ "key": "BBBB2345", "reasons": ["missing-doi"], "partners": [], .. }],
+      "meta": { "schema_version": 1, "library": "personal", "server_id": "duplicates-cli", "library_version": 9, "user_id": 17, .. },
+      .. }, msg=result.stdout_text())
+    assert_eq(paths.length(), 3)
+  })
+}
+
+///|
+async test "check missing-attachment refs feed directly to tag add dry-run" {
+  let a = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"tags\":[]")
+  let b = cli_duplicate_row("BBBB2345", "\"itemType\":\"book\"")
+  let attachment = cli_duplicate_row("ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"BBBB2345\",\"linkMode\":\"imported_url\"")
+  with_duplicate_cli((req, conn) => {
+    if req.path.has_prefix("/api/users/0/items?") {
+      send_duplicate_page(conn, 3, "[\{attachment},\{b},\{a}]")
+    } else if req.path == "/api/users/17/items/AAAA2345" {
+      send_duplicate_page(conn, 1, a, version="1")
+    } else if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else { fail("unexpected pipeline route: \{req.path}") }
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check", "missing-attachment", "--refs"])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is {
+      "data": ["AAAA2345"],
+      "meta": { "schema_version": 1, "library": "personal", "server_id": "duplicates-cli", "user_id": 17, .. },
+      ..
+    })
+    assert_eq(paths.length(), 2)
+    let input = home + "/refs.json"
+    @fs.write_binary(input, result.stdout_binary())
+    let preview = duplicate_process(exe, home, ["tag", "add", "待下载", "--stdin", "--dry-run", "--json"], stdin=FromFile(input))
+    assert_eq(preview.exit_code, 0, msg=preview.stderr_text() + preview.stdout_text())
+    assert_true(@json.parse(preview.stdout_text()) is {
+      "data": [{ "key": "AAAA2345", .. }],
+      "meta": { "tag": "待下载", "dry_run": true, .. },
+      ..
+    }, msg=preview.stdout_text())
+  })
+}
+
+///|
+async test "check strict changes only status and empty reports still succeed" {
+  let book = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"DOI\":\"10.42/fixture\"")
+  let attached = cli_duplicate_row("ATTA2345", "\"itemType\":\"attachment\",\"parentItem\":\"AAAA2345\",\"linkMode\":\"linked_file\"", group=true)
+  let group_book = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"DOI\":\"10.42/fixture\"", group=true)
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else if req.path.has_prefix("/api/users/0/items?") {
+      send_duplicate_page(conn, 1, "[\{book}]", schema_version="44")
+    } else if req.path.has_prefix("/api/groups/7/items?") {
+      send_duplicate_page(conn, 2, "[\{group_book},\{attached}]", schema_version="44")
+    } else { fail("unexpected check route") }
+  }, (exe, home, _) => {
+    let regular = duplicate_process(exe, home, ["check", "--json"])
+    let strict = duplicate_process(exe, home, ["check", "--strict", "--json"])
+    assert_eq(regular.exit_code, 0, msg=regular.stderr_text())
+    assert_eq(strict.exit_code, 6, msg=strict.stderr_text())
+    assert_eq(strict.stdout_binary(), regular.stdout_binary())
+    assert_eq(strict.stderr_binary(), regular.stderr_binary())
+    let empty = duplicate_process(exe, home, ["check", "--library", "group:007", "--strict", "--refs"])
+    assert_eq(empty.exit_code, 0, msg=empty.stderr_text())
+    assert_true(@json.parse(empty.stdout_text()) is { "data": [], "meta": { "library": "group:7", "user_id"? : None, .. }, .. })
+  })
+}
+
+///|
+async test "check duplicates --type limits both ends of a pair before matching" {
+  with_duplicate_cli((req, conn) => {
+    assert_true(req.path.has_prefix("/api/users/0/items?"))
+    send_duplicate_page(conn, 2, duplicate_personal_pair())
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check", "duplicates", "--type", "book", "--strict", "--keys"])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_eq(paths.length(), 2)
+  })
+}
+
+///|
+async test "check help and invalid options are offline and never disclose input" {
+  with_duplicate_cli((_, _) => fail("unexpected resource request"), (exe, home, paths) => {
+    for leaf in [[], ["duplicates"], ["missing-doi"], ["missing-attachment"]] {
+      let help = duplicate_process(exe, home, ["check", ..leaf, "--help"])
+      assert_eq(help.exit_code, 0)
+      for flag in ["--type", "--strict", "--library", "--refs", "--keys", "--json"] {
+        assert_true(help.stdout_text().contains(flag), msg=help.stdout_text())
+      }
+      let invalid = duplicate_process(exe, home, ["check", ..leaf, "--type", "SENSITIVE-UNKNOWN-TYPE"])
+      assert_eq(invalid.exit_code, 2)
+      assert_eq(invalid.stdout_binary(), b"")
+      assert_false(invalid.stderr_text().contains("SENSITIVE-UNKNOWN-TYPE"))
+      for flags in [["--json", "--refs"], ["--json", "--keys"], ["--keys", "--refs"]] {
+        let conflict = duplicate_process(exe, home, ["check", ..leaf, ..flags])
+        assert_eq(conflict.exit_code, 2)
+        assert_eq(conflict.stdout_binary(), b"")
+        assert_true(conflict.stderr_text().contains("zotctl check [duplicates|missing-doi|missing-attachment]"))
+      }
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "check emits no refs when a later page has a different schema at the same library version" {
+  let first = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"title\":\"PRIVATE_ROW_SENTINEL\"")
+  let second = cli_duplicate_row("BBBB2345", "\"itemType\":\"book\"")
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else if req.path.has_prefix("/api/users/0/items?start=0&") {
+      send_duplicate_page(conn, 2, "[\{first}]", schema_version="44")
+    } else if req.path.has_prefix("/api/users/0/items?start=1&") {
+      send_duplicate_page(conn, 2, "[\{second}]", schema_version="45")
+    } else { fail("unexpected check route") }
+  }, (exe, home, paths) => {
+    for action in [[], ["missing-doi"]] {
+      let result = duplicate_process(exe, home, ["check", ..action, "--refs", "--strict"])
+      assert_eq(result.exit_code, 1, msg=result.stderr_text())
+      assert_eq(result.stdout_binary(), b"")
+      assert_true(result.stderr_text().contains("Invalid Zotero response"))
+      assert_false(result.stderr_text().contains("PRIVATE_ROW_SENTINEL"))
+    }
+    assert_eq(paths.length(), 8)
+  })
+}
+
+///|
+async test "check missing-attachment preserves zero in nonempty personal refs" {
+  let row = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\"", account=0)
+  with_duplicate_cli((req, conn) => {
+    assert_true(req.path.has_prefix("/api/users/0/items?"))
+    send_duplicate_page(conn, 1, "[\{row}]")
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check", "missing-attachment", "--refs", "--strict"])
+    assert_eq(result.exit_code, 6, msg=result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is {
+      "data": ["AAAA2345"], "meta": { "user_id": 0, .. }, ..
+    })
+    assert_eq(paths.length(), 2)
+  })
+}
+
+///|
+async test "check refuses parent-only options before scanning a subcommand library" {
+  let row = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\"")
+  with_duplicate_cli((req, conn) => {
+    assert_true(req.path.has_prefix("/api/users/0/items?"))
+    send_duplicate_page(conn, 1, "[\{row}]")
+  }, (exe, home, paths) => {
+    for args in [
+      ["check", "--library=group:7", "missing-attachment", "--refs"],
+      ["check", "--strict", "missing-attachment", "--refs"],
+      ["check", "--keys", "missing-attachment", "--refs"],
+      ["check", "--type", "PRIVATE_TYPE_SENTINEL", "missing-attachment"],
+      ["check", "--json", "missing-attachment", "--refs"],
+      ["check", "--timeout", "2500", "missing-attachment"],
+      ["check", "--base-url", "http://synthetic:PRIVATE_URL_SENTINEL@reference.invalid/", "missing-attachment"],
+    ] {
+      let result = duplicate_process(exe, home, args)
+      assert_eq(result.exit_code, 2, msg="check must not fall back to the personal library")
+      assert_eq(result.stdout_binary(), b"")
+      assert_eq(result.stderr_text(), "Usage: zotctl check [duplicates|missing-doi|missing-attachment] [OPTIONS]; see zotctl check --help\n")
+    }
+    assert_true(paths.is_empty())
+    let global_config = home + "/check.toml"
+    @fs.write_text(global_config, "library = \"personal\"\n")
+    let valid = duplicate_process(exe, home, ["check", "--config", global_config, "missing-attachment", "--strict", "--refs"])
+    assert_eq(valid.exit_code, 6, msg=valid.stderr_text())
+    assert_true(@json.parse(valid.stdout_text()) is { "data": ["AAAA2345"], .. })
+    assert_eq(paths.length(), 2)
+  })
+}
+
+///|
+async test "check emits no refs when a restarted scan returns a different schema version" {
+  let first = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\",\"title\":\"PRIVATE_RETRY_SENTINEL\"")
+  let second = cli_duplicate_row("BBBB2345", "\"itemType\":\"book\"")
+  let mut page = 0
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+      return
+    }
+    let start = if page == 1 { 1 } else { 0 }
+    assert_true(req.path.has_prefix("/api/users/0/items?start=\{start}&"))
+    match page {
+      0 => send_duplicate_page(conn, 2, "[\{first}]", version="9", schema_version="44")
+      1 => send_duplicate_page(conn, 2, "[\{second}]", version="10", schema_version="44")
+      2 => send_duplicate_page(conn, 2, "[\{first},\{second}]", version="10", schema_version="45")
+      _ => fail("unexpected page after restarted scan")
+    }
+    page += 1
+  }, (exe, home, paths) => {
+    let result = duplicate_process(exe, home, ["check", "missing-doi", "--refs", "--strict"])
+    assert_eq(result.exit_code, 1, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(result.stderr_text().contains("Invalid Zotero response"))
+    assert_false(result.stderr_text().contains("PRIVATE_RETRY_SENTINEL"))
+    assert_eq(page, 3)
+    assert_eq(paths.length(), 5)
+  })
+}
+
+///|
+async test "check emits no partial refs when a later page has an active type missing from schema" {
+  let book = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\"")
+  let unknown = cli_duplicate_row("BBBB2345", "\"itemType\":\"PRIVATE_UNKNOWN_TYPE\"")
+  with_duplicate_cli((req, conn) => {
+    if req.path == "/api/schema" {
+      send_check_schema(conn)
+    } else if req.path.has_prefix("/api/users/0/items?start=0&") {
+      send_duplicate_page(conn, 2, "[\{book}]", schema_version="44")
+    } else if req.path.has_prefix("/api/users/0/items?start=1&") {
+      send_duplicate_page(conn, 2, "[\{unknown}]", schema_version="44")
+    } else { fail("unexpected check route") }
+  }, (exe, home, paths) => {
+    for action in [[], ["missing-doi"]] {
+      let result = duplicate_process(exe, home, ["check", ..action, "--refs", "--strict"])
+      assert_eq(result.exit_code, 1, msg="exit \{result.exit_code}: \{result.stderr_text()}")
+      assert_eq(result.stdout_binary(), b"")
+      assert_true(result.stderr_text().contains("Invalid Zotero response"))
+      assert_false(result.stderr_text().contains("PRIVATE_UNKNOWN_TYPE"))
+    }
+    assert_eq(paths.length(), 8)
   })
 }

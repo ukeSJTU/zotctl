@@ -35,16 +35,72 @@ const SCAN_ACTIVE_BIBLIOGRAPHY = "items.scan_active_bibliography"
 pub async fn Items::scan_active_bibliography(
   self : Items,
 ) -> BibliographySnapshot {
+  self.scan_library_check().items
+}
+
+///|
+/// A complete active bibliography scan with optional DOI and file evidence.
+/// `missing_doi` lists affected bibliography keys; `file_parents` contains
+/// parent keys named by direct file records, not necessarily bibliographies.
+///
+/// ```mbt check
+/// test {
+///   let has_file = (scan : @zotctl.LibraryCheckSnapshot, key : String) => {
+///     scan.file_parents.contains(key)
+///   }
+///   ignore(has_file)
+/// }
+/// ```
+pub struct LibraryCheckSnapshot {
+  items : BibliographySnapshot
+  file_parents : Set[String]
+  missing_doi : Set[String]
+}
+
+///|
+/// Scan one library without reading files, children endpoints, or credentials.
+/// `item_type` limits bibliography entries, not the attachment evidence scan.
+/// `doi` binds the scan to the discovered schema version and requires a DOI
+/// declaration for every checked type. It also supplies the effective DOI in
+/// each bibliography. An unfiltered DOI scan rejects any active item whose
+/// type the SDK cannot classify. Unrequested evidence sets are empty.
+///
+/// ```mbt check
+/// test {
+///   let items = @zotctl.Client::new().personal_library().items()
+///   let scan : async () -> @zotctl.LibraryCheckSnapshot = () => {
+///     items.scan_library_check(files=true)
+///   }
+///   ignore(scan)
+/// }
+/// ```
+pub async fn Items::scan_library_check(
+  self : Items,
+  files~ : Bool = false,
+  doi~ : Bool = false,
+  item_type? : String,
+) -> LibraryCheckSnapshot {
+  let operation = SCAN_ACTIVE_BIBLIOGRAPHY
+  if item_type is Some(kind) &&
+    !((classify(kind, Map([])) catch { _ => Unknown }) is Bibliography(_)) {
+    raise diagnostic(InputError, operation~)
+  }
   let client = self.library.client
   let library = self.library.target_id()
+  let schema = if doi {
+    Some(client.schema_at(client.discover_server(strict_instance=true)))
+  } else {
+    None
+  }
   let (server_id, headers) = client.bound_headers(strict_instance=true)
-  let operation = SCAN_ACTIVE_BIBLIOGRAPHY
   let query = ItemQuery::new()
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   guard server_id.safe_for_report() else { raise invalid }
   let mut anchor = NoPersonalUser
   for _ in 0..<2 {
     let entries = []
+    let file_parents : Set[String] = Set([])
+    let mut has_unclassified_active_type = false
     let keys : Set[String] = Set([])
     let mut users = NoPersonalUser
     for start = 0, limit = 100, expected = None {
@@ -57,6 +113,7 @@ pub async fn Items::scan_active_bibliography(
           headers,
           require_instance_on_success: true,
         },
+        catalog_version?=schema.map(value => value.zotero_schema_version),
         strict_instance=true,
       )
       let page = decode_page(
@@ -88,13 +145,28 @@ pub async fn Items::scan_active_bibliography(
           None | Some(False) => true
           _ => raise invalid
         }
+        if files && active && item.data is Attachment {
+          match fields.get("linkMode") {
+            Some(String("imported_file" | "imported_url" | "linked_file")) =>
+              if item.parent_key(operation~) is Some(parent) {
+                file_parents.insert(parent.0)
+              }
+            Some(String("linked_url" | "embedded_image")) => ()
+            _ => raise invalid
+          }
+        }
+        if active && !drift && doi && item_type is None && item.data is Unknown {
+          has_unclassified_active_type = true
+        }
         if item.data is Bibliography(data) {
           let normalized = scan_bibliography_aliases(
             item.item_type,
             fields,
             data,
           )
-          if active && !drift {
+          if active &&
+            !drift &&
+            item_type.unwrap_or(item.item_type) == item.item_type {
             entries.push({ ..item, data: Bibliography(normalized), })
           }
         }
@@ -103,12 +175,21 @@ pub async fn Items::scan_active_bibliography(
         break
       }
       guard page.next_start is Some(next) else {
+        guard !has_unclassified_active_type else { raise invalid }
+        let missing_doi = match schema {
+          Some(schema) => apply_scan_doi_evidence(schema, entries, invalid)
+          None => Set([])
+        }
         return {
-          entries,
-          library,
-          server_id,
-          user_id: users.selection_user_id(operation),
-          version: page.version,
+          items: {
+            entries,
+            library,
+            server_id,
+            user_id: users.selection_user_id(operation),
+            version: page.version,
+          },
+          file_parents,
+          missing_doi,
         }
       }
       continue next,

@@ -17,9 +17,12 @@ fn duplicate_row(
 async fn with_duplicate_pages(
   pages : Array[(String, String, Array[Json])],
   check : async (@sdk.Client, Array[String]) -> Unit,
+  schema? : Json,
+  schema_version~ : String = "44",
 ) -> Unit {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let paths = []
+  let mut page_index = 0
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true, () => {
       server.run_forever((request, conn) => {
@@ -34,7 +37,7 @@ async fn with_duplicate_pages(
         let headers : Map[@http.CaseInsensitiveString, String] = {
           "X-Zotero-Version": "10.0.11",
           "Zotero-API-Version": "3",
-          "Zotero-Schema-Version": "44",
+          "Zotero-Schema-Version": schema_version,
           "Zotero-Server-ID": "duplicates-sdk",
         }
         if request.path == "/api/" {
@@ -44,14 +47,21 @@ async fn with_duplicate_pages(
             request.headers.get("Zotero-Server-ID"),
             Some("duplicates-sdk"),
           )
-          guard pages.get(paths.length()) is Some((version, total, rows)) else {
-            fail("unexpected resource request")
-          }
           paths.push(request.path)
-          headers["Last-Modified-Version"] = version
-          headers["Total-Results"] = total
-          conn.send_response(200, "Fixture", extra_headers=headers)
-          conn.text.write(Json::array(rows).stringify())
+          if request.path == "/api/schema" {
+            guard schema is Some(doc) else { fail("unexpected Schema request") }
+            conn.send_response(200, "Fixture", extra_headers=headers)
+            conn.text.write(doc.stringify())
+          } else {
+            guard pages.get(page_index) is Some((version, total, rows)) else {
+              fail("unexpected resource request")
+            }
+            page_index += 1
+            headers["Last-Modified-Version"] = version
+            headers["Total-Results"] = total
+            conn.send_response(200, "Fixture", extra_headers=headers)
+            conn.text.write(Json::array(rows).stringify())
+          }
         }
         conn.end_response()
       })

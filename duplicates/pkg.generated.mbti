@@ -8,6 +8,8 @@ import {
 // Values
 pub async fn check_library(@zotctl.Library) -> DuplicateReport
 
+pub async fn check_library_rules(@zotctl.Library, rules? : ArrayView[CheckRule], item_type? : String) -> CheckReport
+
 pub fn find_matches(ArrayView[MatchInput]) -> Array[MatchPair]
 
 pub fn normalize_doi(String) -> Doi
@@ -15,6 +17,26 @@ pub fn normalize_doi(String) -> Doi
 // Errors
 
 // Types and methods
+pub struct CheckEntry {
+  key : @zotctl.ItemKey
+  reasons : Array[CheckRule]
+  partners : Array[DuplicatePartner]
+}
+
+pub struct CheckReport {
+  server_id : @zotctl.ServerId
+  library : @zotctl.LibraryId
+  user_id : Int64?
+  version : @zotctl.LibraryVersion
+  entries : Array[CheckEntry]
+}
+
+pub(all) enum CheckRule {
+  Duplicates
+  MissingDoi
+  MissingAttachment
+}
+
 pub enum Doi {
   Missing
   Invalid

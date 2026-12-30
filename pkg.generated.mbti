@@ -5,6 +5,7 @@ import {
   "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
+  "moonbitlang/core/set",
 }
 
 // Values
@@ -737,6 +738,7 @@ pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePrevie
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
 pub async fn Items::scan_active_bibliography(Self) -> BibliographySnapshot
+pub async fn Items::scan_library_check(Self, files? : Bool, doi? : Bool, item_type? : String) -> LibraryCheckSnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 
@@ -785,6 +787,12 @@ pub fn Library::items(Self) -> Items
 pub fn Library::notes(Self) -> Notes
 pub async fn Library::reading_resources(Self) -> ReadingResources
 pub fn Library::tags(Self) -> Tags
+
+pub struct LibraryCheckSnapshot {
+  items : BibliographySnapshot
+  file_parents : @set.Set[String]
+  missing_doi : @set.Set[String]
+}
 
 pub enum LibraryEntry {
   Personal
