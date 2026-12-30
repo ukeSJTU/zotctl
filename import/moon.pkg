@@ -1,7 +1,9 @@
 import {
   "ukeSJTU/zotctl" @sdk,
   "ukeSJTU/zotctl/duplicates",
+  "ukeSJTU/zotctl/doi",
   "moonbitlang/core/json",
+  "moonbitlang/core/string",
   "moonbitlang/core/encoding/utf8",
 }
 

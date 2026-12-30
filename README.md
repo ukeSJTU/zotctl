@@ -176,21 +176,56 @@ For a personal-library example using a synthetic loopback service, run
 `moon test --target native ./preview` from `examples/writing`. See also the
 [independent group child-note preview example](examples/groups/groups_test.mbt).
 
-## Import Zotero JSON
+## Import DOI, CSL JSON, or Zotero JSON
 
 ```sh
-zotctl import --file books.json --library group:7 --collection 'name:Reading' \
-  --tag 'C++' --tag '||' --dry-run --json
-zotctl import --file books.json --library group:7 --on-existing skip
-zotctl import --stdin --format zotero --non-interactive < books.json
+zotctl import --doi 10.1038/nature14539 --collection 'name:Reading' --dry-run --json
+zotctl import --file dois.txt --format doi --library group:7 --tag '待读'
+zotctl import --stdin --format csljson --non-interactive < references.json
+zotctl import --file books.json --format zotero --library group:7 --on-existing skip
 ```
 
-Supply one editable Zotero bibliographic object or a JSON array in UTF-8.
-Zotctl reads through EOF and rejects malformed documents and duplicate JSON
-keys. Use `--format zotero` when it cannot infer the format; wrapped API
-responses, CSL JSON, DOI lists, notes, and attachments are not import formats.
-Source `key` and `version` are never used as target identity. This command
-does not resolve DOIs or fetch URLs. A selected collection and manual tags
+Choose exactly one of `--doi DOI`, `--file PATH`, or `--stdin`. Input is UTF-8
+and read through EOF. DOI lists use one bare DOI, `doi:` prefix, or DOI resolver
+URL per line (LF or CRLF). An interior blank line is a failed row; an explicitly
+formatted empty file is an empty batch. `--doi` is a single value without line
+breaks. JSON accepts one item or an array, not a wrapped API response, and
+rejects duplicate keys or trailing content before making requests. When `--format`
+is omitted, all recognizable object rows must indicate the same format by
+`itemType` (Zotero) or `type` without `itemType` (CSL), or every text line must be
+recognizable as a DOI. Non-object rows in a recognizable JSON array still report
+at their original positions. Use `--format` for ambiguous or empty input.
+
+JSON imports use supplied metadata without a DOI service request. DOI input
+only uses DOI content negotiation for valid first occurrences not found anywhere
+in the target library. Each lookup sends only that DOI to the resolver and trusted
+registration agencies; no Zotero headers, credentials, or library data are sent.
+The effective CLI timeout also applies to each DOI attempt. Arbitrary URLs are
+not fetched, and returned metadata cannot change the requested DOI identity.
+
+| CSL `type` | Zotero `itemType` | CSL `container-title` |
+| --- | --- | --- |
+| `article-journal` | `journalArticle` | `publicationTitle` |
+| `book` | `book` | Review if nonempty; `collection-title` instead maps to `series` |
+| `chapter` | `bookSection` | `bookTitle` |
+| `paper-conference` | `conferencePaper` | `proceedingsTitle` |
+
+Other CSL types need review. The mapper preserves title, DOI, ordered personal
+(`family`/`given`) and institutional (`literal`) authors, and one legal `issued`
+`date-parts` entry at its supplied year/month/day precision. It maps pages, volume,
+issue, publisher/place, ISBN, ISSN, URL, abstract, language, series, and journal
+abbreviations when the target schema accepts those fields. Date ranges, unmapped
+bibliographic data or author details, and incompatible fields need review instead
+of truncation. A well-formed range or literal date can still supply its first
+usable year for duplicate matching. Malformed rows fail before reserving a DOI
+in the batch. Source `id`, `key`, and `version` never establish target identity.
+Known registry-only timestamps, source/member/prefix, reference counts and lists,
+links/resources, licenses, content domain and score can be omitted with an
+`ignored_service_metadata` warning. Redundant publication dates and author order
+hints can also be omitted; distinct dates or substantive unmapped fields need
+review. The preview contains only the proposed mapped fields, not raw responses.
+
+A selected collection and manual tags
 are added only to new items; literal tags must not contain controls or
 require trimming. An existing tag keeps its type when its trimmed name matches.
 If Unicode normalization could make an appended tag replace an automatic tag,
@@ -204,20 +239,23 @@ its trash, not just the destination collection. One active exact DOI match
 is skipped without modification. Recycled or multiple exact matches and
 possible metadata matches are for review: nothing is restored or overwritten.
 Repeated DOIs in one input refer to the first eligible row, including when
-that first row needs review. Zotero normalizes stored Unicode. When the DOI
-would be written with non-ASCII characters, the importer asks for review
-rather than create an item it cannot reliably recognize on a rerun. An exact
-stored match still skips; ASCII percent-encoded DOI URLs are kept as written.
-Preview and plans without writes do not read
-credentials. `--stdin` never opens an authorization prompt.
+that first row needs review or fails. A resolved DOI is written in its normalized
+input spelling only if storage is stable under Zotero normalization. In particular,
+non-ASCII stored DOI text needs review before creation; exact stored matches still
+skip. ASCII percent-encoded DOI URLs in JSON are kept as written. Preview may
+perform read-only library and DOI requests but never loads credentials, prompts,
+or writes. Plans without creates do not load credentials, and `--stdin` never
+opens an authorization prompt.
 
 Each write batch contains at most 50 creates and uses the checked library
-version as a precondition. Zotctl checks again before authorizing and before
-dispatching; a new invocation builds a fresh plan. Zotero checks the condition
+version as a precondition. Zotctl rechecks the captured target after DOI
+resolution and again before authorizing and before dispatching. A new invocation
+builds a fresh plan. Zotero checks the condition
 at the start of a batch, not atomically with every save, so another writer
 can still race within the batch. A new empty personal library may expose no
-account ID; its first write can only be bound to the instance and the local
-personal route. After observing a positive ID, the importer uses that numeric
+account ID; the importer cannot prove the account remained the same if neither
+observation exposes an ID. A first write can only be bound to the instance and
+the local personal route in that case. After observing a positive ID, the importer uses that numeric
 account route. A response loss leaves `unknown` evidence for inspection.
 Without an observed personal account or a trusted receipt identifying it, Zotctl
 leaves the result unchecked. Read-back candidates are not proof that this write
@@ -226,7 +264,9 @@ blindly replay. Later batches can be left `not_dispatched` while earlier
 confirmed results remain in the report.
 
 Reports are written to stdout; `--json` emits `data` in input order plus
-`meta.dry_run` and the number actually written. Preview creates do not count
+`meta.format`, `meta.dry_run`, and the number actually written. DOI results include
+the observed service and a classified reason and HTTP status when available.
+Preview creates do not count
 as writes. Complete imports and successful skips exit 0; an incomplete
 report (including failed, review, or unknown rows) exits 5. Missing
 permission without a dispatch exits 3; initial usage, service, and target
@@ -238,10 +278,13 @@ For the independent SDK, see the [offline example](examples/import/main.mbt):
 (cd examples/import && moon run --target native --release --deny-warn .)
 ```
 
-It runs a synthetic loopback service, parses a snapshot with `ImportInput`,
+It runs a synthetic loopback service, parses CSL with `ImportInput::parse`,
 plans with `plan_import`, submits via a per-batch authorization callback, and
-reads the result back independently. Keep the single-use `ImportOperation`
-to inspect its `report()` after cancellation.
+reads the result back independently. Use `map_csl` for offline conversion of
+one CSL row before target schema and matching checks. The plan retains original
+input (`source_rows`) and separately exposes successful lookups (`resolved_csl`)
+for SDK review. Keep the single-use `ImportOperation` to inspect its `report()`
+after cancellation.
 
 ## Create a bibliographic item
 

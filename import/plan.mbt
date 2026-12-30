@@ -45,9 +45,11 @@ pub enum ImportIssue {
   InvalidRow
   UnavailableCollection
   InvalidDoi
+  DoiResolutionFailed
   UnstableDoi
   UncertainTagName
   UnsupportedType
+  UnmappedCslField
   IncompleteMetadata
   ExactMatches
   MetadataMatches
@@ -55,11 +57,15 @@ pub enum ImportIssue {
 
 ///|
 /// One ordered import decision and the outbound data, if creation is planned.
+/// `resolution_source` is present only when a DOI service was identified;
+/// `resolution_failure` contains the classified lookup failure, if any.
 ///
 /// ```mbt check
 /// test {
-///   let position = (entry : @import.ImportEntry) => entry.index
-///   ignore(position)
+///   let evidence = (entry : @import.ImportEntry) => {
+///     (entry.index, entry.resolution_source, entry.resolution_failure)
+///   }
+///   ignore(evidence)
 /// }
 /// ```
 pub struct ImportEntry {
@@ -69,6 +75,9 @@ pub struct ImportEntry {
   key : @sdk.ItemKey?
   write : Json?
   candidates : Array[ImportCandidate]
+  resolution_failure : @doi.Failure?
+  resolution_source : @doi.Source?
+  ignored_service_metadata : Bool
 }
 
 ///|
@@ -100,6 +109,27 @@ pub fn ImportPlan::source_rows(self : ImportPlan) -> Array[Json] {
 }
 
 ///|
+/// Return a copy of the successful resolver's original CSL, before mapping.
+/// Offline input and skipped or failed lookups have no resolved record.
+///
+/// ```mbt check
+/// test {
+///   let record = (plan : @import.ImportPlan) => plan.resolved_csl(0)
+///   ignore(record)
+/// }
+/// ```
+pub fn ImportPlan::resolved_csl(self : ImportPlan, index : Int32) -> Json? {
+  self.rows
+  .get(index)
+  .bind(row => row.resolved_csl)
+  .map(text => {
+    @json.parse(text, preserve_number_repr=true) catch {
+      _ => abort("resolved CSL could not be read")
+    }
+  })
+}
+
+///|
 /// Return the selected instance, library, account observation and version.
 ///
 /// ```mbt check
@@ -122,6 +152,10 @@ priv struct PlannedImportRow {
   key : @sdk.ItemKey?
   draft : @sdk.NewItem?
   candidates : Array[ImportCandidate]
+  resolution_failure : @doi.Failure?
+  resolution_source : @doi.Source?
+  ignored_service_metadata : Bool
+  resolved_csl : String?
 }
 
 ///|
@@ -131,8 +165,19 @@ fn planned_row(
   draft~ : @sdk.NewItem? = None,
   key~ : @sdk.ItemKey? = None,
   candidates~ : Array[ImportCandidate] = [],
+  resolution_failure? : @doi.Failure,
 ) -> PlannedImportRow {
-  { action, issue, key, draft, candidates, }
+  {
+    action,
+    issue,
+    key,
+    draft,
+    candidates,
+    resolution_failure,
+    resolution_source: resolution_failure.bind(failure => failure.source),
+    ignored_service_metadata: false,
+    resolved_csl: None,
+  }
 }
 
 ///|
@@ -155,17 +200,22 @@ pub fn ImportPlan::entries(self : ImportPlan) -> Array[ImportEntry] {
     },
     write: row.draft.map(item => item.to_json()),
     candidates: row.candidates.copy(),
+    resolution_failure: row.resolution_failure,
+    resolution_source: row.resolution_source,
+    ignored_service_metadata: row.ignored_service_metadata,
   })
 }
 
 ///|
 /// Plan an import using the selected library. This does not authorize a write.
+/// A supplied resolver is used only for DOI-list rows with no exact hit;
+/// otherwise the default resolver is used for those lookups.
 ///
 /// ```mbt check
 /// test {
 ///   let library = @sdk.Client::new().personal_library()
 ///   let plan : async (@import.ImportInput) -> @import.ImportPlan = input => {
-///     @import.plan_import(library, input)
+///     @import.plan_import(library, input, resolver=@doi.Resolver::new())
 ///   }
 ///   ignore(plan)
 /// }
@@ -175,6 +225,7 @@ pub async fn plan_import(
   input : ImportInput,
   tags~ : ArrayView[String] = [],
   collection? : @sdk.CollectionSelector,
+  resolver? : @doi.Resolver,
 ) -> ImportPlan {
   let tags = tags.to_owned()
   let collection = collection.map(selector => {
@@ -201,7 +252,10 @@ pub async fn plan_import(
   let scan = library.items().scan_import(with_schema=true)
   let raw_rows = input.rows()
   let (snapshot, destination) = if collection is Some(_) ||
-    raw_rows.iter().any(row => row is { "collections": [_, ..], .. }) {
+    (
+      input.format is ZoteroJson &&
+      raw_rows.iter().any(row => row is { "collections": [_, ..], .. })
+    ) {
     scan.bind_collections(selector?=collection)
   } else {
     (scan, None)
@@ -227,38 +281,46 @@ pub async fn plan_import(
   }
   let remaining : Set[Int32] = Set([])
   let first_by_doi : Map[String, Int32] = Map([])
-  let rows = raw_rows.mapi((index, row) => {
-    let prepared = schema.prepare_import_draft(row) catch {
-      @sdk.ClientError(failure) if failure.reason is InputError =>
-        return planned_row(Failed, issue=Some(InvalidRow))
-      error => raise error
-    }
-    guard prepared.data.collections
-      .iter()
-      .all(key => snapshot.contains_collection(key)) else {
-      return planned_row(Failed, issue=Some(UnavailableCollection))
-    }
-    let metadata = @duplicates.MatchInput::from_bibliography(prepared.data)
+  fn exact_decision(
+    index : Int32,
+    metadata : @duplicates.MatchInput,
+    invalid : ImportAction,
+  ) -> PlannedImportRow? {
     match metadata.doi {
-      Invalid => return planned_row(Review, issue=Some(InvalidDoi))
+      Invalid => Some(planned_row(invalid, issue=Some(InvalidDoi)))
       Valid(doi) => {
         if first_by_doi.get(doi) is Some(first) {
-          return planned_row(Duplicate(first))
+          return Some(planned_row(Duplicate(first)))
         }
         first_by_doi[doi] = index
         if library_by_doi.get(doi) is Some(candidates) {
           inputs[index] = metadata
-          return match candidates {
-            [ExactLibraryCandidate(key, false)] =>
-              planned_row(Existing, key=Some(key), candidates~)
-            _ => planned_row(Review, issue=Some(ExactMatches), candidates~)
-          }
+          return Some(
+            match candidates {
+              [ExactLibraryCandidate(key, false)] =>
+                planned_row(Existing, key=Some(key), candidates~)
+              _ => planned_row(Review, issue=Some(ExactMatches), candidates~)
+            },
+          )
         }
+        None
       }
-      Missing => ()
+      Missing => None
+    }
+  }
+  let pending_dois : Array[(Int32, String)] = []
+  fn finish_row(
+    index : Int32,
+    metadata : @duplicates.MatchInput,
+    prepared : @sdk.ImportDraft?,
+    issue : ImportIssue?,
+  ) -> PlannedImportRow {
+    guard !(issue is Some(InvalidRow)) else {
+      return planned_row(Failed, issue~)
     }
     inputs[index] = metadata
     remaining.insert(index)
+    guard prepared is Some(prepared) else { return planned_row(Review, issue~) }
     guard prepared.mapped else {
       return planned_row(Review, issue=Some(UnsupportedType))
     }
@@ -277,7 +339,89 @@ pub async fn plan_import(
       return planned_row(Review, issue=Some(UncertainTagName))
     }
     planned_row(Create, draft=Some(draft))
+  }
+  let rows = raw_rows.mapi((index, row) => {
+    if input.format is DoiList {
+      guard row is String(doi) else { abort("DOI text row") }
+      let metadata = @duplicates.MatchInput::new(doi~)
+      if exact_decision(index, metadata, Failed) is Some(decision) {
+        return decision
+      }
+      if metadata.doi is Valid(_) {
+        pending_dois.push((index, doi))
+        return planned_row(Failed, issue=Some(DoiResolutionFailed))
+      }
+      return planned_row(Failed, issue=Some(InvalidDoi))
+    }
+    if input.format is CslJson {
+      let csl = prepare_csl_import(schema, row)
+      let decision = if csl.issue is Some(InvalidRow) {
+        planned_row(Failed, issue=csl.issue)
+      } else if csl.issue is Some(InvalidDoi) {
+        planned_row(Review, issue=csl.issue)
+      } else if exact_decision(index, csl.metadata, Review) is Some(decision) {
+        decision
+      } else {
+        finish_row(index, csl.metadata, csl.draft, csl.issue)
+      }
+      return {
+        ..decision,
+        ignored_service_metadata: csl.ignored_service_metadata,
+      }
+    }
+    let prepared = schema.prepare_import_draft(row) catch {
+      @sdk.ClientError(failure) if failure.reason is InputError =>
+        return planned_row(Failed, issue=Some(InvalidRow))
+      error => raise error
+    }
+    guard prepared.data.collections
+      .iter()
+      .all(key => snapshot.contains_collection(key)) else {
+      return planned_row(Failed, issue=Some(UnavailableCollection))
+    }
+    let metadata = @duplicates.MatchInput::from_bibliography(prepared.data)
+    if exact_decision(index, metadata, Review) is Some(decision) {
+      return decision
+    }
+    finish_row(index, metadata, Some(prepared), None)
   })
+  if !pending_dois.is_empty() {
+    let resolver = match resolver {
+      Some(resolver) => resolver
+      None => @doi.Resolver::new()
+    }
+    let raw = pending_dois.map(entry => entry.1)
+    let resolved = resolver.resolve_many(raw[:])
+    snapshot.revalidate()
+    for index, resolution in resolved {
+      let position = pending_dois[index].0
+      match resolution.outcome {
+        Failed(failure) => {
+          let action : ImportAction = match failure.reason {
+            DoiConflict | InvalidRecordDoi => Review
+            _ => Failed
+          }
+          rows[position] = planned_row(
+            action,
+            issue=Some(DoiResolutionFailed),
+            resolution_failure=failure,
+          )
+        }
+        Resolved(record) => {
+          guard resolution.normalized_doi is Some(doi) else {
+            abort("resolved DOI without a normalized value")
+          }
+          let csl = prepare_csl_import(schema, record.csl, doi~)
+          rows[position] = {
+            ..finish_row(position, csl.metadata, csl.draft, csl.issue),
+            resolution_source: Some(record.source),
+            resolved_csl: Some(record.csl.stringify()),
+            ignored_service_metadata: csl.ignored_service_metadata,
+          }
+        }
+      }
+    }
+  }
   for
     pair in @duplicates.find_matches(
       inputs,

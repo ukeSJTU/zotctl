@@ -4,14 +4,19 @@ package "ukeSJTU/zotctl/import"
 import {
   "moonbitlang/core/json",
   "ukeSJTU/zotctl",
+  "ukeSJTU/zotctl/doi",
 }
 
 // Values
-pub async fn plan_import(@zotctl.Library, ImportInput, tags? : ArrayView[String], collection? : @zotctl.CollectionSelector) -> ImportPlan
+pub fn map_csl(@json.Json) -> CslMapping
+
+pub async fn plan_import(@zotctl.Library, ImportInput, tags? : ArrayView[String], collection? : @zotctl.CollectionSelector, resolver? : @doi.Resolver) -> ImportPlan
 
 // Errors
 pub suberror InputError {
   InvalidZoteroJson
+  InvalidDoiList
+  InvalidCslJson
   AmbiguousImportFormat
   InvalidImportTag
 }
@@ -22,6 +27,12 @@ pub suberror OperationError {
 }
 
 // Types and methods
+pub struct CslMapping {
+  write : @json.Json?
+  issue : ImportIssue?
+  ignored_service_metadata : Bool
+}
+
 pub enum ImportAction {
   Create
   Existing
@@ -43,9 +54,20 @@ pub struct ImportEntry {
   key : @zotctl.ItemKey?
   write : @json.Json?
   candidates : Array[ImportCandidate]
+  resolution_failure : @doi.Failure?
+  resolution_source : @doi.Source?
+  ignored_service_metadata : Bool
+}
+
+pub(all) enum ImportFormat {
+  ZoteroJson
+  CslJson
+  DoiList
 }
 
 type ImportInput
+pub fn ImportInput::format(Self) -> ImportFormat
+pub fn ImportInput::parse(BytesView, format? : ImportFormat) -> Self raise InputError
 pub fn ImportInput::parse_zotero(BytesView, explicit_format? : Bool) -> Self raise InputError
 pub fn ImportInput::rows(Self) -> Array[@json.Json]
 
@@ -53,9 +75,11 @@ pub enum ImportIssue {
   InvalidRow
   UnavailableCollection
   InvalidDoi
+  DoiResolutionFailed
   UnstableDoi
   UncertainTagName
   UnsupportedType
+  UnmappedCslField
   IncompleteMetadata
   ExactMatches
   MetadataMatches
@@ -69,10 +93,12 @@ pub async fn ImportOperation::submit(Self, async () -> @zotctl.Authorization?) -
 type ImportPlan
 pub fn ImportPlan::entries(Self) -> Array[ImportEntry]
 pub fn ImportPlan::operation(Self) -> ImportOperation
+pub fn ImportPlan::resolved_csl(Self, Int32) -> @json.Json?
 pub fn ImportPlan::source_rows(Self) -> Array[@json.Json]
 pub fn ImportPlan::target(Self) -> (@zotctl.ServerId, @zotctl.LibraryId, Int64?, @zotctl.LibraryVersion)
 
 pub struct ImportReport {
+  format : ImportFormat
   entries : Array[ImportResult]
   failure : @zotctl.Failure?
   authorization_missing : Bool

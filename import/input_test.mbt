@@ -1,4 +1,53 @@
 ///|
+test "ImportInput infers CSL JSON without discarding malformed rows" {
+  let input = @import.ImportInput::parse(b"[null,{\"type\":\"book\"}]")
+  assert_true(input.format() is CslJson)
+  assert_true(input.rows() is [Null, { "type": String("book"), .. }])
+}
+
+///|
+test "ImportInput preserves DOI list positions, CRLF and final terminators" {
+  let input = @import.ImportInput::parse(
+    b"10.42/First\r\n\r\n doi:10.42/Second \n",
+    format=DoiList,
+  )
+  assert_true(
+    input.rows()
+    is [String("10.42/First"), String(""), String(" doi:10.42/Second ")],
+  )
+  assert_true(@import.ImportInput::parse(b"", format=DoiList).rows().is_empty())
+}
+
+///|
+test "ImportInput only infers DOI when every row is a recognized DOI" {
+  let input = @import.ImportInput::parse(
+    b"10.42/First\nhttps://doi.org/10.42/Second%3F\n",
+  )
+  assert_true(input.format() is DoiList)
+  for
+    bytes in [
+      b"10.42/First\n\n10.42/Second", b"10.42/First\n{\"DOI\":\"10.42/Second\"}",
+      b"{\"DOI\":\"10.42/First\"",
+    ] {
+    let parsed = Ok(@import.ImportInput::parse(bytes)) catch { e => Err(e) }
+    assert_true(parsed is Err(@import.AmbiguousImportFormat))
+  }
+}
+
+///|
+test "ImportInput explicit CSL rejects duplicate keys, trailing content and malformed UTF-8" {
+  for
+    bytes in [
+      b"{\"type\":\"book\",\"type\":\"chapter\"}", b"{\"type\":\"book\"} true", b"{\"type\":\"book\",\"title\":\"\xff\"}",
+    ] {
+    let parsed = Ok(@import.ImportInput::parse(bytes, format=CslJson)) catch {
+      e => Err(e)
+    }
+    assert_true(parsed is Err(@import.InvalidCslJson))
+  }
+}
+
+///|
 test "ImportInput::parse_zotero rejects duplicate keys in nested fields without echoing the input" {
   let parsed = Ok(
     @import.ImportInput::parse_zotero(

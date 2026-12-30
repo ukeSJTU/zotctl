@@ -24,13 +24,14 @@ fn parsing_import(args : Array[String]) -> Bool {
 fn import_command() -> @clap.Command {
   local_options(
     @clap.Command::new("import").about(
-      "Import editable Zotero JSON from --file PATH or --stdin. Skips exact existing items and reports uncertain matches. --dry-run never reads credentials or writes.",
+      "Import DOI metadata or editable Zotero/CSL JSON. Choose --doi DOI, --file PATH, or --stdin. Skips exact existing items. --dry-run never reads credentials or writes.",
     ),
   )
   .arg(@clap.Arg::new("file").long("file").value_name("PATH"))
   .arg(@clap.Arg::new("stdin").long("stdin").action(SetTrue))
+  .arg(@clap.Arg::new("doi").long("doi").value_name("DOI"))
   .arg(@clap.Arg::new("library").long("library").value_name("TARGET"))
-  .arg(@clap.Arg::new("format").long("format").value_name("zotero"))
+  .arg(@clap.Arg::new("format").long("format").value_name("doi|csljson|zotero"))
   .arg(@clap.Arg::new("collection").long("collection").value_name("SELECTOR"))
   .arg(@clap.Arg::new("tag").long("tag").value_name("NAME").action(Append))
   .arg(@clap.Arg::new("on-existing").long("on-existing").value_name("skip"))
@@ -42,17 +43,37 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
   let json = options.get_flag("json")
   let stdin = options.get_flag("stdin")
   let path = options.get_one("file")
-  let format = options.get_one("format")
-  guard valid_note_args() && stdin != (path is Some(_)) else {
+  let doi = options.get_one("doi")
+  guard valid_note_args() &&
+    (stdin, path, doi)
+    is ((true, None, None) | (false, Some(_), None) | (false, None, Some(_))) else {
     return report(
-      json, "INVALID_INPUT", "Choose exactly one of --stdin or --file PATH with valid UTF-8 options",
+      json, "INVALID_INPUT", "Choose exactly one of --doi DOI, --file PATH, or --stdin with valid UTF-8 options",
       2,
     )
   }
-  guard format is (None | Some("zotero")) &&
-    options.get_one("on-existing") is (None | Some("skip")) else {
+  let format : @importer.ImportFormat? = match options.get_one("format") {
+    Some("zotero") => Some(ZoteroJson)
+    Some("csljson") => Some(CslJson)
+    Some("doi") => Some(DoiList)
+    None => if doi is Some(_) { Some(DoiList) } else { None }
+    _ =>
+      return report(
+        json, "INVALID_INPUT", "Supported formats: doi, csljson, zotero", 2,
+      )
+  }
+  guard options.get_one("on-existing") is (None | Some("skip")) else {
     return report(
-      json, "INVALID_INPUT", "Only --format zotero and --on-existing skip are supported",
+      json, "INVALID_INPUT", "Only --on-existing skip is supported", 2,
+    )
+  }
+  if doi is Some(value) &&
+    (
+      !(format is Some(DoiList)) ||
+      value.iter().any(c => c is ('\r' | '\n' | '\u{2028}' | '\u{2029}'))
+    ) {
+    return report(
+      json, "INVALID_INPUT", "--doi requires one value without line breaks and is compatible only with --format doi",
       2,
     )
   }
@@ -61,7 +82,9 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
         return report(json, "INVALID_INPUT", "Invalid collection selector", 2)
     }
   let bytes = try {
-    if path is Some(path) {
+    if doi is Some(value) {
+      @utf8.encode(value + "\n")
+    } else if path is Some(path) {
       @fs.read_binary(path)
     } else {
       @stdio.stdin.read_all()
@@ -69,17 +92,15 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
   } catch {
     _ => return report(json, "IO_ERROR", "Cannot read import input", 1)
   }
-  let input = @importer.ImportInput::parse_zotero(
-    bytes,
-    explicit_format=format is Some(_),
-  ) catch {
+  let input = @importer.ImportInput::parse(bytes, format?) catch {
     @importer.AmbiguousImportFormat =>
       return report(
-        json, "INVALID_INPUT", "Ambiguous input; specify --format zotero", 2,
+        json, "INVALID_INPUT", "Cannot infer input; specify --format doi, csljson, or zotero",
+        2,
       )
     _ =>
       return report(
-        json, "INVALID_INPUT", "Expected one complete UTF-8 Zotero JSON object or array with unique keys",
+        json, "INVALID_INPUT", "Expected complete UTF-8 import input; JSON must be one object or array with unique keys",
         2,
       )
   }
@@ -87,7 +108,22 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
   let client = request_client(settings)
   let (library, name) = item_library(settings, client)
   let tags = options.get_many("tag").unwrap_or([])
-  let plan = @importer.plan_import(library, input, collection?, tags=tags[:]) catch {
+  let resolver = if input.format() is DoiList {
+    Some(
+      @doi.Resolver::new(
+        timeout_ms=@string.parse_int(settings["timeout_ms"].value, radix=10),
+      ),
+    )
+  } else {
+    None
+  }
+  let plan = @importer.plan_import(
+    library,
+    input,
+    collection?,
+    tags=tags[:],
+    resolver?,
+  ) catch {
     @importer.InvalidImportTag =>
       return report(
         json, "INVALID_INPUT", "Import tags must be literal non-empty names without surrounding whitespace or control characters",
@@ -130,9 +166,15 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
     }
     value
   })
+  let format = match result.format {
+    DoiList => "doi"
+    CslJson => "csljson"
+    ZoteroJson => "zotero"
+  }
   let meta : Map[String, Json] = {
     "schema_version": 1,
     "dry_run": Json::boolean(dry_run),
+    "format": Json::string(format),
     "library": Json::string(safe_name),
     "before_library_version": import_number(version.0),
     "written": Json::number(written.to_double()),
@@ -154,7 +196,7 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
   } else {
     let label = if dry_run { "Import preview" } else { "Import results" }
     @stdio.stdout.text.write(
-      "\{label}; library: \{safe_name}; written: \{written}\n",
+      "\{label}; library: \{safe_name}; written: \{written}; format: \{format}\n",
     )
     for row in rows {
       @stdio.stdout.text.write(terminal_json(row, escape_bidi=true) + "\n")
@@ -207,6 +249,37 @@ fn import_result_json(
   let data : Map[String, Json] = {
     "index": Json::number(entry.index.to_double()),
   }
+  if entry.ignored_service_metadata {
+    data["warnings"] = Json::array([Json::string("ignored_service_metadata")])
+  }
+  if entry.resolution_source is Some(source) {
+    data["source"] = Json::string(source.host())
+  }
+  if entry.resolution_failure is Some(failure) {
+    if failure.http_status is Some(status) {
+      data["http_status"] = Json::number(status.to_double())
+    }
+    data["resolution_reason"] = Json::string(
+      match failure.reason {
+        InvalidInput => "invalid_input"
+        UnsafeDoiPath => "unsafe_doi_path"
+        HttpStatus => "http_status"
+        Cooldown => "cooldown"
+        UnsupportedService => "unsupported_service"
+        UntrustedRedirect => "untrusted_redirect"
+        RedirectLoop => "redirect_loop"
+        RedirectLimit => "redirect_limit"
+        InvalidCsl => "invalid_csl"
+        InvalidRecordDoi => "invalid_record_doi"
+        DoiConflict => "doi_conflict"
+        InvalidMediaType => "invalid_media_type"
+        BodyTooLarge => "body_too_large"
+        Transport => "transport"
+        InvalidHttpResponse => "invalid_http_response"
+        Timeout => "timeout"
+      },
+    )
+  }
   if entry.key is Some(key) {
     data["key"] = Json::string(key.0)
   }
@@ -216,9 +289,11 @@ fn import_result_json(
         InvalidRow => "invalid_input_row"
         UnavailableCollection => "unavailable_collection"
         InvalidDoi => "invalid_doi"
+        DoiResolutionFailed => "doi_resolution_failed"
         UnstableDoi => "doi_storage_normalization"
         UncertainTagName => "tag_storage_normalization"
         UnsupportedType => "unsupported_type"
+        UnmappedCslField => "unmapped_csl_field"
         IncompleteMetadata => "incomplete_metadata"
         ExactMatches => "ambiguous_exact_doi"
         MetadataMatches => "possible_metadata_duplicate"

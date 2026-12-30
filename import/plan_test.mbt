@@ -84,6 +84,383 @@ async fn with_import_library(
 }
 
 ///|
+async test "ImportPlan separates malformed CSL DOI types from invalid DOI strings" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"DOI\":[\"10.42/wrong-shape\"]},{\"type\":\"book\",\"DOI\":\"10.42/x\\u0000\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        { action: Failed, issue: Some(InvalidRow), .. },
+        { action: Review, issue: Some(InvalidDoi), .. },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportOperation reports the detected format of an empty batch" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(b"", format=DoiList)
+    let report = @import.plan_import(
+        client.group_library(@sdk.GroupId::parse("7")),
+        input,
+      )
+      .operation()
+      .submit(() => fail("empty import must not authorize"))
+    assert_true(report.format is DoiList && report.entries.is_empty())
+  })
+}
+
+///|
+async test "ImportPlan exposes resolved CSL separately from original rows and reports" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"{\"type\":\"book\",\"title\":\"Original\",\"DOI\":\"10.42/original\",\"indexed\":{\"date-time\":\"2024-02-29\"}}",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.source_rows()
+      is [{ "indexed": { "date-time": "2024-02-29", .. }, .. }],
+    )
+    assert_true(plan.resolved_csl(0) is None && plan.resolved_csl(-1) is None)
+    assert_true(
+      plan.entries()
+      is [
+        {
+          action: Create,
+          ignored_service_metadata: true,
+          write: Some({ "indexed"? : None, .. }),
+          ..
+        },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan preserves first DOI resolution failure and later duplicate positions" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"10.42/.\nhttps://doi.org/10.42/%2E\n",
+      format=DoiList,
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        {
+          action: Failed,
+          issue: Some(DoiResolutionFailed),
+          resolution_failure: Some(
+            { reason: UnsafeDoiPath, source: None, http_status: None, .. },
+          ),
+          ..
+        },
+        { action: Duplicate(0), key: None, .. },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan checks the full library and joins DOI duplicates before looking up missing records" {
+  with_import_library(
+    (client, _) => {
+      let input = @import.ImportInput::parse(
+        b"10.42/.\nhttps://doi.org/10.42/%2E\n10.42/..\n\n",
+        format=DoiList,
+      )
+      let plan = @import.plan_import(
+        client.group_library(@sdk.GroupId::parse("7")),
+        input,
+      )
+      assert_true(
+        plan.entries()
+        is [
+          {
+            index: 0,
+            action: Existing,
+            candidates: [ExactLibraryCandidate(_, false)],
+            ..
+          },
+          { index: 1, action: Duplicate(0), key: Some(_), .. },
+          {
+            index: 2,
+            action: Review,
+            candidates: [ExactLibraryCandidate(_, true)],
+            ..
+          },
+          { index: 3, action: Failed, issue: Some(InvalidDoi), .. },
+        ],
+      )
+    },
+    target_rows=[
+      import_group_row("AAAA2345", {
+        "itemType": "book",
+        "DOI": "10.42/.",
+        "collections": ["CCCC2345"],
+      }),
+      import_group_row("BBBB2345", {
+        "itemType": "book",
+        "DOI": "10.42/..",
+        "deleted": true,
+      }),
+    ],
+  )
+}
+
+///|
+async test "ImportPlan uses the first independently stated year of an unmappable CSL literal date" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"title\":\"Shared title\",\"author\":[{\"family\":\"Example\"}],\"issued\":{\"literal\":\"Winter 2024 through 2025\"}},{\"type\":\"book\",\"title\":\"Shared title\",\"author\":[{\"family\":\"Example\"}],\"issued\":{\"date-parts\":[[2024]]},\"DOI\":\"10.42/literal-date\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          write: None,
+          candidates: [MetadataInputCandidate(1)],
+          ..
+        },
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          write: None,
+          candidates: [MetadataInputCandidate(0)],
+          ..
+        },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan uses a sole CSL array title as matching evidence without mapping the array" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"title\":[\"Shared title\"],\"author\":[{\"family\":\"Example\"}],\"issued\":{\"date-parts\":[[2024]]}},{\"type\":\"book\",\"title\":\"Shared title\",\"author\":[{\"family\":\"Example\"}],\"issued\":{\"date-parts\":[[2024]]},\"DOI\":\"10.42/array-title\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          write: None,
+          candidates: [MetadataInputCandidate(1)],
+          ..
+        },
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          write: None,
+          candidates: [MetadataInputCandidate(0)],
+          ..
+        },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan rejects malformed alternate CSL publication dates before exact DOI matching" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"published-print\":{\"date-parts\":[[\"2024\"]]},\"DOI\":\"10.42/print\"},{\"type\":\"book\",\"title\":\"Good print\",\"DOI\":\"10.42/print\"},{\"type\":\"book\",\"published-online\":false,\"DOI\":\"10.42/online\"},{\"type\":\"book\",\"title\":\"Good online\",\"DOI\":\"10.42/online\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        { action: Failed, issue: Some(InvalidRow), .. },
+        { action: Create, .. },
+        { action: Failed, issue: Some(InvalidRow), .. },
+        { action: Create, .. },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan reserves exact DOI only for structurally valid CSL text arrays" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"title\":[42],\"DOI\":\"10.42/a\"},{\"type\":\"book\",\"title\":\"Clean A\",\"DOI\":\"10.42/a\"},{\"type\":\"article-journal\",\"short-container-title\":[\"Bad\\u0000\"],\"DOI\":\"10.42/b\"},{\"type\":\"book\",\"title\":\"Clean B\",\"DOI\":\"10.42/b\"},{\"type\":\"book\",\"title\":[\"First\",\"Second\"],\"DOI\":\"10.42/c\"},{\"type\":\"book\",\"title\":\"Clean C\",\"DOI\":\"10.42/c\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        { action: Failed, issue: Some(InvalidRow), .. },
+        { action: Create, .. },
+        { action: Failed, issue: Some(InvalidRow), .. },
+        { action: Create, .. },
+        { action: Review, issue: Some(UnmappedCslField), .. },
+        { action: Duplicate(4), .. },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan keeps the first structured year of an unmappable CSL date range for matching" {
+  with_import_library((client, _) => {
+    for
+      issued in [
+        "{\"date-parts\":[[2024,2,1],[2024,2,29]]}", "{\"date-parts\":[[2024,12,1],[2025,1,1]]}",
+      ] {
+      let source =
+        $|[{"type":"book","title":"Shared title","author":[{"family":"Example"}],"issued":\{issued}},{"type":"book","title":"Shared title","author":[{"family":"Example"}],"issued":{"date-parts":[[2024]]},"DOI":"10.42/new"}]
+      let input = @import.ImportInput::parse(@utf8.encode(source))
+      let plan = @import.plan_import(
+        client.group_library(@sdk.GroupId::parse("7")),
+        input,
+      )
+      assert_true(
+        plan.entries()
+        is [
+          {
+            action: Review,
+            issue: Some(MetadataMatches),
+            write: None,
+            candidates: [MetadataInputCandidate(1)],
+            ..
+          },
+          {
+            action: Review,
+            issue: Some(MetadataMatches),
+            write: None,
+            candidates: [MetadataInputCandidate(0)],
+            ..
+          },
+        ],
+      )
+    }
+  })
+}
+
+///|
+async test "ImportPlan records pairwise CSL metadata even when a row cannot be mapped" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[{\"type\":\"book\",\"title\":\"Fixture Title\",\"author\":[{\"literal\":\"Fixture Consortium\"}],\"issued\":{\"date-parts\":[[2020]]}},{\"type\":\"dataset\",\"title\":\"Fixture Title\",\"author\":[{\"literal\":\"Fixture Consortium\"}],\"issued\":{\"date-parts\":[[2020]]}}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          candidates: [MetadataInputCandidate(1)],
+          ..
+        },
+        {
+          action: Review,
+          issue: Some(MetadataMatches),
+          candidates: [MetadataInputCandidate(0)],
+          ..
+        },
+      ],
+    )
+  })
+}
+
+///|
+async test "ImportPlan prioritizes exact CSL DOI decisions before conversion losses" {
+  with_import_library(
+    (client, _) => {
+      let input = @import.ImportInput::parse(
+        b"[{\"type\":\"dataset\",\"DOI\":\"10.42/Same\"},{\"type\":\"book\",\"title\":\"Later\",\"DOI\":\"10.42/same\"},{\"type\":\"dataset\",\"DOI\":\"10.42/existing\"},{\"type\":\"book\",\"DOI\":\"not-a-doi\"}]",
+      )
+      let plan = @import.plan_import(
+        client.group_library(@sdk.GroupId::parse("7")),
+        input,
+      )
+      assert_true(
+        plan.entries()
+        is [
+          { action: Review, issue: Some(UnsupportedType), .. },
+          { action: Duplicate(0), .. },
+          { action: Existing, .. },
+          { action: Review, issue: Some(InvalidDoi), .. },
+        ],
+      )
+    },
+    target_rows=[
+      import_group_row("AAAA2345", {
+        "itemType": "book",
+        "DOI": "10.42/existing",
+      }),
+    ],
+  )
+}
+
+///|
+async test "ImportPlan prepares offline CSL against the target schema with original row positions" {
+  with_import_library((client, _) => {
+    let input = @import.ImportInput::parse(
+      b"[null,{\"type\":\"book\",\"title\":\"Offline\",\"DOI\":\"10.42/offline\"}]",
+    )
+    let plan = @import.plan_import(
+      client.group_library(@sdk.GroupId::parse("7")),
+      input,
+    )
+    assert_true(
+      plan.entries()
+      is [
+        { index: 0, action: Failed, issue: Some(InvalidRow), .. },
+        {
+          index: 1,
+          action: Create,
+          write: Some(
+            {
+              "itemType": "book",
+              "DOI": "10.42/offline",
+              "title": "Offline",
+              ..
+            },
+          ),
+          ..
+        },
+      ],
+    )
+  })
+}
+
+///|
 async test "ImportPlan reserves the first DOI for an unmappable type and does not substitute later input" {
   with_import_library((client, _) => {
     let library = client.group_library(@sdk.GroupId::parse("7"))

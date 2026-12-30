@@ -30,8 +30,8 @@ async fn copy_dependencies(source : String, target : String) -> Unit {
 }
 
 ///|
-async fn import_executable(root : String, base : String) -> String {
-  let dirs = ["", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates", "/import"]
+async fn import_executable(root : String, base : String, doi_base : String) -> String {
+  let dirs = ["", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates", "/doi", "/import"]
   for dir in dirs {
     if !dir.is_empty() { @fs.mkdir(root + dir, recursive=true) }
     for name in @fs.readdir(".." + dir) {
@@ -39,6 +39,11 @@ async fn import_executable(root : String, base : String) -> String {
         (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
         let path = dir + "/" + name
         let source = @fs.read_text(".." + path).replace(old="http://localhost:23119/api/", new=base)
+        let source = if path == "/doi/transport.mbt" {
+          let production = "@http.ClientConnection(uri, trust=SystemRoot)"
+          assert_true(source.contains(production))
+          source.replace(old=production, new="{ guard uri is (\"https://doi.org\" | \"https://api.crossref.org\" | \"https://data.crosscite.org\") else { abort(\"unexpected DOI service\") }; @http.ClientConnection(\"\{doi_base}\") }")
+        } else { source }
         assert_false(source.contains(":23119/"))
         @fs.write_text(root + path, source)
       }
@@ -46,17 +51,19 @@ async fn import_executable(root : String, base : String) -> String {
   }
   @fs.write_binary(root + "/cmd/zotctl/credentials.c", @fs.read_binary("credential_fixture.c"))
   copy_dependencies("../.mooncakes", root + "/.mooncakes")
-  ignore(@process.Cmd("moon", ["build", "--target", "native", "--frozen", "--release", "--deny-warn"], cwd=root).run())
+  let build = @process.Cmd("moon", ["build", "--target", "native", "--frozen", "--release", "--deny-warn"], cwd=root).run(stdout=Collect, stderr=Collect)
+  assert_eq(build.exit_code, 0, msg=build.stderr_text())
   root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
 }
 
 ///|
-fn import_command(executable : String, home : String, args : Array[String], saved~ : Bool = true) -> @process.Cmd {
+fn import_command(executable : String, home : String, args : Array[String], saved~ : Bool = true, timeout? : String) -> @process.Cmd {
   let vars = {
     "HOME": home, "USERPROFILE": home, "APPDATA": home, "XDG_CONFIG_HOME": home,
     "FIXTURE_LOAD": if saved { "A" } else { "empty" }, "FIXTURE_TERMINALS": "both",
   }
   if @env.get_env_var("SystemRoot") is Some(root) { vars["SystemRoot"] = root }
+  if timeout is Some(timeout) { vars["ZOTCTL_TIMEOUT_MS"] = timeout }
   @process.Cmd(executable, args, cwd=home, inherit_env=false, extra_env=vars, accepted_exit_code=_ => true)
 }
 
@@ -66,17 +73,43 @@ async fn with_import_process(
   deny_prompt~ : Bool = false,
   unknown_write~ : Bool = false,
   chinese_automatic_tag~ : Bool = false,
+  collection_rows~ : Array[Json] = [],
+  local_requests? : Array[(@http.RequestMethod, String)],
+  sdk_consumer? : String,
+  doi_response? : async (String) -> (Int32, Map[@http.CaseInsensitiveString, String], Json),
 ) -> Unit {
   let home = @fs.tmpdir(prefix="zotctl-import-home-")
   defer @fs.remove(home, recursive=true)
   let root = @fs.tmpdir(prefix="zotctl-import-build-")
   defer @fs.remove(root, recursive=true)
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
-  let executable = import_executable(root, "http://\{server.local_addr()}/api/")
+  let external = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let executable = import_executable(root, "http://\{server.local_addr()}/api/", "http://\{external.local_addr()}")
+  if sdk_consumer is Some(source) {
+    let path = root + "/sdk_consumer"
+    @fs.mkdir(path)
+    @fs.write_text(path + "/moon.pkg", "import { \"ukeSJTU/zotctl\" @sdk, \"ukeSJTU/zotctl/import\" @importer }\npkgtype(kind: \"executable\")\n")
+    @fs.write_text(path + "/main.mbt", source)
+  }
   let personal = []
   let group_rows = []
   @async.with_timeout(15000, () => {
     @async.with_task_group(tasks => {
+      tasks.spawn_bg(no_wait=true, () => {
+        external.run_forever((req, conn) => {
+          assert_true(req.meth is Get)
+          assert_eq(req.headers.get("Accept"), Some("application/vnd.citationstyles.csl+json"))
+          let forbidden : Array[@http.CaseInsensitiveString] = ["Authorization", "Zotero-API-Key", "Zotero-API-Version", "Zotero-Write-Token", "Cookie"]
+          for header in forbidden {
+            assert_true(req.headers.get(header) is None)
+          }
+          guard doi_response is Some(response) else { fail("unexpected external lookup") }
+          let (status, headers, body) = response(req.path)
+          conn.send_response(status, "Synthetic DOI", extra_headers=headers)
+          conn.text.write(body.stringify())
+          conn.end_response()
+        })
+      })
       tasks.spawn_bg(no_wait=true, () => {
         server.run_forever((req, conn) => {
           let headers : Map[@http.CaseInsensitiveString, String] = {
@@ -85,6 +118,7 @@ async fn with_import_process(
           }
           let mut doc = Json::empty_object()
           let path = req.path
+          if local_requests is Some(requests) { requests.push((req.meth, path)) }
           if deny_prompt && path == "/api/local/authorize" {
             assert_true(req.meth is Post)
             ignore(conn.read_all())
@@ -98,12 +132,17 @@ async fn with_import_process(
           }
           if path == "/api/schema" {
             doc = { "version": 44, "itemTypes": [{
-              "itemType": "book", "fields": [{ "field": "title" }, { "field": "DOI" }], "creatorTypes": [],
+              "itemType": "book", "fields": [{ "field": "title" }, { "field": "DOI" }, { "field": "date" }], "creatorTypes": [{ "creatorType": "author" }],
             }] }
+          } else if path.has_prefix("/api/groups/7/collections?") {
+            assert_true(req.meth is Get)
+            headers["Total-Results"] = collection_rows.length().to_string()
+            headers["Last-Modified-Version"] = group_rows.length().to_string()
+            doc = Json::array(collection_rows)
           } else if path != "/api/" {
             let is_group = path.has_prefix("/api/groups/7/items")
-            assert_true(is_group || path.has_prefix("/api/users/0/items"))
-            let route = if is_group { "/api/groups/7/items" } else { "/api/users/0/items" }
+            let route = if is_group { "/api/groups/7/items" } else if path.has_prefix("/api/users/17/items") { "/api/users/17/items" } else { "/api/users/0/items" }
+            assert_true(path.has_prefix(route))
             let rows = if is_group { group_rows } else { personal }
             if req.meth is Post {
               assert_eq(path, route)
@@ -114,6 +153,9 @@ async fn with_import_process(
               assert_false(fields.contains("key") || fields.contains("version"))
               if chinese_automatic_tag {
                 assert_true(fields.get("tags") is Some([{"tag": "组会", "type": 1, ..}, {"tag": "C++", ..}, {"tag": "||", ..}]))
+              } else if !collection_rows.is_empty() {
+                assert_true(fields.get("tags") is Some([{ "tag": "待读", .. }]))
+                assert_true(fields.get("collections") is Some(["READ2345"]))
               } else {
                 assert_true(fields.get("tags") is Some([{ "tag": "C++", .. }, { "tag": "||", .. }]))
               }
@@ -138,7 +180,7 @@ async fn with_import_process(
               }
               doc = Json::object(table)
             } else if path.has_prefix(route + "/") {
-              doc = rows[0]
+              doc = rows.iter().find_first(row => row is { "key": String(key), .. } && path == route + "/" + key).unwrap()
             } else {
               doc = Json::array(rows)
             }
@@ -150,6 +192,10 @@ async fn with_import_process(
           conn.end_response()
         })
       })
+      if sdk_consumer is Some(_) {
+        let consumer = @process.Cmd("moon", ["run", "--target", "native", "--frozen", "--deny-warn", "sdk_consumer"], cwd=root).run(stdout=Collect, stderr=Collect)
+        assert_eq(consumer.exit_code, 0, msg=consumer.stdout_text() + consumer.stderr_text())
+      }
       run(executable, home, personal, group_rows)
     })
   })
@@ -157,6 +203,361 @@ async fn with_import_process(
 
 ///|
 const INPUT = "[{\"key\":\"SOURCE22\",\"version\":923,\"itemType\":\"book\",\"title\":\"Example\",\"DOI\":\"10.42/CLI\"},{\"itemType\":\"book\",\"title\":\"Copy\",\"DOI\":\"doi:10.42/cli\"}]"
+
+///|
+async test "import SDK gives independent copies of unmodified resolved CSL without changing the draft" {
+  let consumer =
+    #|fn main {
+    #|  let library = @sdk.Client::new().group_library(@sdk.GroupId::parse("7"))
+    #|  let input = @importer.ImportInput::parse(b"10.42/Original\n")
+    #|  let plan = @importer.plan_import(library, input)
+    #|  assert_true(plan.source_rows() is [String("10.42/Original")])
+    #|  guard plan.resolved_csl(0) is Some(Object(fields)) else { fail("missing resolved CSL") }
+    #|  assert_true(fields["DOI"] is String("10.42/ORIGINAL"))
+    #|  fields["title"] = Json::string("Mutated")
+    #|  assert_true(plan.resolved_csl(0) is Some({ "title": "From resolver", "indexed": { "marker": "raw only", .. }, .. }))
+    #|  assert_true(plan.entries() is [{ action: Create, ignored_service_metadata: true, write: Some({ "DOI": "10.42/original", "title": "From resolver", "indexed"? : None, .. }), .. }])
+    #|}
+  with_import_process((_, home, personal, rows) => {
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty() && rows.is_empty())
+  }, sdk_consumer=consumer, doi_response=path => {
+    assert_eq(path, "/10.42/original")
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "From resolver", "DOI": "10.42/ORIGINAL", "indexed": { "marker": "raw only" } })
+  })
+}
+
+///|
+async test "import checks the destination before DOI resolution or credentials" {
+  let first : Json = { "key": "READ2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "name": "Reading", "parentCollection": false } }
+  let second : Json = { "key": "NEXT2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "name": "Reading", "parentCollection": false } }
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "itemType": "book", "title": "Unchanged" } })
+    for (selector, code) in [("name:Missing", "ITEM_NOT_FOUND"), ("name:Reading", "AMBIGUOUS_COLLECTION")] {
+      let run = import_command(exe, home, ["import", "--doi", "10.42/never-resolve", "--library", "group:7", "--collection", selector, "--json"]).run(stdout=Collect, stderr=Collect)
+      assert_true(run.exit_code != 0)
+      assert_eq(run.stdout_text(), "")
+      guard @json.parse(run.stderr_text()) is { "error": { "code": String(actual), .. }, .. } else { fail(run.stderr_text()) }
+      assert_eq(actual, code, msg=run.stderr_text())
+    }
+    assert_eq(rows.length(), 1)
+    assert_false(@fs.exists(home + "/reads"))
+  }, collection_rows=[first, second])
+}
+
+///|
+async test "import DOI applies pairwise metadata matching to resolved records and recycled items" {
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "itemType": "book", "title": "Shared title", "date": "2024", "creators": [{ "creatorType": "author", "lastName": "Example" }], "deleted": true } })
+    let run = import_command(exe, home, ["import", "--doi", "10.42/found", "--library", "group:7", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(run.exit_code, 5, msg=run.stdout_text() + run.stderr_text())
+    assert_true(@json.parse(run.stdout_text()) is { "data": [{ "status": "review", "reason": "possible_metadata_duplicate", "source": "doi.org", "candidates": [{ "reason": "metadata", "key": "KEEP2345", "recycled": true, .. }], .. }], .. })
+    assert_eq(rows.length(), 1)
+    assert_false(@fs.exists(home + "/reads"))
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/found")
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Shared title", "issued": { "date-parts": [[2024, 2]] }, "author": [{ "family": "Example", "given": "Ada" }] })
+  })
+}
+
+///|
+async test "cancelling an import during DOI resolution cannot dispatch queued lookups or writes" {
+  let seen = []
+  let paths : Array[(@http.RequestMethod, String)] = []
+  let active = @async.Semaphore(2)
+  active.acquire()
+  active.acquire()
+  with_import_process((exe, home, personal, rows) => {
+    let file = home + "/cancel-dois"
+    @fs.write_text(file, "10.42/one\n10.42/two\n10.42/three\n10.42/four\n")
+    @async.with_task_group(tasks => {
+      let child = import_command(exe, home, ["import", "--file", file, "--format", "doi", "--json"]).spawn(tasks, stdout=Collect, stderr=Collect)
+      active.acquire()
+      active.acquire()
+      child.cancel()
+      assert_true(child.wait() != 0)
+    })
+    @async.sleep(350)
+    assert_eq(seen.length(), 2)
+    assert_false(paths.contains((Post, "/api/local/authorize")) || paths.contains((Post, "/api/users/0/items")) || @fs.exists(home + "/reads"))
+    assert_true(personal.is_empty() && rows.is_empty())
+  }, local_requests=paths, doi_response=path => {
+    seen.push(path)
+    active.release()
+    @async.sleep(300)
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Cancelled DOI" })
+  })
+}
+
+///|
+async test "import rejects unsafe source arguments and truncated documents before any request" {
+  let paths = []
+  with_import_process((exe, home, personal, rows) => {
+    let file = home + "/PrivateInputPath"
+    @fs.write_text(file, "{\"type\":\"book\",\"title\":\"PrivateInputMarker\",\"DOI\":\"10.42/skip\"")
+    for args in [
+      ["--doi", "10.42/Private\n10.42/Input"],
+      ["--doi", "10.42/Private", "--doi", "10.42/Input"],
+      ["--doi", "10.42/Private", "--stdin"],
+      ["--doi", "10.42/Private", "--format", "csljson"],
+      ["--file", file],
+      ["--file", file, "--format", "csljson"],
+      ["--doi", "10.42/Private", "--tag", " literal "],
+    ] {
+      let run = import_command(exe, home, ["import", "--json", ..args]).run(stdout=Collect, stderr=Collect)
+      assert_eq(run.exit_code, 2, msg=run.stdout_text() + run.stderr_text())
+      assert_eq(run.stdout_text(), "")
+      assert_false(run.stderr_text().contains("Private"))
+      assert_true(@json.parse(run.stderr_text()) is { "error": { "code": "INVALID_INPUT", .. }, .. })
+    }
+    assert_true(paths.is_empty() && personal.is_empty() && rows.is_empty())
+    assert_false(@fs.exists(home + "/reads"))
+  }, local_requests=paths)
+}
+
+///|
+async test "import DOI list creates only the new group item and a rerun only resolves the unresolved DOI" {
+  let external = []
+  let local_requests = []
+  let scan : Array[(@http.RequestMethod, String)] = [
+    (Get, "/api/groups/7/items?includeTrashed=1&format=versions"),
+    (Get, "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1"),
+    (Get, "/api/groups/7/items?includeTrashed=1&format=versions"),
+    (Get, "/api/groups/7/collections?start=0&limit=100"),
+  ]
+  let initial : Array[(@http.RequestMethod, String)] = [(Get, "/api/"), (Get, "/api/schema"), ..scan]
+  let recheck : Array[(@http.RequestMethod, String)] = [(Get, "/api/"), ..scan]
+  let collection : Json = { "key": "READ2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "name": "Reading", "parentCollection": false } }
+  with_import_process((exe, home, personal, rows) => {
+    let existing : Json = { "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "itemType": "book", "title": "Already filed", "DOI": "10.42/existing", "collections": ["TEXT2345"], "tags": [{ "tag": "original" }] } }
+    rows.push(existing)
+    let file = home + "/dois.txt"
+    @fs.write_text(file, "10.42/Existing\r\n10.42/New\r\nhttps://doi.org/10.42/%4eEW\r\n10.42/Missing\r\n")
+    let args = ["import", "--file", file, "--format", "doi", "--library", "group:7", "--collection", "name:Reading", "--tag", "待读", "--json"]
+    let first = import_command(exe, home, args).run(stdout=Collect, stderr=Collect)
+    assert_eq(first.exit_code, 5, msg=first.stdout_text() + first.stderr_text())
+    assert_eq(first.stderr_text(), "")
+    assert_true(@json.parse(first.stdout_text()) is { "meta": { "written": 1, .. }, "data": [
+      { "index": 0, "status": "existing", "key": "KEEP2345", .. },
+      { "index": 1, "status": "created", "key": "GRUP2345", "source": "doi.org", .. },
+      { "index": 2, "status": "duplicate", "duplicate_of": 1, "key": "GRUP2345", .. },
+      { "index": 3, "status": "failed", "source": "doi.org", "resolution_reason": "http_status", "http_status": 404, .. },
+    ], .. })
+    assert_true(personal.is_empty() && rows.length() == 2)
+    assert_eq(rows[0], existing)
+    assert_true(external.length() == 2 && external.contains("/10.42/missing") && external.contains("/10.42/new"))
+    assert_eq(local_requests, [..initial, ..recheck, ..recheck, ..recheck, (Post, "/api/groups/7/items")], msg="first import")
+    external.clear()
+    local_requests.clear()
+    let check = import_command(exe, home, ["item", "get", "GRUP2345", "--library", "group:7", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(check.exit_code, 0, msg=check.stderr_text())
+    assert_true(check.stdout_text().contains("10.42/new") && check.stdout_text().contains("待读"))
+    assert_eq(local_requests, [(Get, "/api/"), (Get, "/api/groups/7/items/GRUP2345")], msg="independent readback")
+    assert_true(external.is_empty())
+    local_requests.clear()
+    @fs.remove(home + "/reads")
+    let again = import_command(exe, home, args).run(stdout=Collect, stderr=Collect)
+    assert_eq(again.exit_code, 5)
+    assert_true(@json.parse(again.stdout_text()) is { "meta": { "written": 0, .. }, "data": [
+      { "status": "existing", "key": "KEEP2345", .. },
+      { "status": "existing", "key": "GRUP2345", .. },
+      { "status": "duplicate", "key": "GRUP2345", "duplicate_of": 1, .. },
+      { "status": "failed", .. },
+    ], .. })
+    assert_eq(external, ["/10.42/missing"])
+    assert_eq(local_requests, [..initial, ..recheck], msg="rerun")
+    assert_false(@fs.exists(home + "/reads"))
+    assert_eq(rows[0], existing)
+    assert_eq(rows.length(), 2)
+  }, collection_rows=[collection], local_requests~, doi_response=path => {
+    assert_eq(local_requests, initial, msg="complete target preflight before DOI lookup")
+    external.push(path)
+    match path {
+      "/10.42/new" => (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "New item" })
+      "/10.42/missing" => (404, {}, { "private": "unresolvable fixture body" })
+      _ => fail("already collected or unexpected DOI sent externally")
+    }
+  })
+}
+
+///|
+async test "import CSL creates offline with a safe warning for discarded service metadata" {
+  with_import_process((exe, home, personal, _) => {
+    let file = home + "/csl.json"
+    @fs.write_text(file, "[null,{\"type\":\"book\",\"title\":\"CSL Offline\",\"DOI\":\"10.42/offline\",\"indexed\":{\"marker\":\"PrivateRegistryMarker\"}}]")
+    let result = import_command(exe, home, ["import", "--stdin", "--format", "csljson", "--tag", "C++", "--tag", "||", "--json"]).run(stdin=FromFile(file), stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5, msg=result.stdout_text() + result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is { "meta": { "format": "csljson", "written": 1, .. }, "data": [
+      { "index": 0, "status": "failed", .. },
+      { "index": 1, "status": "created", "warnings": ["ignored_service_metadata"], "source"? : None, .. },
+    ], .. })
+    assert_true(personal is [{ "data": { "DOI": "10.42/offline", "title": "CSL Offline", "indexed"? : None, .. }, .. }])
+    assert_false(result.stdout_text().contains("PrivateRegistryMarker") || result.stderr_text().contains("PrivateRegistryMarker"))
+  })
+}
+
+///|
+async test "import DOI attempts honor effective CLI, environment and config timeout precedence" {
+  let seen = []
+  with_import_process((exe, home, _, _) => {
+    let config = home + "/timeout.toml"
+    @fs.write_text(config, "timeout_ms=50\n")
+    for (label, environment, extra, expected) in [
+      ("config", None, ["--config", config], 5),
+      ("env", Some("50"), [], 5),
+      ("cli", Some("50"), ["--config", config, "--timeout", "2500"], 0),
+      ("default", None, [], 0),
+    ] {
+      let run = import_command(exe, home, ["import", "--doi", "10.42/\{label}", "--dry-run", "--json", ..extra], timeout?=environment).run(stdout=Collect, stderr=Collect)
+      assert_eq(run.exit_code, expected, msg=run.stdout_text() + run.stderr_text())
+      if expected == 5 {
+        assert_true(@json.parse(run.stdout_text()) is { "data": [{ "resolution_reason": "timeout", .. }], .. })
+      }
+    }
+    assert_eq(seen, ["/10.42/config", "/10.42/config", "/10.42/config", "/10.42/env", "/10.42/env", "/10.42/env", "/10.42/cli", "/10.42/default"])
+    assert_false(@fs.exists(home + "/reads"))
+  }, doi_response=path => {
+    seen.push(path)
+    @async.sleep(250)
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Slow DOI" })
+  })
+}
+
+///|
+async test "import DOI reports structurally invalid resolved bibliography as failed" {
+  with_import_process((exe, home, personal, _) => {
+    let result = import_command(exe, home, ["import", "--doi", "10.42/malformed", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5)
+    assert_true(@json.parse(result.stdout_text()) is { "data": [{ "status": "failed", "reason": "invalid_input_row", "source": "doi.org", .. }], .. })
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty())
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/malformed")
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "DOI": "10.42/malformed", "title": 42 })
+  })
+}
+
+///|
+async test "import DOI refuses identity whose normalized write cannot be proven stable" {
+  with_import_process((exe, home, personal, _) => {
+    let result = import_command(exe, home, ["import", "--doi", "https://doi.org/10.42/caf%C3%A9", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5)
+    assert_true(@json.parse(result.stdout_text()) is { "data": [{ "status": "review", "reason": "doi_storage_normalization", "source": "doi.org", .. }], .. })
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty())
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/caf%C3%A9")
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Normalization uncertain" })
+  })
+}
+
+///|
+async test "import DOI identity conflicts and invalid record DOI require review without revealing the response" {
+  with_import_process((exe, home, personal, _) => {
+    let file = home + "/input-dois"
+    @fs.write_text(file, "10.42/conflict\n10.42/invalid-record\n")
+    let result = import_command(exe, home, ["import", "--file", file, "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 5)
+    assert_true(@json.parse(result.stdout_text()) is { "data": [
+      { "status": "review", "source": "doi.org", "resolution_reason": "doi_conflict", "http_status": 200, .. },
+      { "status": "review", "source": "doi.org", "resolution_reason": "invalid_record_doi", "http_status": 200, .. },
+    ], .. })
+    assert_false(result.stdout_text().contains("Secret marker") || result.stderr_text().contains("Secret marker"))
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(personal.is_empty())
+  }, doi_response=path => {
+    let doi = match path {
+      "/10.42/conflict" => "10.42/wrong"
+      "/10.42/invalid-record" => "not a DOI"
+      _ => fail("unexpected DOI request")
+    }
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Secret marker", "DOI": Json::string(doi) })
+  })
+}
+
+///|
+async test "import DOI preserves the empty personal library first-write exception" {
+  with_import_process((exe, home, personal, _) => {
+    let result = import_command(exe, home, ["import", "--doi", "10.42/first", "--tag", "C++", "--tag", "||", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0, msg=result.stdout_text() + result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is { "meta": { "user_id"? : None, .. }, "data": [{ "status": "created", "user_id": 17, "key": "PERS2345", .. }], .. })
+    assert_eq(personal.length(), 1)
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/first")
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "First write" })
+  })
+}
+
+///|
+async test "import DOI preview rejects target library version drift during resolution" {
+  let drift : Ref[() -> Unit] = Ref(() => ())
+  with_import_process((exe, home, _, rows) => {
+    drift.val = () => rows.push({ "key": "GRUP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "itemType": "book", "DOI": "10.42/other" } })
+    let result = import_command(exe, home, ["import", "--doi", "10.42/drift", "--library", "group:7", "--dry-run", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_true(result.exit_code != 0)
+    assert_eq(result.stdout_text(), "")
+    assert_true(@json.parse(result.stderr_text()) is { "error": { "code": "VERSION_CONFLICT", .. }, .. })
+    assert_false(@fs.exists(home + "/reads"))
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/drift")
+    (drift.val)()
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Never create" })
+  })
+}
+
+///|
+async test "import DOI preview rejects an anchored personal account switch during resolution" {
+  let switched : Ref[() -> Unit] = Ref(() => ())
+  with_import_process((exe, home, personal, _) => {
+    let seed : Json = { "key": "PERS2345", "version": 1, "library": { "type": "user", "id": 17 }, "data": { "itemType": "book", "DOI": "10.42/already" } }
+    personal.push(seed)
+    switched.val = () => {
+      personal[0] = { "key": "PERS2345", "version": 1, "library": { "type": "user", "id": 23 }, "data": { "itemType": "book", "DOI": "10.42/already" } }
+    }
+    let result = import_command(exe, home, ["import", "--doi", "10.42/switch", "--dry-run", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_true(result.exit_code != 0)
+    assert_eq(result.stdout_text(), "")
+    assert_true(@json.parse(result.stderr_text()) is { "error": { "code": "LIBRARY_MISMATCH", .. }, .. })
+    assert_false(@fs.exists(home + "/reads"))
+  }, doi_response=path => {
+    assert_eq(path, "/10.42/switch")
+    (switched.val)()
+    (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Never create" })
+  })
+}
+
+///|
+async test "import DOI preview resolves escaped input once and preserves actual source and identity" {
+  let found = []
+  with_import_process((exe, home, _, rows) => {
+    let result = import_command(exe, home, ["import", "--doi", "https://doi.org/10.42/New%252F%3F%23", "--dry-run", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0, msg=result.stdout_text() + result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is { "data": [{
+      "action": "create", "source": "api.crossref.org", "after": { "itemType": "book", "title": "Resolved", "DOI": "10.42/new%2f?#", .. }, ..
+    }], .. })
+    assert_eq(found, ["/10.42/new%252f%3F%23", "/v1/works/10.42/new%252f%3F%23/transform"])
+    assert_false(@fs.exists(home + "/reads"))
+    assert_true(rows.is_empty())
+  }, doi_response=path => {
+    found.push(path)
+    match path {
+      "/10.42/new%252f%3F%23" => (302, { "Location": "https://api.crossref.org/v1/works/10.42/new%252f%3F%23/transform" }, Json::null())
+      "/v1/works/10.42/new%252f%3F%23/transform" => (200, { "Content-Type": "application/vnd.citationstyles.csl+json" }, { "type": "book", "title": "Resolved", "DOI": "10.42/NEW%2f?#" })
+      _ => fail("unexpected DOI route: \{path}")
+    }
+  })
+}
+
+///|
+async test "import --doi accepts one value and identifies its format" {
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "GRUP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": { "itemType": "book", "DOI": "10.42/existing" } })
+    let result = import_command(exe, home, ["import", "--doi", "doi:10.42/Existing", "--format", "doi", "--library", "group:7", "--dry-run", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_true(@json.parse(result.stdout_text()) is { "meta": { "format": "doi", .. }, "data": [{ "index": 0, "action": "existing", "key": "GRUP2345", .. }], .. })
+    assert_false(@fs.exists(home + "/reads"))
+  })
+}
 
 ///|
 async test "import stdin dry run reports ordered scrubbed decisions and does not load a credential" {

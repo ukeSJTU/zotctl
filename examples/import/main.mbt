@@ -20,8 +20,12 @@ async fn main {
               "itemTypes": [
                 {
                   "itemType": "book",
-                  "fields": [{ "field": "title" }, { "field": "DOI" }],
-                  "creatorTypes": [],
+                  "fields": [
+                    { "field": "title" },
+                    { "field": "DOI" },
+                    { "field": "date" },
+                  ],
+                  "creatorTypes": [{ "creatorType": "author" }],
                 },
               ],
             }
@@ -39,7 +43,19 @@ async fn main {
             guard @json.parse(conn.text.read_all()) is Array([data]) else {
               fail("expected one create")
             }
-            assert_true(data is { "itemType": "book", "title": "Example", .. })
+            assert_true(
+              data
+              is {
+                "itemType": "book",
+                "title": "Example",
+                "DOI": "10.42/example",
+                "date": "2024-02",
+                "creators": [
+                  { "creatorType": "author", "name": "Example Institute", .. },
+                ],
+                ..
+              },
+            )
             let record : Json = {
               "key": "DEMY2345",
               "version": 1,
@@ -88,15 +104,18 @@ async fn main {
     })
     let client = @sdk.Client::new(base_url="http://\{server.local_addr()}/api/")
     let library = client.group_library(@sdk.GroupId::parse("7"))
-    let input = @importer.ImportInput::parse_zotero(
-      b"{\"key\":\"SAMPLE22\",\"version\":18,\"itemType\":\"book\",\"title\":\"Example\",\"DOI\":\"10.42/example\"}",
+    // JSON imports use supplied CSL metadata even when a DOI is present.
+    let input = @importer.ImportInput::parse(
+      b"{\"id\":\"source-only\",\"type\":\"book\",\"title\":\"Example\",\"DOI\":\"10.42/example\",\"issued\":{\"date-parts\":[[2024,2]]},\"author\":[{\"literal\":\"Example Institute\"}]}",
     )
+    assert_true(input.format() is CslJson)
     let plan = @importer.plan_import(library, input)
     assert_true(plan.entries() is [{ action: Create, .. }])
     let result = plan
       .operation()
       .submit(() => Some(client.authorize_import("Offline importer example")))
-    guard result.entries is [{ write_result: Some(Created(Some(key), version)), .. }] else {
+    guard result.entries
+      is [{ write_result: Some(Created(Some(key), version)), .. }] else {
       fail("write not confirmed")
     }
     let item = library.items().get(key)
@@ -106,6 +125,8 @@ async fn main {
       .operation()
       .submit(() => fail("existing DOI must not authorize"))
     assert_true(rerun.entries is [{ entry: { action: Existing, .. }, .. }])
-    println("Created and read back \{key.0}; rerun kept the existing DOI")
+    println(
+      "Created and read back \{key.0} from offline CSL; rerun kept the existing DOI",
+    )
   })
 }

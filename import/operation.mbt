@@ -57,11 +57,14 @@ pub struct ImportUnknown {
 ///
 /// ```mbt check
 /// test {
-///   let missing = (report : @import.ImportReport) => report.authorization_missing
-///   ignore(missing)
+///   let summary = (report : @import.ImportReport) => {
+///     (report.format, report.authorization_missing)
+///   }
+///   ignore(summary)
 /// }
 /// ```
 pub struct ImportReport {
+  format : ImportFormat
   entries : Array[ImportResult]
   failure : @sdk.Failure?
   authorization_missing : Bool
@@ -191,6 +194,7 @@ pub fn ImportOperation::report(self : ImportOperation) -> ImportReport {
     }
   }
   {
+    format: self.plan.input.format,
     entries,
     failure: self.failure.map(failure => {
       failure.filter_import_evidence(value => self.allows_identifier(value))
