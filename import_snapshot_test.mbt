@@ -3,11 +3,10 @@ async fn with_import_read_fixture(
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (@zotctl.Client, Array[@http.RequestHeader]) -> Unit,
 ) -> Unit {
-  with_groups(
-    respond,
-    run,
-    server=@http.Server(@socket.Addr::parse("127.0.0.1:0")),
-  )
+  let server = listen_loopback_http()
+  defer server.close()
+  assert_registered_loopback_fixture(server.local_addr())
+  with_groups(respond, run, server~)
 }
 
 ///|

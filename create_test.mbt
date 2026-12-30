@@ -43,11 +43,9 @@ async fn create_service(
     creation_fixture_lock.acquire()
   }
   defer (if !nested { creation_fixture_lock.release() })
-  let server = if version_condition is Some(_) {
-    @http.Server(@socket.Addr::parse("127.0.0.1:0"))
-  } else {
-    listen_loopback_http()
-  }
+  let server = listen_loopback_http()
+  defer server.close()
+  assert_registered_loopback_fixture(server.local_addr())
   let paths = []
   let tokens = []
   let payloads = []

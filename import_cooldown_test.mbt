@@ -1,6 +1,8 @@
 ///|
 async fn check_import_cooldown_read(stage : String) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
+  defer server.close()
+  assert_registered_loopback_fixture(server.local_addr())
   let base_url = "http://\{server.local_addr()}/api/"
   let mut authorized = false
   let mut posts = 0

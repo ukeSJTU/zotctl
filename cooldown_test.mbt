@@ -1,6 +1,8 @@
 ///|
 async test "Z001 long cooldown blocks another client but not a different port" {
-  let busy = listen_loopback_http()
+  reserve_loopback_listeners(count=2)
+  let busy = listen_reserved_loopback_http()
+  defer busy.close()
   let mut calls = 0
   @async.with_timeout(5000, () => {
     @async.with_task_group() <| group => {
@@ -43,7 +45,8 @@ async test "Z001 long cooldown blocks another client but not a different port" {
       assert_eq(calls, 1)
     }
     // The busy listener has stopped, but its SDK cooldown is still active.
-    let other = listen_loopback_http()
+    let other = listen_reserved_loopback_http()
+    defer other.close()
     let paths = []
     @async.with_task_group() <| group => {
       group.spawn_bg(no_wait=true, () => {

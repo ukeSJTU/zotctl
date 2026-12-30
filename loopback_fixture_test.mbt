@@ -6,11 +6,21 @@ const MIN_LOOPBACK_BIND_ATTEMPTS = 32
 let loopback_fixture_ports : Set[UInt16] = Set([])
 
 ///|
+fn assert_registered_loopback_fixture(addr : @socket.Addr) -> Unit raise {
+  assert_true(
+    loopback_fixture_ports.contains(addr.port),
+    msg="loopback fixture port \{addr.port} was not registered",
+  )
+}
+
+///|
 async fn[T] bind_fresh_loopback_listener(
   bind : async () -> (T, UInt16),
   close : (T) -> Unit,
   history~ : Set[UInt16] = loopback_fixture_ports,
+  before_bind~ : async () -> Unit = () => (),
 ) -> T {
+  before_bind()
   // A sequential port scan can encounter every recorded port before a fresh one.
   // Snapshot the budget so concurrent allocations cannot extend this retry loop.
   let attempts = (history.length() + 1).max(MIN_LOOPBACK_BIND_ATTEMPTS)
@@ -28,6 +38,13 @@ async fn[T] bind_fresh_loopback_listener(
 
 ///|
 async fn listen_loopback_http() -> @http.Server {
+  reserve_loopback_listeners()
+  listen_reserved_loopback_http()
+}
+
+///|
+// A timed multi-listener scenario reserves all slots before starting its clock.
+async fn listen_reserved_loopback_http() -> @http.Server {
   bind_fresh_loopback_listener(
     () => {
       let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
@@ -45,6 +62,7 @@ async fn listen_loopback_tcp() -> @socket.TcpServer {
       (server, server.local_addr().port)
     },
     @socket.TcpServer::close,
+    before_bind=() => reserve_loopback_listeners(),
   )
 }
 
@@ -110,7 +128,9 @@ async test "loopback fixtures find a fresh port after a long run of distinct use
   let mut attempts = 0
   let fresh = bind_fresh_loopback_listener(
     () => {
-      let port = candidates[attempts]
+      guard candidates.get(attempts) is Some(port) else {
+        fail("bound again after the fresh candidate")
+      }
       attempts += 1
       (port, port)
     },
@@ -120,6 +140,57 @@ async test "loopback fixtures find a fresh port after a long run of distinct use
   assert_eq(fresh, 50064)
   assert_eq(attempts, 65)
   assert_eq(discarded, used)
+}
+
+///|
+async test "loopback fixtures wait for a full window before trying dynamic ports" {
+  let capacity = LoopbackListenerCapacity(limit=1, window_ms=30L)
+  let mut clock = 100L
+  let slept = []
+  let wait : async (Int32) -> Unit noraise = ms => {
+    slept.push(ms)
+    clock += ms.to_int64()
+  }
+  capacity.reserve(now=() => clock, wait~)
+  clock = 110L
+  let used : UInt16 = 50000
+  let fresh : UInt16 = 50001
+  let history = Set([used])
+  let mut attempts = 0
+  let port = bind_fresh_loopback_listener(
+    () => {
+      attempts += 1
+      let port = if clock < 130L { used } else { fresh }
+      (port, port)
+    },
+    _ => (),
+    history~,
+    before_bind=() => capacity.reserve(now=() => clock, wait~),
+  )
+  assert_eq(slept, [20])
+  assert_eq(attempts, 1)
+  assert_eq(port, fresh)
+  assert_true(history.contains(port))
+}
+
+///|
+async test "shared loopback TCP fixture records its port and exchanges bytes" {
+  let server = listen_loopback_tcp()
+  defer server.close()
+  let addr = server.local_addr()
+  assert_registered_loopback_fixture(addr)
+  @async.with_timeout(2000, () => {
+    @async.with_task_group(group => {
+      group.spawn_bg(() => {
+        let connection = server.accept()
+        defer connection.close()
+        connection.write(b"ready")
+      })
+      let client = @socket.Tcp::connect(addr)
+      defer client.close()
+      assert_eq(client.read_exactly(5), b"ready")
+    })
+  })
 }
 
 ///|

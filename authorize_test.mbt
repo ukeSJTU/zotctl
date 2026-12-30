@@ -7,8 +7,14 @@ async fn auth_server(
   before? : async (String, Bytes, @http.ServerConnection) -> Bool,
   root~ : Int32 = 200,
   retry~ : String = "17",
+  server? : @http.Server,
 ) -> Unit {
-  let server = listen_loopback_http()
+  let owns_server = server is None
+  let server = match server {
+    Some(server) => server
+    None => listen_loopback_http()
+  }
+  defer (if owns_server { server.close() })
   let paths = []
   let instance = "auth-\{server.local_addr().port}"
   @async.with_task_group() <| group => {
@@ -235,6 +241,8 @@ async test "Z008 public clients serialize prompts for one loopback instance" {
   let release = @async.Semaphore(1, initial_value=0)
   let mut url = ""
   let prompts = []
+  let server = listen_loopback_http()
+  defer server.close()
   @async.with_timeout(3000, () => {
     auth_server(
       (first, paths) => {
@@ -266,6 +274,7 @@ async test "Z008 public clients serialize prompts for one loopback instance" {
         }
         false
       },
+      server~,
     )
   })
 }
