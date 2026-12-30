@@ -153,7 +153,18 @@ fn normalize_name(name : String) -> String {
 /// }
 /// ```
 pub fn BibliographicData::year(self : BibliographicData) -> String? {
-  let date = self.date
+  bibliographic_year(self.date)
+}
+
+///|
+/// Extract the first standalone run of four ASCII digits from a raw date.
+///
+/// ```mbt check
+/// test {
+///   assert_eq(@zotctl.bibliographic_year("May 2024"), Some("2024"))
+/// }
+/// ```
+pub fn bibliographic_year(date : String) -> String? {
   let mut run = 0
   for i in 0..<date.length() {
     if date[i] >= '0' && date[i] <= '9' {

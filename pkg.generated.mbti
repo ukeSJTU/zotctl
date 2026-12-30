@@ -10,6 +10,8 @@ import {
 // Values
 pub const VERSION : String = "0.1.0"
 
+pub fn bibliographic_year(String) -> String?
+
 pub fn is_item_tag_name(String) -> Bool
 
 // Errors
@@ -172,6 +174,14 @@ pub struct BibliographicData {
   creators : Array[Creator]
 }
 pub fn BibliographicData::year(Self) -> String?
+
+pub struct BibliographySnapshot {
+  entries : Array[Item]
+  library : LibraryId
+  server_id : ServerId
+  user_id : Int64?
+  version : LibraryVersion
+}
 
 type Client
 pub async fn Client::authorize(Self, String) -> Authorization
@@ -726,6 +736,7 @@ pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePreview
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
+pub async fn Items::scan_active_bibliography(Self) -> BibliographySnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 

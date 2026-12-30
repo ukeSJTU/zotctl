@@ -1,0 +1,62 @@
+// Generated file, DON'T EDIT IT
+package "ukeSJTU/zotctl/duplicates"
+
+import {
+  "ukeSJTU/zotctl",
+}
+
+// Values
+pub async fn check_library(@zotctl.Library) -> DuplicateReport
+
+pub fn find_matches(ArrayView[MatchInput]) -> Array[MatchPair]
+
+pub fn normalize_doi(String) -> Doi
+
+// Errors
+
+// Types and methods
+pub enum Doi {
+  Missing
+  Invalid
+  Valid(String)
+}
+
+pub struct DuplicateEntry {
+  key : @zotctl.ItemKey
+  partners : Array[DuplicatePartner]
+}
+
+pub struct DuplicatePartner {
+  key : @zotctl.ItemKey
+  kind : MatchKind
+}
+
+pub struct DuplicateReport {
+  server_id : @zotctl.ServerId
+  library : @zotctl.LibraryId
+  user_id : Int64?
+  version : @zotctl.LibraryVersion
+  entries : Array[DuplicateEntry]
+}
+
+pub struct MatchInput {
+  doi : Doi
+  // private fields
+}
+pub fn MatchInput::from_bibliography(@zotctl.BibliographicData) -> Self
+pub fn MatchInput::new(doi? : String, title? : String, first_author? : String, date? : String) -> Self
+
+pub enum MatchKind {
+  ExactDoi
+  MetadataCandidate
+}
+
+pub struct MatchPair {
+  first : Int32
+  second : Int32
+  kind : MatchKind
+}
+
+// Type aliases
+
+// Traits

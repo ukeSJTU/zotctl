@@ -1,0 +1,698 @@
+---
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+---
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_duplicate_dependencies(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = target + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_duplicate_dependencies(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn duplicate_release(root : String, base : String) -> String {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/reading", "/duplicates"] {
+    @fs.mkdir(root + dir, recursive=true)
+  }
+  for
+    dir in [
+      "", "/cmd/zotctl", "/internal/credential", "/reading", "/duplicates",
+    ] {
+    for name in @fs.readdir(".." + dir) {
+      if name
+        is ("moon.pkg"
+        | "moon.mod"
+        | "stage.c"
+        | "note_file.c"
+        | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let source = @fs.read_text(".." + path).replace(
+          old="http://localhost:23119/api/",
+          new=base,
+        )
+        assert_false(source.contains(":23119/"))
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(
+    root + "/cmd/zotctl/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_duplicate_dependencies("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+async fn duplicate_process(
+  executable : String,
+  home : String,
+  args : Array[String],
+  stdin~ : @process.ProcessInput = Empty,
+) -> @process.ProcessResult {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "FIXTURE_LOAD": "A",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let result = @process.Cmd(
+    executable,
+    args,
+    cwd=home,
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code=_ => true,
+  ).run(stdin~, stdout=Collect, stderr=Collect)
+  let markers = @fs.readdir(home)
+  for marker in ["reads", "writes", "clears"] {
+    assert_false(markers.contains(marker))
+  }
+  result
+}
+
+///|
+async fn with_duplicate_cli(
+  respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  run : async (String, String, Array[String]) -> Unit,
+  instance~ : String = "duplicates-cli",
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-duplicates-home-")
+  defer @fs.remove(home, recursive=true)
+  let root = @fs.tmpdir(prefix="zotctl-duplicates-release-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let executable = duplicate_release(root, "http://\{server.local_addr()}/api/")
+  let paths = []
+  @async.with_timeout(12000, () => {
+    @async.with_task_group(tasks => {
+      tasks.spawn_bg(no_wait=true, () => {
+        server.run_forever((req, conn) => {
+          paths.push(req.path)
+          assert_true(req.meth is Get)
+          assert_eq(conn.read_all(), b"")
+          for
+            name in [
+              "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie",
+            ] {
+            assert_true(req.headers.get(name) is None)
+          }
+          if req.path == "/api/" {
+            conn.send_response(200, "Fixture", extra_headers={
+              "X-Zotero-Version": "10.0.11",
+              "Zotero-API-Version": "3",
+              "Zotero-Schema-Version": "44",
+              "Zotero-Server-ID": instance,
+            })
+          } else {
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some(instance))
+            respond(req, conn)
+          }
+          conn.end_response()
+        })
+      })
+      run(executable, home, paths)
+    })
+  })
+}
+
+///|
+async fn send_duplicate_page(
+  conn : @http.ServerConnection,
+  total : Int32,
+  body : String,
+  link? : String,
+  version~ : String = "9",
+  instance~ : String = "duplicates-cli",
+) -> Unit {
+  let headers : Map[@http.CaseInsensitiveString, String] = {
+    "Zotero-Server-ID": instance,
+    "Last-Modified-Version": version,
+    "Total-Results": total.to_string(),
+  }
+  if link is Some(value) {
+    headers["Link"] = value
+  }
+  conn.send_response(200, "Fixture", extra_headers=headers)
+  conn.text.write(body)
+}
+
+///|
+fn cli_duplicate_row(
+  key : String,
+  data : String,
+  group~ : Bool = false,
+  account~ : Int32 = 17,
+) -> String {
+  let library = if group {
+    "\"type\":\"group\",\"id\":7"
+  } else {
+    "\"type\":\"user\",\"id\":\{account}"
+  }
+  let row =
+    $|{"key":"\{key}","version":1,"library":{\{library}},"data":{\{data}},"meta":{"private":"RAW_SENTINEL"}}
+  row
+}
+
+///|
+async test "check duplicates renders per-key reasons from all pages of the selected group" {
+  let first = cli_duplicate_row(
+    "ZZZZ2345",
+    "\"itemType\":\"case\",\"caseName\":\"Specimen\",\"dateDecided\":\"2024\",\"creators\":[{\"creatorType\":\"author\",\"lastName\":\"Lee\"}],\"DOI\":\"10.42/fixture\"",
+    group=true,
+  )
+  let exact = cli_duplicate_row(
+    "MMMM2345",
+    "\"itemType\":\"book\",\"DOI\":\"10.42/FIXTURE\"",
+    group=true,
+  )
+  let candidate = cli_duplicate_row(
+    "AAAA2345",
+    "\"itemType\":\"case\",\"caseName\":\"Specimen\",\"dateDecided\":\"2024\",\"creators\":[{\"creatorType\":\"author\",\"name\":\"Lee\"}]",
+    group=true,
+  )
+  with_duplicate_cli(
+    (req, conn) => {
+      match req.path {
+        "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc" =>
+          send_duplicate_page(conn, 3, "[\{first}]")
+        "/api/groups/7/items?start=1&limit=2&sort=dateModified&direction=desc" =>
+          send_duplicate_page(conn, 3, "[\{exact},\{candidate}]")
+        _ => fail("unexpected route")
+      }
+    },
+    (exe, home, paths) => {
+      let result = duplicate_process(exe, home, [
+        "check", "duplicates", "--library", "group:7",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      let text = result.stdout_text()
+      for
+        expected in [
+          "group:7", "AAAA2345", "MMMM2345", "ZZZZ2345", "exact DOI", "metadata candidate",
+        ] {
+        assert_true(text.contains(expected), msg=text)
+      }
+      assert_false(text.contains("RAW_SENTINEL"))
+      assert_eq(paths.length(), 3)
+    },
+  )
+}
+
+///|
+fn duplicate_personal_pair(account~ : Int32 = 17) -> String {
+  let a = cli_duplicate_row(
+    "ZZZZ2345",
+    "\"itemType\":\"book\",\"DOI\":\"10.42/FIXTURE\"",
+    account~,
+  )
+  let b = cli_duplicate_row(
+    "AAAA2345",
+    "\"itemType\":\"journalArticle\",\"DOI\":\"https://dx.doi.org/10.42/fixture\"",
+    account~,
+  )
+  "[\{a},\{b}]"
+}
+
+///|
+async test "check duplicates JSON contains only duplicate evidence and versioned provenance" {
+  with_duplicate_cli(
+    (req, conn) => {
+      assert_true(req.path.has_prefix("/api/users/0/items?"))
+      send_duplicate_page(conn, 2, duplicate_personal_pair())
+    },
+    (exe, home, _) => {
+      let result = duplicate_process(exe, home, [
+        "check", "duplicates", "--json",
+      ])
+      assert_eq(result.exit_code, 0)
+      assert_eq(result.stderr_binary(), b"")
+      let output = result.stdout_text()
+      assert_false(output.contains("RAW_SENTINEL"))
+      assert_false(output.contains("doi.org"))
+      assert_true(
+        @json.parse(output)
+        is {
+          "data": [
+            {
+              "key": "AAAA2345",
+              "partners": [{ "key": "ZZZZ2345", "kind": "exact_doi", .. }],
+              ..
+            },
+            {
+              "key": "ZZZZ2345",
+              "partners": [{ "key": "AAAA2345", "kind": "exact_doi", .. }],
+              ..
+            },
+          ],
+          "meta": {
+            "schema_version": 1,
+            "library": "personal",
+            "server_id": "duplicates-cli",
+            "library_version": 9,
+            "user_id": 17,
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "check duplicates --keys outputs only unique sorted affected keys regardless of config limit" {
+  with_duplicate_cli(
+    (req, conn) => {
+      assert_true(req.path.contains("limit=100"))
+      send_duplicate_page(conn, 2, duplicate_personal_pair())
+    },
+    (exe, home, _) => {
+      @fs.write_text(home + "/one.toml", "limit = 1\n")
+      let result = duplicate_process(exe, home, [
+        "check",
+        "duplicates",
+        "--keys",
+        "--config",
+        home + "/one.toml",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "AAAA2345\nZZZZ2345\n")
+      assert_eq(result.stderr_binary(), b"")
+    },
+  )
+}
+
+///|
+async test "check duplicates --refs is directly consumable by a personal A7 write dry-run" {
+  with_duplicate_cli(
+    (req, conn) => {
+      let path = req.path
+      if path.has_prefix("/api/users/0/items?") {
+        send_duplicate_page(conn, 2, duplicate_personal_pair())
+      } else if path == "/api/users/17/collections/ABCD2345" ||
+        path == "/api/users/0/collections/ABCD2345" {
+        let collection =
+          #|{"key":"ABCD2345","version":8,"library":{"type":"user","id":17},"data":{"name":"Reading","parentCollection":false}}
+        send_duplicate_page(conn, 1, collection, version="8")
+      } else if path == "/api/schema" {
+        conn.send_response(200, "Fixture", extra_headers={
+          "Zotero-Server-ID": "duplicates-cli",
+          "Zotero-Schema-Version": "44",
+        })
+        let schema =
+          #|{"version":44,"itemTypes":[{"itemType":"book","fields":[{"field":"DOI"}],"creatorTypes":[]},{"itemType":"journalArticle","fields":[{"field":"DOI"}],"creatorTypes":[]}]}
+        conn.text.write(schema)
+      } else if path
+        is ("/api/users/17/items/AAAA2345" | "/api/users/17/items/ZZZZ2345") {
+        let key = if path.has_suffix("AAAA2345") {
+          "AAAA2345"
+        } else {
+          "ZZZZ2345"
+        }
+        let kind = if key == "AAAA2345" { "journalArticle" } else { "book" }
+        let fields =
+          $|"itemType":"\{kind}","DOI":"10.42/fixture","collections":[]
+        send_duplicate_page(
+          conn,
+          1,
+          cli_duplicate_row(key, fields),
+          version="1",
+        )
+      } else {
+        fail("unexpected route")
+      }
+    },
+    (exe, home, paths) => {
+      let selection = duplicate_process(exe, home, [
+        "check", "duplicates", "--refs",
+      ])
+      assert_eq(selection.exit_code, 0)
+      assert_true(
+        @json.parse(selection.stdout_text())
+        is {
+          "data": ["AAAA2345", "ZZZZ2345"],
+          "meta": {
+            "schema_version": 1,
+            "library": "personal",
+            "server_id": "duplicates-cli",
+            "user_id": 17,
+            ..
+          },
+          ..
+        },
+      )
+      let input = home + "/refs.json"
+      @fs.write_binary(input, selection.stdout_binary())
+      let preview = duplicate_process(
+        exe,
+        home,
+        ["collection", "add", "key:ABCD2345", "--stdin", "--dry-run", "--json"],
+        stdin=FromFile(input),
+      )
+      assert_eq(
+        preview.exit_code,
+        0,
+        msg=preview.stderr_text() + paths.join("\n"),
+      )
+      assert_true(
+        @json.parse(preview.stdout_text())
+        is {
+          "data": [{ "key": "AAAA2345", .. }, { "key": "ZZZZ2345", .. }],
+          "meta": { "action": "add", "dry_run": true, .. },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "check duplicates --strict exits 6 with the same complete finding output" {
+  with_duplicate_cli(
+    (_, conn) => send_duplicate_page(conn, 2, duplicate_personal_pair()),
+    (exe, home, _) => {
+      for format in [[], ["--json"], ["--keys"], ["--refs"]] {
+        let args = ["check", "duplicates", ..format]
+        let regular = duplicate_process(exe, home, args)
+        let strict = duplicate_process(exe, home, [..args, "--strict"])
+        assert_eq(regular.exit_code, 0)
+        assert_eq(strict.exit_code, 6, msg=strict.stderr_text())
+        assert_eq(strict.stdout_binary(), regular.stdout_binary())
+        assert_eq(strict.stderr_binary(), regular.stderr_binary())
+      }
+    },
+  )
+}
+
+///|
+async test "check duplicates --strict is successful for empty evidence without fabricating an account" {
+  with_duplicate_cli((_, conn) => send_duplicate_page(conn, 0, "[]"), (
+    exe,
+    home,
+    _,
+  ) => {
+    let result = duplicate_process(exe, home, [
+      "check", "duplicates", "--strict", "--refs",
+    ])
+    assert_eq(result.exit_code, 0)
+    assert_eq(result.stderr_binary(), b"")
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": [],
+        "meta": {
+          "schema_version": 1,
+          "library": "personal",
+          "server_id": "duplicates-cli",
+          ..
+        },
+        ..
+      },
+    )
+    assert_false(result.stdout_text().contains("user_id"))
+  })
+}
+
+///|
+async test "check duplicates refuses partial output when a later page has contradictory Link evidence" {
+  let private_link = "<https://reference.invalid/PRIVATE_LINK>; rel=next"
+  with_duplicate_cli(
+    (req, conn) => {
+      if req.path.contains("start=0") {
+        send_duplicate_page(conn, 3, duplicate_personal_pair())
+      } else {
+        let row = cli_duplicate_row("CCCC2345", "\"itemType\":\"note\"")
+        send_duplicate_page(conn, 3, "[\{row}]", link=private_link)
+      }
+    },
+    (exe, home, paths) => {
+      for format in [[], ["--json"], ["--keys"], ["--refs"]] {
+        let result = duplicate_process(
+          exe,
+          home,
+          ["check", "duplicates", "--strict", ..format],
+        )
+        assert_eq(result.exit_code, 1, msg=result.stderr_text())
+        assert_eq(result.stdout_binary(), b"")
+        assert_true(result.stderr_text().contains("Invalid Zotero response"))
+        assert_false(result.stderr_text().contains("PRIVATE_LINK"))
+        assert_false(result.stderr_text().contains("RAW_SENTINEL"))
+      }
+      assert_eq(paths.length(), 12)
+    },
+  )
+}
+
+///|
+async test "check duplicates --refs preserves anonymous zero for nonempty selections" {
+  with_duplicate_cli(
+    (_, conn) => {
+      send_duplicate_page(conn, 2, duplicate_personal_pair(account=0))
+    },
+    (exe, home, _) => {
+      let result = duplicate_process(exe, home, [
+        "check", "duplicates", "--refs",
+      ])
+      assert_eq(result.exit_code, 0)
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": ["AAAA2345", "ZZZZ2345"],
+          "meta": { "user_id": 0, .. },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "check duplicates selection conflicts are usage errors and help is offline" {
+  with_duplicate_cli((_, _) => fail("offline command issued a request"), (
+    exe,
+    home,
+    paths,
+  ) => {
+    for
+      flags in [
+        ["--keys", "--refs"],
+        ["--keys", "--json"],
+        ["--refs", "--json"],
+      ] {
+      let conflict = duplicate_process(
+        exe,
+        home,
+        ["check", "duplicates", ..flags],
+      )
+      assert_eq(conflict.exit_code, 2)
+      assert_eq(conflict.stdout_binary(), b"")
+    }
+    let help = duplicate_process(exe, home, ["check", "duplicates", "--help"])
+    assert_eq(help.exit_code, 0)
+    let text = help.stdout_text()
+    for
+      parameter in [
+        "--strict", "Exit 6", "--library", "--json", "--keys", "--refs",
+      ] {
+      assert_true(text.contains(parameter), msg=text)
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "check duplicates does not disclose a URL-shaped or control-bearing service identity" {
+  for
+    instance in [
+      "https://reference.invalid/PRIVATE_ID", "fixture\u{0085}PRIVATE_ID",
+    ] {
+    with_duplicate_cli(
+      (_, conn) => {
+        send_duplicate_page(conn, 2, duplicate_personal_pair(), instance~)
+      },
+      (exe, home, paths) => {
+        let result = duplicate_process(exe, home, [
+          "check", "duplicates", "--refs",
+        ])
+        assert_eq(result.exit_code, 1)
+        assert_eq(result.stdout_binary(), b"")
+        assert_false(result.stderr_text().contains("PRIVATE_ID"))
+        assert_eq(paths, ["/api/"])
+      },
+      instance~,
+    )
+  }
+}
+
+///|
+async test "check duplicates --strict changes only exit status even with verbose diagnostics" {
+  with_duplicate_cli(
+    (_, conn) => send_duplicate_page(conn, 2, duplicate_personal_pair()),
+    (exe, home, _) => {
+      let args = ["check", "duplicates", "--verbose"]
+      let ordinary = duplicate_process(exe, home, args)
+      let strict = duplicate_process(exe, home, [..args, "--strict"])
+      assert_eq(ordinary.exit_code, 0)
+      assert_eq(strict.exit_code, 6)
+      assert_eq(ordinary.stderr_text(), "check duplicates: ok\n")
+      assert_eq(strict.stderr_binary(), ordinary.stderr_binary())
+      assert_eq(strict.stdout_binary(), ordinary.stdout_binary())
+    },
+  )
+}
+
+///|
+async test "check duplicates group refs keeps the canonical group without a personal account" {
+  let first = cli_duplicate_row(
+    "MMMM2345",
+    "\"itemType\":\"book\",\"DOI\":\"10.42/fixture\"",
+    group=true,
+  )
+  let second = cli_duplicate_row(
+    "AAAA2345",
+    "\"itemType\":\"book\",\"DOI\":\"10.42/FIXTURE\"",
+    group=true,
+  )
+  with_duplicate_cli(
+    (req, conn) => {
+      assert_true(req.path.has_prefix("/api/groups/7/items?"))
+      send_duplicate_page(conn, 2, "[\{first},\{second}]")
+    },
+    (exe, home, _) => {
+      let config = home + "/group.toml"
+      @fs.write_text(config, "library = \"group:7\"\n")
+      let result = duplicate_process(exe, home, [
+        "check", "duplicates", "--refs", "--config", config,
+      ])
+      assert_eq(result.exit_code, 0)
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": ["AAAA2345", "MMMM2345"],
+          "meta": {
+            "schema_version": 1,
+            "library": "group:7",
+            "server_id": "duplicates-cli",
+            ..
+          },
+          ..
+        },
+      )
+      assert_false(result.stdout_text().contains("user_id"))
+    },
+  )
+}
+
+///|
+async test "check duplicates JSON does not reuse the account from a discarded scan" {
+  let a = cli_duplicate_row("AAAA2345", "\"itemType\":\"book\"")
+  let mut pages = 0
+  with_duplicate_cli(
+    (req, conn) => {
+      pages += 1
+      match pages {
+        1 => {
+          assert_true(req.path.contains("start=0"))
+          send_duplicate_page(conn, 2, "[\{a}]")
+        }
+        2 | 3 => {
+          assert_true(
+            req.path.contains(if pages == 2 { "start=1" } else { "start=0" }),
+          )
+          send_duplicate_page(conn, 0, "[]", version="10")
+        }
+        _ => fail("unexpected page")
+      }
+    },
+    (exe, home, _) => {
+      let result = duplicate_process(exe, home, [
+        "check", "duplicates", "--json", "--strict",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is { "data": [], "meta": { "library_version": 10, .. }, .. },
+      )
+      assert_false(result.stdout_text().contains("user_id"))
+      assert_eq(pages, 3)
+    },
+  )
+}
+
+///|
+async test "check duplicates rejects rows newer than the library and emits no refs" {
+  let rows =
+    #|[{"key":"AAAA2345","version":10,"library":{"type":"user","id":17},"data":{"itemType":"book","DOI":"10.42/newer"}},{"key":"BBBB2345","version":9,"library":{"type":"user","id":17},"data":{"itemType":"book","DOI":"10.42/newer"}}]
+  with_duplicate_cli((_, conn) => send_duplicate_page(conn, 2, rows), (
+    exe,
+    home,
+    _,
+  ) => {
+    let result = duplicate_process(exe, home, [
+      "check", "duplicates", "--refs", "--strict",
+    ])
+    assert_eq(result.exit_code, 1)
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(result.stderr_text().contains("Invalid Zotero response"))
+  })
+}
+
+///|
+async test "check duplicates usage errors never echo raw URL credentials or control characters" {
+  let secret = "http://synthetic:MOCK_CREDENTIAL@reference.invalid/MOCK_PATH\u{001B}[31m"
+  with_duplicate_cli((_, _) => fail("usage error reached loopback"), (
+    exe,
+    home,
+    paths,
+  ) => {
+    for
+      args in [
+        ["check", "duplicates", secret],
+        ["--config", home + "/unused.toml", "check", secret],
+      ] {
+      let result = duplicate_process(exe, home, args)
+      assert_eq(result.exit_code, 2)
+      assert_eq(result.stdout_binary(), b"")
+      assert_false(result.stderr_text().contains("MOCK_CREDENTIAL"))
+      assert_false(result.stderr_text().contains("MOCK_PATH"))
+      assert_false(result.stderr_text().contains("\u{001B}"))
+      assert_true(result.stderr_text().contains("zotctl check"))
+    }
+    assert_true(paths.is_empty())
+  })
+}

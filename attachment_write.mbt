@@ -98,9 +98,7 @@ async fn Client::attachment_write_server(self : Client) -> ServerInfo {
   let info = self.discover_server(strict_instance=true)
   // Unlike raw SDK reads, write previews and recovery echo the instance as
   // controlled CLI metadata. Refuse IDs that could carry a path or URL.
-  guard info.server_id.0
-    .iter()
-    .all(c => c is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '-' | '_' | ':')) else {
+  guard info.server_id.safe_for_report() else {
     raise diagnostic(InvalidResponse, operation="server_info", status=200)
   }
   info

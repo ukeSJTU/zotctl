@@ -1,0 +1,80 @@
+///|
+test "find_matches emits every exact DOI pair once with input positions" {
+  let inputs = [
+    @duplicates.MatchInput::new(doi="10.42/example"),
+    @duplicates.MatchInput::new(doi=""),
+    @duplicates.MatchInput::new(doi="https://doi.org/10.42/EXAMPLE"),
+    @duplicates.MatchInput::new(doi="doi:10.42/example"),
+    @duplicates.MatchInput::new(doi="10.42/other"),
+  ]
+  let pairs = @duplicates.find_matches(inputs)
+  assert_eq(pairs.map(pair => (pair.first, pair.second)), [
+    (0, 2),
+    (0, 3),
+    (2, 3),
+  ])
+  assert_true(pairs.iter().all(pair => pair.kind is ExactDoi))
+}
+
+///|
+test "find_matches requires genuinely missing DOI for metadata and never closes a chain" {
+  fn input(doi : String) -> @duplicates.MatchInput {
+    @duplicates.MatchInput::new(
+      doi~,
+      title="The Study",
+      first_author="Smith",
+      date="2024",
+    )
+  }
+  let pairs = @duplicates.find_matches([
+    input("10.42/A"),
+    input(""),
+    input("10.42/B"),
+    input("bad DOI"),
+    input("10.42/A"),
+  ])
+  assert_eq(pairs.map(pair => (pair.first, pair.second)), [
+    (0, 1),
+    (0, 4),
+    (1, 2),
+    (1, 3),
+    (1, 4),
+  ])
+  assert_true(
+    pairs.map(pair => pair.kind)
+    is [
+      MetadataCandidate,
+      ExactDoi,
+      MetadataCandidate,
+      MetadataCandidate,
+      MetadataCandidate,
+    ],
+  )
+}
+
+///|
+test "find_matches folds only whitespace and ASCII case in a complete, dated tuple" {
+  let dates = [
+    "120245 invalid; May 2024", "2024 then 2025", "2025 then 2024", "120245", "2024",
+    "2024", "2024", "2024", "2024",
+  ]
+  let titles = [
+    " L'Étude\u{2003}\t ONE ", "l'Étude one", "l'Étude one", "l'Étude one", "l'étude one",
+    "l'Étude one!", "one l'Étude", "", "l'Étude one",
+  ]
+  let inputs = Array::makei(dates.length(), i => {
+    @duplicates.MatchInput::new(
+      title=titles[i],
+      first_author=if i == 0 {
+        " VAN\u{00A0} DYKE "
+      } else if i == 8 {
+        " "
+      } else {
+        "van dyke"
+      },
+      date=dates[i],
+    )
+  })
+  let pairs = @duplicates.find_matches(inputs)
+  assert_true(pairs is [{ first: 0, second: 1, kind: MetadataCandidate, }])
+}

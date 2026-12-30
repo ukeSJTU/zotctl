@@ -169,7 +169,7 @@ fn tag_delete_has_next_link(link : String) -> Bool {
         }
       }
     } else if c == ';' || c == ',' {
-      if in_parameter && tag_delete_is_next_relation(parameter.to_string()) {
+      if in_parameter && link_is_next_relation(parameter.to_string()) {
         return true
       }
       parameter.reset()
@@ -183,11 +183,11 @@ fn tag_delete_has_next_link(link : String) -> Bool {
       in_target = true
     }
   }
-  in_parameter && tag_delete_is_next_relation(parameter.to_string())
+  in_parameter && link_is_next_relation(parameter.to_string())
 }
 
 ///|
-fn tag_delete_is_next_relation(parameter : String) -> Bool {
+fn link_is_next_relation(parameter : String) -> Bool {
   guard parameter[:].split_once("=") is Some((name, value)) &&
     name.trim(chars=" \t").to_owned().to_lower() == "rel" else {
     return false

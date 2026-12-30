@@ -166,7 +166,11 @@ async fn fixture_build(root : String, fallback : String) -> String {
   @fs.mkdir(cmd, recursive=true)
   @fs.mkdir(root + "/internal/credential", recursive=true)
   @fs.mkdir(root + "/reading")
-  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+  @fs.mkdir(root + "/duplicates")
+  for
+    dir in [
+      "", "/cmd/zotctl", "/internal/credential", "/reading", "/duplicates",
+    ] {
     for name in @fs.readdir(".." + dir) {
       if name == "moon.pkg" ||
         name == "moon.mod" ||

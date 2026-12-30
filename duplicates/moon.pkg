@@ -1,0 +1,13 @@
+import {
+  "ukeSJTU/zotctl" @sdk,
+  "moonbitlang/core/encoding/percent",
+  "moonbitlang/core/encoding/utf8",
+}
+
+supported_targets = "+native"
+
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+} for "test"

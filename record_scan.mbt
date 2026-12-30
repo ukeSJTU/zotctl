@@ -11,7 +11,8 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   | GET_TAG
   | TAG_DELETE
   | LIST_TAGS
-  | LIST_ITEM_TAGS) ||
+  | LIST_ITEM_TAGS
+  | SCAN_ACTIVE_BIBLIOGRAPHY) ||
   is_reading_record_operation(self.operation) ||
   self.operation.has_prefix("collections.")
 }
@@ -22,6 +23,13 @@ fn valid_record_instance(id : String) -> Bool {
   !id.trim().is_empty() &&
   !id.contains(",") &&
   !id.iter().any(c => c is ('\u{0000}'..<='\u{001F}' | '\u{007F}'))
+}
+
+///|
+fn ServerId::safe_for_report(id : ServerId) -> Bool {
+  id.0
+  .iter()
+  .all(c => c is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '-' | '_' | ':'))
 }
 
 ///|

@@ -34,10 +34,13 @@ async fn copy_update_dependencies(
 
 ///|
 async fn update_release(root : String, base : String) -> String {
-  for dir in ["/cmd/zotctl", "/internal/credential", "/reading"] {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/reading", "/duplicates"] {
     @fs.mkdir(root + dir, recursive=true)
   }
-  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+  for
+    dir in [
+      "", "/cmd/zotctl", "/internal/credential", "/reading", "/duplicates",
+    ] {
     for name in @fs.readdir(".." + dir) {
       if name
         is ("moon.pkg"

@@ -59,6 +59,7 @@ fn command() -> @clap.Command {
   .subcommand(attachment_command())
   .subcommand(fulltext_command())
   .subcommand(read_command())
+  .subcommand(check_command())
   .subcommand(parent_open_command())
   .subcommand(schema_command())
   .subcommand(
@@ -396,6 +397,10 @@ async fn main {
             2,
           )
         }
+        if check_usage(args) is Some(usage) {
+          @stdio.stderr.text.write(usage)
+          @env.exit(2)
+        }
         @stdio.stderr.text.write(
           attachment_usage(args).unwrap_or(
             note_usage(args).unwrap_or(
@@ -452,9 +457,17 @@ async fn main {
       }
     }
   }
-  dispatch(cli, matches)
+  let strict_findings = if name == "check" {
+    run_check_duplicates(leaf)
+  } else {
+    dispatch(cli, matches)
+    false
+  }
   if leaf.get_flag("verbose") && !leaf.get_flag("json") {
     @stdio.stderr.text.write(command + ": ok\n")
+  }
+  if strict_findings {
+    @env.exit(6)
   }
 }
 

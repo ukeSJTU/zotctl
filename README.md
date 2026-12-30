@@ -83,7 +83,7 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
-`note list/get` and `annotation list/get` accept a group target. Without `--dry-run`, `note create`,
+`note list/get`, `annotation list/get`, and `check duplicates` accept a group target. Without `--dry-run`, `note create`,
 `note update`, `note append`, `item create`, and `item update` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
@@ -2452,6 +2452,59 @@ loopback fixture:
 
 ```sh
 (cd examples/fulltext_writes && moon run . --target native --deny-warn)
+```
+
+## Check for duplicate bibliographies
+
+```sh
+zotctl check duplicates
+zotctl check duplicates --library group:7 --json
+zotctl check duplicates --keys
+zotctl check duplicates --strict --refs
+```
+
+This read-only check scans all active bibliographic items in the selected
+personal or group library. It ignores the configured page limit and excludes
+trash, notes, attachments, annotations and unknown types. It never requests
+write permission, queries a DOI registry, or merges or edits items.
+
+- **Exact DOI:** the same valid normalized DOI, even if the other metadata is
+  incomplete. Bare DOIs, `doi:` labels and `doi.org`/`dx.doi.org` HTTP(S) links
+  are supported. Only URL paths are percent-decoded, once. Normalization
+  does not establish that a DOI is registered.
+- **Metadata candidate:** at least one item has no DOI and both have the same
+  nonempty title, first author's surname or institution name, and year. This
+  folds whitespace and ASCII letter case, not accents or punctuation. Invalid
+  nonblank DOI text is not treated as missing. Candidates need human review;
+  two items with different valid DOIs do not match on metadata alone.
+
+The table and `--json` report each affected key and the evidence for each
+partner; pairs are not merged into clusters. JSON uses `data` rows with `key`
+and `partners` (`key` and `kind`, either `exact_doi` or `metadata_candidate`).
+Its `meta` identifies the server, library and library version. `--keys` and
+`--refs` are alternative selection outputs, mutually exclusive with each
+other and with `--json`. A nonempty personal `--refs` selection includes the
+observed `meta.user_id` (zero means anonymous). An empty selection has no
+account field.
+
+A successful scan exits 0 by default. With `--strict`, it still prints the
+complete report, but exits 6 when it finds any exact match or candidate and
+0 otherwise. Inconsistent paging, invalid data or a changed instance never
+produces a partial report or selection. A change in library version during
+paging starts one full rescan; a second change fails with `VERSION_CONFLICT`.
+Do not feed a failed or unreviewed duplicate selection into a write command.
+
+SDK callers can import `ukeSJTU/zotctl/duplicates` for `normalize_doi`,
+`MatchInput` and `find_matches` without contacting a service, or call
+`check_library` with an SDK `Library` to get the complete keyed report. The
+[independent Native example](examples/duplicates/main.mbt) demonstrates both
+paths, with only a synthetic loopback service for the library check. Use the
+checkout's installed dependencies to build it without network access:
+
+```sh
+mkdir -p examples/duplicates/.mooncakes
+cp -R .mooncakes/. examples/duplicates/.mooncakes/
+(cd examples/duplicates && moon run --frozen --target native --deny-warn .)
 ```
 
 ## Review reading material by source
