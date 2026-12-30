@@ -1596,6 +1596,78 @@ moon test tests/tags_sdk.mbtx --target native --deny-warn
 moon test tests/tags.mbtx --target native --deny-warn
 ```
 
+## Add or remove direct item tags
+
+```sh
+zotctl search --tag 待读 --all --refs | zotctl tag add 组会 --stdin --dry-run
+zotctl tag add 'to review' ABCD2345 EFGH5678 --dry-run --json
+zotctl tag remove C++ ABCD2345 --library group:7 --non-interactive
+zotctl tag add --dry-run -- '-组会 || later' ABCD2345
+```
+
+`tag add NAME KEY...` and `tag remove NAME KEY...` affect only direct tag
+associations on the listed items. They do not delete, rename, or recolor tags
+across the library and do not recurse into children. Names are literal and
+case-sensitive: `C++`, internal spaces, and `||` are not expressions. Put
+options before `--` when the name starts with a hyphen. Names must be nonempty,
+with no leading/trailing whitespace or controls. To ensure Zotero's trim and
+NFC normalization cannot rename them, this write path conservatively accepts
+printable ASCII and the BMP unified Han blocks U+3400–U+4DBF and U+4E00–U+9FFF.
+Other or decomposed spellings are refused rather than silently normalized.
+
+Adding an existing name is a no-op, including when the tag is automatic.
+New tags are manual. Removing an absent name is a no-op; other names and tag
+types are retained. An omitted tags array is not an empty array. Unknown tag
+properties, ambiguous duplicate names, and names that could be rewritten block
+that item. `--dry-run` shows the actual before/after tag arrays and skip or
+refusal reasons and does not request authorization.
+
+Use positional keys **or** `--stdin`; a pipe must contain one complete
+`--refs` document, with `user_id` for a nonempty personal selection. It is
+validated through EOF before item reads. Empty input does nothing; an empty
+structured selection still checks its source. Repeated keys take their first
+position. Positional personal writes bind to the account proven by the first
+item detail; a positive ID remains fixed for later reads and writes. The
+selected library is never changed based on stdin. Pipes and `--non-interactive`
+can use a saved grant but never prompt, even if stdin is a terminal; interactive
+positional execution may request permission. All-skipped submissions do not
+need a grant.
+
+Live bibliography items, notes, and replay-safe `linked_url` attachments can
+be changed. A selected child note or link must have a verified live top-level
+bibliographic parent in the same library and retains that parent. An unconfirmed
+parent write does not advance that proof. Annotations, embedded images,
+file attachments, and records with unsafe retained values (such as nonempty
+Extra, unstable text, or unsafe roles, ISBNs, note bodies or attachment
+metadata) are refused. The command does not print note bodies, file paths,
+credentials, or raw service error messages.
+
+Updates use list POST with a positive object version and the complete intended
+array, in batches of at most 50 changes. Each batch checks the original skips,
+pending items, applicable parents and current schema. The final read and POST
+are not atomic. A request that might have written is not retried. Follow-up
+read-only evidence may show that current tags match, but cannot attribute the
+result to this process. One positional key gives one JSON object (or an error
+on stderr); multiple keys or stdin give ordered per-item results. Partial or
+uncertain execution exits 5; request-level failures before any results leave
+stdout empty. Single-item text errors include the HTTP status and read-only
+check when known. If a later grant collides with an identifier, the report
+keeps prior results and masks that identifier (`null` in JSON, `[redacted]`
+for a text item key).
+
+The SDK exposes `library.tags().add_items(name, keys)` and `remove_items`, both
+returning a bound `ItemUpdatePreview`. Call `operation()` then `submit` with an
+explicit grant or authorization callback to write. When displaying an SDK
+report, use `operation.report_redactions()` to suppress identifiers marked
+after a credential collision. The [standalone Native example](examples/item_tags/main.mbt) uses only synthetic
+loopback data, including the grant:
+
+```sh
+(cd examples/item_tags && moon run . --target native --frozen --deny-warn)
+moon test --target native  # includes the root-package SDK tag tests
+moon test tests/item_tags.mbtx --target native --deny-warn
+```
+
 ## Add or remove direct collection memberships
 
 ```sh

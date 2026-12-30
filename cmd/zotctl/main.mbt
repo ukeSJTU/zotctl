@@ -539,10 +539,11 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     Some(("config", options)) => run_config(options)
     Some(("tag", tag)) => {
       let (action, options) = tag.subcommand().unwrap()
-      if action == "list" {
-        run_tag_list(options)
-      } else {
-        run_tag_get(options)
+      match action {
+        "add" => run_tag_membership(options, true)
+        "remove" => run_tag_membership(options, false)
+        "list" => run_tag_list(options)
+        _ => run_tag_get(options)
       }
     }
     Some(("collection", collection)) => {

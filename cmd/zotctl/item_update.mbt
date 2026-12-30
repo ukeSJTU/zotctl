@@ -231,6 +231,7 @@ priv suberror ItemUpdateAuthorizationRequired
 priv enum CliItemUpdateKind {
   BibliographyUpdate
   CollectionMembershipUpdate
+  TagMembershipUpdate
 }
 
 ///|
@@ -262,10 +263,12 @@ async fn submit_bound_item_update(
   extra_meta~ : Map[String, Json] = Map([]),
 ) -> Unit {
   let json = options.get_flag("json")
-  let membership = kind is CollectionMembershipUpdate
+  let membership = kind is (CollectionMembershipUpdate | TagMembershipUpdate)
+  let allow_prompt = !(kind is TagMembershipUpdate && options.get_flag("stdin"))
   let mut storage = None
   let result = op.submit(authorize=() => {
-    guard write_authorization(client, options) is Some((grant, state)) else {
+    guard write_authorization(client, options, allow_prompt~)
+      is Some((grant, state)) else {
       raise ItemUpdateAuthorizationRequired
     }
     storage = Some(state)
@@ -308,15 +311,26 @@ async fn submit_bound_item_update(
             library,
             storage,
             extra_meta~,
+            redactions?=op.report_redactions(),
           ),
         )
         let (code, message, _) = failure_label(f)
+        let message = if kind is TagMembershipUpdate && !json {
+          message + tag_update_http_suffix(f.http_status)
+        } else {
+          message
+        }
         return report(json, code, message, 5, status?=f.http_status)
       }
       if membership && f.reason is AuthRequired {
         return report_failure(json, f, library~, include_code_and_status=!json)
       }
-      return report_update_failure(json, f, library)
+      return report_update_failure(
+        json,
+        f,
+        library,
+        tag_update=kind is TagMembershipUpdate,
+      )
     }
     e => raise e
   }
@@ -340,6 +354,7 @@ async fn print_item_update_result(
   library : String,
   storage : String?,
   extra_meta~ : Map[String, Json],
+  redactions? : @sdk.ItemUpdateRedactions,
 ) -> Bool {
   let meta : Map[String, Json] = {
     "schema_version": 1,
@@ -352,12 +367,29 @@ async fn print_item_update_result(
   if storage is Some(state) {
     meta["storage"] = Json::string(state)
   }
+  if redactions is Some(mask) {
+    if mask.server_id {
+      meta["server_id"] = Json::null()
+    }
+    if mask.library {
+      meta["library"] = Json::null()
+    }
+  }
+  let masked_keys = match redactions {
+    Some(mask) => Set::from_array(mask.entry_indices.iter().to_array())
+    None => Set([])
+  }
+  let tag_update = meta.get("kind") == Some(Json::string("tag_membership"))
   let rows = []
   let mut failed = false
   for entry in result.entries {
     let row : Map[String, Json] = {
       "index": Json::number(entry.index.to_double()),
-      "key": Json::string(entry.key.0),
+      "key": if masked_keys.contains(entry.index) {
+        Json::null()
+      } else {
+        Json::string(entry.key.0)
+      },
       "original_version": entry.original_version
       .map(note_version_json)
       .unwrap_or(null),
@@ -390,14 +422,27 @@ async fn print_item_update_result(
       let unknown = entry.outcome is Unknown(_)
       row["error"] = update_error_json(f, unknown~)
       if !batch {
-        if unknown || entry.outcome is Conflict(_) {
+        if unknown ||
+          entry.outcome is Conflict(_) ||
+          (tag_update && row.contains("check")) {
           let (code, message, exit) = if unknown {
             ("WRITE_UNKNOWN", "Write unknown; do not retry blindly", 5)
           } else {
-            failure_label(f)
+            let (code, message, exit) = failure_label(f)
+            (code, unsafe_item_update_message(f).unwrap_or(message), exit)
           }
-          row["server_id"] = Json::string(result.server_id.0)
-          row["library"] = Json::string(library)
+          row["server_id"] = meta["server_id"]
+          row["library"] = meta["library"]
+          let message = if !json && tag_update {
+            let check = match row.get("check") {
+              Some(check) =>
+                "; check: " + terminal_json(check, escape_bidi=true)
+              None => ""
+            }
+            message + tag_update_http_suffix(f.http_status) + check
+          } else {
+            message
+          }
           return report(
             json,
             code,
@@ -408,7 +453,7 @@ async fn print_item_update_result(
             storage?,
           )
         }
-        return report_update_failure(json, f, library)
+        return report_update_failure(json, f, library, tag_update~)
       }
     }
     if !(entry.outcome is (Updated(_) | Unchanged)) {
@@ -421,15 +466,30 @@ async fn print_item_update_result(
 }
 
 ///|
+fn tag_update_http_suffix(status : Int32?) -> String {
+  match status {
+    Some(status) => " (HTTP \{status})"
+    None => ""
+  }
+}
+
+///|
 async fn[T] report_update_failure(
   json : Bool,
   f : @sdk.Failure,
   library : String,
+  tag_update~ : Bool = false,
 ) -> T {
   if unsafe_item_update_message(f) is Some(message) {
-    return report(json, "INVALID_INPUT", message, 2)
+    let status = if tag_update { f.http_status } else { None }
+    let message = if json {
+      message
+    } else {
+      message + tag_update_http_suffix(status)
+    }
+    return report(json, "INVALID_INPUT", message, 2, status?)
   }
-  report_failure(json, f, library~)
+  report_failure(json, f, library~, include_code_and_status=tag_update && !json)
 }
 
 ///|
@@ -441,11 +501,13 @@ fn unsafe_item_update_message(f : @sdk.Failure) -> String? {
       )
     "items.update.unsafe_isbn" =>
       Some("Zotero may reformat a retained ISBN; update blocked")
-    "collections.membership.unsafe_attachment" =>
+    "collections.membership.unsafe_attachment"
+    | "tags.membership.unsafe_attachment" =>
       Some("Attachment mode or metadata cannot be replayed safely")
-    "collections.membership.unsafe_note" =>
+    "collections.membership.unsafe_note" | "tags.membership.unsafe_note" =>
       Some("Note body or metadata cannot be replayed safely")
-    "collections.membership.invalid_collections" =>
+    "collections.membership.invalid_collections"
+    | "tags.membership.invalid_collections" =>
       Some("Item has missing, duplicate, or invalid collection keys")
     "collections.membership.not_top_level" =>
       Some("Only top-level items can change collection membership")
@@ -455,8 +517,23 @@ fn unsafe_item_update_message(f : @sdk.Failure) -> String? {
       )
     "collections.membership.unsupported_type" =>
       Some("Unsupported item type for collection membership")
-    "collections.membership.invalid_snapshot" =>
+    "collections.membership.invalid_snapshot"
+    | "tags.membership.invalid_snapshot" =>
       Some("Item has no valid positive version for a strict update")
+    "tags.membership.unsafe_parent" if f.reason is InputError =>
+      Some(
+        "The parent is unavailable, not a live top-level bibliography, or has changed",
+      )
+    "tags.membership.not_live" =>
+      Some("Trashed items cannot change direct tags")
+    "tags.membership.unsupported_type" =>
+      Some("Unsupported item type for direct tag updates")
+    "tags.membership.unsafe_bibliography" =>
+      Some("Bibliographic fields or creator roles cannot be replayed safely")
+    "tags.membership.invalid_tags" =>
+      Some(
+        "Direct tags are missing, ambiguous or not stable under Zotero normalization",
+      )
     _ => None
   }
 }
@@ -504,9 +581,15 @@ async fn print_item_update_preview_entries(
   json : Bool,
   library : String,
   meta : Json,
+  tag_action? : String,
 ) -> Unit {
   if !batch && entries[0].failure is Some(f) {
-    return report_update_failure(json, f, library)
+    return report_update_failure(
+      json,
+      f,
+      library,
+      tag_update=tag_action is Some(_),
+    )
   }
   let rows = entries
     .iter()
@@ -515,7 +598,10 @@ async fn print_item_update_preview_entries(
         _ if entry.failure is Some(_) => "skip"
         { "collections": { "before": before, "after": after, .. }, .. } if before ==
           after => "unchanged"
-        Object(changes) if !changes.is_empty() => "update"
+        { "tags": { "before": before, "after": after, .. }, .. } if tag_action
+          is Some(_) &&
+          before == after => "unchanged"
+        Object(changes) if !changes.is_empty() => tag_action.unwrap_or("update")
         _ => "unchanged"
       }
       let row : Map[String, Json] = {
@@ -534,7 +620,13 @@ async fn print_item_update_preview_entries(
       if entry.failure is Some(f) {
         row["error"] = update_error_json(f)
       } else if action == "unchanged" {
-        row["reason"] = Json::string("Already satisfies the requested fields")
+        row["reason"] = Json::string(
+          match tag_action {
+            Some("add") => "The name is already present"
+            Some(_) => "The name is already absent"
+            None => "Already satisfies the requested fields"
+          },
+        )
       }
       Json::object(row)
     })
@@ -575,13 +667,31 @@ async fn print_item_update_rows(
         _ => key
       }
       @stdio.stdout.text.write("\{action}: \{label}\n")
+    } else if meta is { "kind": "tag_membership", "action": String(action), .. } {
+      let label = match meta {
+        { "tag": String(name), .. } =>
+          terminal_json(Json::string(name), escape_bidi=true)
+        _ => "direct tag"
+      }
+      @stdio.stdout.text.write("\{action}: \{label}\n")
     }
     for row in rows {
       guard row
-        is { "index": index, "key": String(key), "status": String(status), .. } else {
+        is { "index": index, "key": raw_key, "status": String(status), .. } else {
         continue
       }
+      let key = match raw_key {
+        String(key) => key
+        Null => "[redacted]"
+        _ => continue
+      }
       let details = match row {
+        { "changes": Object(changes), "reason": String(reason), .. } if meta
+          is { "kind": "tag_membership", .. } =>
+          ": " +
+          reason +
+          "; " +
+          terminal_json(Json::object(changes), escape_bidi=true)
         { "changes": Object(changes), .. } if !changes.is_empty() =>
           ": " + terminal_json(Json::object(changes), escape_bidi=true)
         {
@@ -600,7 +710,12 @@ async fn print_item_update_rows(
         _ => ""
       }
       let prefix = if batch { index.stringify() + " " } else { "" }
-      @stdio.stdout.text.write("\{prefix}\{key} \{status}\{details}\n")
+      let check = match (meta, row) {
+        ({ "kind": "tag_membership", .. }, { "check": check, .. }) =>
+          "; check: " + terminal_json(check, escape_bidi=true)
+        _ => ""
+      }
+      @stdio.stdout.text.write("\{prefix}\{key} \{status}\{details}\{check}\n")
     }
   }
 }

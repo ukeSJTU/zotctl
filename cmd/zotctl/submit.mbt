@@ -37,6 +37,7 @@ async fn note_authorization(
 async fn write_authorization(
   client : @sdk.Client,
   options : @clap.ArgMatches,
+  allow_prompt~ : Bool = true,
 ) -> (@sdk.Authorization, String)? {
   let mut missing = false
   let saved = client.restore_saved(
@@ -50,7 +51,9 @@ async fn write_authorization(
   match saved {
     Some(g) => Some((g, "restored"))
     None => {
-      if options.get_flag("non-interactive") || terminal_pair() != 1 {
+      if !allow_prompt ||
+        options.get_flag("non-interactive") ||
+        terminal_pair() != 1 {
         return None
       }
       let g = client.authorize("Zotctl")

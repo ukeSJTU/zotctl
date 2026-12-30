@@ -28,6 +28,10 @@ async fn ItemUpdateOperation::check_bibliography_batch(
     if self.outcomes[position] is Unknown({ reason: InstanceChanged, .. } as f) {
       raise ClientError(f)
     }
+    if plan.kind is DirectTags(_) &&
+      self.outcomes[position] is Unknown({ reason: LibraryMismatch, .. } as f) {
+      raise ClientError(f)
+    }
   }
   if !batch
     .iter()
@@ -42,14 +46,14 @@ async fn ItemUpdateOperation::check_bibliography_batch(
       continue
     }
     let check : ItemUpdateCheck = try {
-      let current = plan.items.read_bibliography_target(
-        row.item.key,
-        actual_library?=plan.actual_library,
-      )
+      let current = plan.read_update_target(row.item.key)
+      if plan.kind is DirectTags(binding) {
+        self.confirm_tag_parent(binding, row.item.key)
+      }
       Current(
         current.version,
         plan.kind.matches_intent(row, current),
-        row.retained_matches(current),
+        row.retained_matches(current, direct_tags=plan.kind is DirectTags(_)),
       )
     } catch {
       ClientError(f) if f.reason is NotFound => Absent

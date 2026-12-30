@@ -1,0 +1,1129 @@
+---
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/utf8",
+}
+---
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_tag_deps(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = target + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_tag_deps(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn tag_release(root : String, base : String) -> String {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/reading"] {
+    @fs.mkdir(root + dir, recursive=true)
+  }
+  for dir in ["", "/cmd/zotctl", "/internal/credential", "/reading"] {
+    for name in @fs.readdir(".." + dir) {
+      if name
+        is ("moon.pkg"
+        | "moon.mod"
+        | "stage.c"
+        | "note_file.c"
+        | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        let source = @fs.read_text(".." + path).replace(
+          old="http://localhost:23119/api/",
+          new=base,
+        )
+        assert_false(source.contains(":23119/"))
+        @fs.write_text(root + path, source)
+      }
+    }
+  }
+  @fs.write_binary(
+    root + "/cmd/zotctl/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_tag_deps("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  root + "/_build/native/release/build/cmd/zotctl/zotctl.exe"
+}
+
+///|
+fn isolated_cmd(
+  executable : String,
+  home : String,
+  args : Array[String],
+  saved~ : Bool = true,
+  terminal~ : Bool = false,
+  accepted_exit_code~ : (Int32) -> Bool = _ => true,
+) -> @process.Cmd {
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "FIXTURE_LOAD": if saved {
+      "A"
+    } else {
+      "empty"
+    },
+  }
+  if terminal {
+    env["FIXTURE_TERMINALS"] = "both"
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  @process.Cmd(
+    executable,
+    args,
+    cwd=home,
+    inherit_env=false,
+    extra_env=env,
+    accepted_exit_code~,
+  )
+}
+
+///|
+async fn assert_credential_use(home : String, expected : Bool) -> Unit {
+  let markers = @fs.readdir(home)
+  assert_eq(markers.contains("reads"), expected)
+  if expected {
+    @fs.remove(home + "/reads")
+  }
+  for marker in ["writes", "clears"] {
+    assert_false(markers.contains(marker))
+  }
+}
+
+///|
+async fn tag_process(
+  executable : String,
+  home : String,
+  args : Array[String],
+  stdin~ : @process.ProcessInput = Empty,
+  expected_credential_read~ : Bool = false,
+  saved~ : Bool = true,
+  terminal~ : Bool = false,
+) -> @process.ProcessResult {
+  let result = isolated_cmd(
+    executable,
+    home,
+    ["tag", ..args],
+    saved~,
+    terminal~,
+  ).run(stdin~, stdout=Collect, stderr=Collect)
+  assert_credential_use(home, expected_credential_read)
+  result
+}
+
+///|
+async fn with_tag_process(
+  respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
+  exercise : async (String, String, Array[String]) -> Unit,
+  writes~ : Bool = false,
+  server_id~ : String = "A:1",
+) -> Unit {
+  let home = @fs.tmpdir(prefix="zotctl-tag-home-")
+  defer @fs.remove(home, recursive=true)
+  let root = @fs.tmpdir(prefix="zotctl-tag-release-")
+  defer @fs.remove(root, recursive=true)
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let executable = tag_release(root, "http://\{server.local_addr()}/api/")
+  let paths = []
+  @async.with_timeout(10000, () => {
+    @async.with_task_group(tasks => {
+      tasks.spawn_bg(no_wait=true, () => {
+        server.run_forever((req, conn) => {
+          paths.push(req.path)
+          assert_true(req.meth is Get || (writes && req.meth is Post))
+          if req.meth is Get {
+            assert_eq(conn.read_all(), b"")
+            assert_eq(req.headers.get("Zotero-API-Key"), None)
+          }
+          for key in ["Authorization", "Cookie", "Zotero-Write-Token"] {
+            assert_eq(req.headers.get(key), None)
+          }
+          if req.path == "/api/" {
+            conn.send_response(200, "Fixture", extra_headers={
+              "X-Zotero-Version": "10.0.11",
+              "Zotero-API-Version": "3",
+              "Zotero-Schema-Version": "44",
+              "Zotero-Server-ID": server_id,
+            })
+          } else {
+            assert_eq(req.headers.get("Zotero-Server-ID"), Some(server_id))
+            respond(req, conn)
+          }
+          conn.end_response()
+        })
+      })
+      exercise(executable, home, paths)
+    })
+  })
+}
+
+///|
+async test "tag add --dry-run reports the literal direct difference without touching credentials" {
+  with_tag_process(
+    (req, conn) => {
+      assert_eq(req.path, "/api/users/0/items/NATE2345")
+      conn.send_response(200, "Fixture", extra_headers={
+        "Zotero-Server-ID": "A:1",
+        "Last-Modified-Version": "7",
+      })
+      let body =
+        #|{"key":"NATE2345","version":7,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"Private sentinel","tags":[{"tag":"existing","type":1}]}}
+      conn.text.write(body)
+    },
+    (exe, home, _) => {
+      let result = tag_process(exe, home, [
+        "add", "--dry-run", "--json", "--", "-组会 C++ || later", "NATE2345",
+      ])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_false(result.stdout_text().contains("Private sentinel"))
+      let doc = @json.parse(result.stdout_text())
+      assert_true(
+        doc
+        is {
+          "data": {
+            "key": "NATE2345",
+            "action": "add",
+            "changes": {
+              "tags": {
+                "before": [{ "tag": "existing", "type": 1, .. }],
+                "after": [
+                  { "tag": "existing", "type": 1, .. },
+                  { "tag": "-组会 C++ || later", .. },
+                ],
+                ..
+              },
+              ..
+            },
+            ..
+          },
+          "meta": { "action": "add", "dry_run": true, .. },
+          ..
+        },
+      )
+      let skip = tag_process(exe, home, [
+        "add", "existing", "NATE2345", "--dry-run",
+      ])
+      assert_eq(skip.exit_code, 0, msg=skip.stderr_text())
+      assert_true(skip.stdout_text().contains("The name is already present"))
+      assert_true(skip.stdout_text().contains("\"type\":1"))
+    },
+  )
+}
+
+///|
+async test "Release search --refs feeds tag add with the saved grant on a fixed numeric account route" {
+  let note : Json = {
+    "key": "NATE2345",
+    "version": 7,
+    "library": { "type": "user", "id": 47 },
+    "data": { "itemType": "note", "note": "Private sentinel", "tags": [] },
+  }
+  with_tag_process(
+    (req, conn) => {
+      if req.meth is Get &&
+        req.path.has_prefix("/api/users/0/items?start=0&limit=100") {
+        conn.send_response(200, "Search", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+          "Total-Results": "1",
+        })
+        conn.text.write(Json::array([note]).stringify())
+      } else if req.meth is Get && req.path == "/api/users/47/items/NATE2345" {
+        conn.send_response(200, "Detail", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        conn.text.write(note.stringify())
+      } else if req.meth is Post && req.path == "/api/users/47/items" {
+        assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+        assert_eq(
+          conn.read_all(),
+          b"[{\"tags\":[{\"tag\":\"C++\"}],\"key\":\"NATE2345\",\"version\":7}]",
+        )
+        conn.send_response(200, "Receipt", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "8",
+        })
+        let body =
+          #|{"successful":{"0":{"key":"NATE2345","version":8,"library":{"type":"user","id":47},"data":{"itemType":"note","note":"Private sentinel","tags":[{"tag":"C++"}]}}},"success":{"0":"NATE2345"},"unchanged":{},"failed":{}}
+        conn.text.write(body)
+      } else {
+        fail("unexpected route")
+      }
+    },
+    (exe, home, paths) => {
+      let search = isolated_cmd(
+        exe,
+        home,
+        ["search", "--include-children", "--refs"],
+        accepted_exit_code=code => code == 0,
+      )
+      let add = isolated_cmd(exe, home, [
+        "tag", "add", "C++", "--stdin", "--json", "--non-interactive",
+      ])
+      let result = search
+        .pipe(add)
+        .run(stdin=Empty, stdout=Collect, stderr=Collect)
+      assert_credential_use(home, true)
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_false(result.stdout_text().contains("Private sentinel"))
+      assert_false(result.stdout_text().contains("RestoredOnlyA"))
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": [
+            {
+              "index": 0,
+              "key": "NATE2345",
+              "status": "updated",
+              "version": 8,
+              ..
+            },
+          ],
+          "meta": { "storage": "restored", "action": "add", .. },
+          ..
+        },
+      )
+      assert_eq(paths.last(), Some("/api/users/47/items"))
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "tag add validates complete EOF, all keys, account and source before reading a target" {
+  with_tag_process((_, _) => fail("invalid selection reached a target"), (
+    exe,
+    home,
+    paths,
+  ) => {
+    let selection = home + "/refs"
+    let args = ["add", "reading", "--stdin", "--json"]
+    let good =
+      #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"A:1","library":"personal","user_id":47}}
+    for
+      text in [
+        "NATE2345\n",
+        good + "{}",
+        good[0:good.length() - 1].to_owned(),
+        good.replace(old="\"NATE2345\"", new="\"NATE2345\",\"bad-tail\""),
+        good.replace(old=",\"user_id\":47", new=""),
+        good.replace(old="47", new="47.0"),
+        good
+        .replace(old="\"personal\"", new="\"group:7\"")
+        .replace(old=",\"user_id\":47", new=""),
+      ] {
+      @fs.write_text(selection, text)
+      let result = tag_process(
+        exe,
+        home,
+        args,
+        stdin=FromFile(selection),
+        terminal=true,
+      )
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+    }
+    @fs.write_text(selection, good)
+    let mixed = tag_process(
+      exe,
+      home,
+      ["add", "reading", "NATE2345", "--stdin", "--json"],
+      stdin=FromFile(selection),
+    )
+    assert_eq(mixed.exit_code, 2)
+    assert_eq(mixed.stdout_text(), "")
+    let empty = tag_process(exe, home, args)
+    assert_eq(empty.exit_code, 0, msg=empty.stderr_text())
+    assert_true(@json.parse(empty.stdout_text()) is { "data": [], .. })
+    assert_eq(paths, [])
+    let valid = good
+      .replace(old="\"NATE2345\"", new="")
+      .replace(old=",\"user_id\":47", new="")
+    @fs.write_text(selection, valid)
+    let empty_doc = tag_process(exe, home, args, stdin=FromFile(selection))
+    assert_eq(empty_doc.exit_code, 0, msg=empty_doc.stderr_text())
+    assert_true(
+      @json.parse(empty_doc.stdout_text())
+      is { "data": [], "meta": { "server_id": "A:1", .. }, .. },
+    )
+    @fs.write_text(selection, valid.replace(old="A:1", new="other"))
+    let stale = tag_process(exe, home, args, stdin=FromFile(selection))
+    assert_eq(stale.exit_code, 4, msg=stale.stderr_text())
+    assert_eq(stale.stdout_text(), "")
+    assert_true(
+      @json.parse(stale.stderr_text())
+      is { "error": { "code": "INSTANCE_CHANGED", .. }, .. },
+    )
+    assert_eq(paths, ["/api/", "/api/"])
+  })
+}
+
+///|
+async test "tag remove prompts only for interactive positional keys and never for --stdin" {
+  let grants = Ref(0)
+  let posts = Ref(0)
+  with_tag_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/items/NATE2345") => {
+          conn.send_response(200, "Detail", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          let body =
+            #|{"key":"NATE2345","version":7,"library":{"type":"group","id":7},"data":{"itemType":"note","note":"Private sentinel","tags":[{"tag":"reading"}]}}
+          conn.text.write(body)
+        }
+        (Post, "/api/local/authorize") => {
+          ignore(conn.read_all())
+          grants.val += 1
+          conn.send_response(200, "Grant", extra_headers={
+            "Zotero-Server-ID": "A:1",
+          })
+          conn.text.write("{\"key\":\"SyntheticGrant\",\"remember\":false}")
+        }
+        (Post, "/api/groups/7/items") => {
+          posts.val += 1
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("SyntheticGrant"))
+          assert_eq(
+            conn.read_all(),
+            b"[{\"tags\":[],\"key\":\"NATE2345\",\"version\":7}]",
+          )
+          conn.send_response(401, "Private sentinel")
+        }
+        _ => fail("unexpected route")
+      }
+    },
+    (exe, home, _) => {
+      let file = home + "/refs"
+      let refs =
+        #|{"data":["NATE2345"],"meta":{"schema_version":1,"server_id":"A:1","library":"group:7"}}
+      @fs.write_text(file, refs)
+      let args = ["remove", "reading", "--library", "group:7", "--json"]
+      let stdin = tag_process(
+        exe,
+        home,
+        [..args, "--stdin"],
+        saved=false,
+        terminal=true,
+        stdin=FromFile(file),
+        expected_credential_read=true,
+      )
+      let position_batch = tag_process(
+        exe,
+        home,
+        [..args, "NATE2345", "--non-interactive"],
+        saved=false,
+        terminal=true,
+        expected_credential_read=true,
+      )
+      for r in [stdin, position_batch] {
+        assert_eq(r.exit_code, 3, msg=r.stderr_text())
+        assert_eq(r.stdout_text(), "")
+        assert_true(
+          @json.parse(r.stderr_text())
+          is { "error": { "code": "AUTH_REQUIRED", .. }, .. },
+        )
+      }
+      assert_eq(grants.val, 0)
+      assert_eq(posts.val, 0)
+      let position = tag_process(
+        exe,
+        home,
+        [..args, "NATE2345"],
+        saved=false,
+        terminal=true,
+        expected_credential_read=true,
+      )
+      assert_eq(position.exit_code, 3, msg=position.stderr_text())
+      assert_eq(position.stdout_text(), "")
+      assert_true(
+        @json.parse(position.stderr_text())
+        is { "error": { "code": "AUTH_REQUIRED", "http_status": 401, .. }, .. },
+      )
+      assert_false(position.stderr_text().contains("Private sentinel"))
+      assert_eq(grants.val, 1)
+      assert_eq(posts.val, 1)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "tag remove keeps original-order 404, 412 and confirmed results after a later 401" {
+  let digits = ["2", "3", "4", "5", "6", "7", "8", "9"]
+  let keys = Array::makei(101, i => {
+    "LATE2" + digits[i / 64] + digits[i / 8 % 8] + digits[i % 8]
+  })
+  let posts = Ref(0)
+  let verified = Ref(0)
+  fn item(key : String, version : Int32, tags : Array[Json]) -> Json {
+    {
+      "key": key,
+      "version": version,
+      "library": { "type": "group", "id": 7 },
+      "data": {
+        "itemType": "note",
+        "note": "PrivateNoteSentinel",
+        "tags": Json::array(tags),
+      },
+    }
+  }
+  with_tag_process(
+    (req, conn) => {
+      if req.meth is Get && req.path.has_prefix("/api/groups/7/items/") {
+        let key = req.path[20:].to_owned()
+        assert_true(keys.contains(key))
+        if posts.val == 1 && key == keys[1] {
+          verified.val += 1
+        }
+        conn.send_response(200, "Detail", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        conn.text.write(
+          item(key, 7, [{ "tag": "ReadingSentinel" }]).stringify(),
+        )
+      } else if req.meth is Post && req.path == "/api/groups/7/items" {
+        assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+        let start = posts.val * 50
+        let expected = keys[start:start + 50]
+          .to_owned()
+          .map(key => {
+            let data : Json = { "tags": [], "key": key, "version": 7 }
+            data
+          })
+        assert_eq(
+          conn.read_all(),
+          @utf8.encode(Json::array(expected).stringify()),
+        )
+        posts.val += 1
+        if start == 50 {
+          conn.send_response(401, "PrivateServiceSentinel")
+        } else {
+          let failed : Map[String, Json] = Map([])
+          for i in 1..<50 {
+            failed[i.to_string()] = {
+              "key": keys[i],
+              "code": if i == 1 {
+                412
+              } else {
+                404
+              },
+              "message": "PrivateServiceSentinel",
+            }
+          }
+          let report : Json = {
+            "success": { "0": keys[0] },
+            "successful": { "0": item(keys[0], 8, []) },
+            "unchanged": {},
+            "failed": Json::object(failed),
+          }
+          conn.send_response(200, "Receipt", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "8",
+          })
+          conn.text.write(report.stringify())
+        }
+      } else {
+        fail("unexpected route")
+      }
+    },
+    (exe, home, _) => {
+      let positional = [keys[0], ..keys]
+      let args = [
+        "remove", "ReadingSentinel", "--library", "group:7", "--non-interactive",
+        ..positional,
+      ]
+      let result = tag_process(
+        exe,
+        home,
+        [..args, "--json"],
+        expected_credential_read=true,
+      )
+      assert_eq(result.exit_code, 5, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text()) is { "data": Array(rows), .. } &&
+        rows.length() == 101,
+      )
+      guard @json.parse(result.stdout_text()) is { "data": Array(rows), .. } else {
+        fail("expected result rows")
+      }
+      assert_true(
+        rows[0] is { "index": 0, "status": "updated", "version": 8, .. },
+      )
+      assert_true(
+        rows[1]
+        is {
+          "index": 2,
+          "status": "conflict",
+          "error": { "http_status": 412, .. },
+          "check": { "matches_intent": false, "matches_retained": true, .. },
+          ..
+        },
+      )
+      assert_true(
+        rows[2]
+        is {
+          "index": 3,
+          "status": "missing",
+          "error": { "http_status": 404, .. },
+          ..
+        },
+      )
+      assert_true(
+        rows[50]
+        is {
+          "index": 51,
+          "status": "rejected",
+          "error": { "http_status": 401, .. },
+          ..
+        },
+      )
+      assert_true(rows[100] is { "index": 101, "status": "not_attempted", .. })
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "code": "AUTH_REQUIRED", "http_status": 401, .. }, .. },
+      )
+      for
+        sentinel in [
+          "RestoredOnlyA", "PrivateNoteSentinel", "PrivateServiceSentinel", "ReadingSentinel",
+        ] {
+        assert_false(
+          (result.stdout_text() + result.stderr_text()).contains(sentinel),
+        )
+      }
+      assert_eq(posts.val, 2)
+      assert_eq(verified.val, 1)
+      posts.val = 0
+      let text = tag_process(exe, home, args, expected_credential_read=true)
+      assert_eq(text.exit_code, 5, msg=text.stderr_text())
+      assert_true(text.stdout_text().contains("remove: direct tag"))
+      assert_true(text.stdout_text().contains("HTTP 412"))
+      assert_true(text.stdout_text().contains("check:"))
+      assert_true(text.stdout_text().contains("not_attempted"))
+      assert_eq(posts.val, 2)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "tag add and remove Release help document literal names and selection without contacting Zotero" {
+  with_tag_process((_, _) => fail("help reached an item"), (exe, home, paths) => {
+    for action in ["add", "remove"] {
+      let r = tag_process(exe, home, [action, "--help"])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      for
+        text in [
+          "NAME", "KEY", "--stdin", "--non-interactive", "--dry-run", "--json", "--library",
+          "leading hyphen",
+        ] {
+        assert_true(r.stdout_text().contains(text), msg=text)
+      }
+    }
+    assert_eq(paths, [])
+  })
+}
+
+///|
+async test "Empty tag refs do not expose a path-shaped server identity" {
+  let sentinel = "/private/FixtureIdentity"
+  with_tag_process(
+    (_, _) => fail("empty refs reached a target"),
+    (exe, home, paths) => {
+      let source = home + "/refs"
+      let doc : Json = {
+        "data": [],
+        "meta": {
+          "schema_version": 1,
+          "server_id": sentinel,
+          "library": "personal",
+        },
+      }
+      @fs.write_text(source, doc.stringify())
+      let result = tag_process(
+        exe,
+        home,
+        ["add", "reading", "--stdin", "--json"],
+        stdin=FromFile(source),
+      )
+      assert_eq(result.exit_code, 1, msg=result.stderr_text())
+      assert_eq(result.stdout_text(), "")
+      assert_false(result.stderr_text().contains(sentinel))
+      assert_eq(paths, ["/api/"])
+    },
+    server_id=sentinel,
+  )
+}
+
+///|
+async test "Tag positional preflight stops on a different account even when the nested key is wrong" {
+  let reads = Ref(0)
+  let posts = Ref(0)
+  with_tag_process(
+    (req, conn) => {
+      if req.meth is Post {
+        posts.val += 1
+        ignore(conn.read_all())
+        conn.send_response(401, "Should not write")
+      } else {
+        let (key, nested, id) = match req.path {
+          "/api/users/0/items/NATE2345" => ("NATE2345", "NATE2345", 47)
+          "/api/users/47/items/NATE2345" => ("NATE2345", "NATE2345", 47)
+          "/api/users/47/items/NATE2346" => {
+            reads.val += 1
+            if reads.val == 1 {
+              ("NATE2346", "NATE2346", 47)
+            } else {
+              ("NATE2346", "NATE2347", 48)
+            }
+          }
+          _ => fail("unexpected route")
+        }
+        conn.send_response(200, "Detail", extra_headers={
+          "Zotero-Server-ID": "A:1",
+          "Last-Modified-Version": "7",
+        })
+        let row : Json = {
+          "key": key,
+          "version": 7,
+          "library": { "type": "user", "id": id },
+          "data": {
+            "key": nested,
+            "itemType": "note",
+            "note": "Fixture",
+            "tags": [],
+          },
+        }
+        conn.text.write(row.stringify())
+      }
+    },
+    (exe, home, _) => {
+      let r = tag_process(
+        exe,
+        home,
+        ["add", "reading", "NATE2345", "NATE2346", "--json"],
+        terminal=true,
+      )
+      assert_eq(r.exit_code, 2, msg=r.stderr_text())
+      assert_eq(r.stdout_text(), "")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "LIBRARY_MISMATCH", .. }, .. },
+      )
+      assert_eq(reads.val, 2)
+      assert_eq(posts.val, 0)
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "Single tag text errors show the HTTP status and the read-only check on stderr" {
+  let unknown = Ref(false)
+  let missing = Ref(false)
+  let skip_reads = Ref(0)
+  with_tag_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/items/NATE2345") if missing.val => {
+          skip_reads.val += 1
+          let status = if skip_reads.val == 1 { 200 } else { 404 }
+          conn.send_response(status, "Detail", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          if status == 200 {
+            conn.text.write(
+              "{\"key\":\"NATE2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"note\",\"note\":\"PrivateFixture\",\"tags\":[{\"tag\":\"reading\"}]}}",
+            )
+          }
+        }
+        (Get, "/api/groups/7/items/NATE2345") => {
+          conn.send_response(200, "Detail", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(
+            "{\"key\":\"NATE2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"note\",\"note\":\"PrivateFixture\",\"tags\":[]}}",
+          )
+        }
+        (Post, "/api/groups/7/items") => {
+          ignore(conn.read_all())
+          conn.send_response(200, "Receipt", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "8",
+          })
+          let failure = if unknown.val {
+            "{}"
+          } else {
+            "{\"0\":{\"key\":\"NATE2345\",\"code\":412,\"message\":\"PrivateServiceError\"}}"
+          }
+          conn.text.write(
+            "{\"success\":{},\"successful\":{},\"failed\":\{failure},\"unchanged\":{}}",
+          )
+        }
+        _ => fail("unexpected route")
+      }
+    },
+    (exe, home, _) => {
+      for uncertain in [false, true] {
+        unknown.val = uncertain
+        let r = tag_process(
+          exe,
+          home,
+          ["add", "reading", "NATE2345", "--library", "group:7"],
+          expected_credential_read=true,
+        )
+        let err = r.stderr_text()
+        assert_eq(r.exit_code, if uncertain { 5 } else { 4 }, msg=err)
+        assert_eq(r.stdout_text(), "")
+        assert_true(
+          err.contains(if uncertain { "HTTP 200" } else { "HTTP 412" }),
+          msg=err,
+        )
+        assert_true(
+          err.contains("check:") &&
+          err.contains("\"matches_intent\":false") &&
+          err.contains("\"matches_retained\":true"),
+          msg=err,
+        )
+        assert_false(
+          err.contains("PrivateFixture") || err.contains("PrivateServiceError"),
+        )
+      }
+      missing.val = true
+      let lost = tag_process(exe, home, [
+        "add", "reading", "NATE2345", "--library", "group:7",
+      ])
+      assert_eq(lost.exit_code, 1, msg=lost.stderr_text())
+      assert_eq(lost.stdout_text(), "")
+      assert_true(
+        lost.stderr_text().contains("HTTP 404") &&
+        lost.stderr_text().contains("check: {\"status\":\"missing\"}"),
+        msg=lost.stderr_text(),
+      )
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "A second tag grant collision redacts only colliding identifiers and keeps confirmed siblings" {
+  let collision = "CLASH234"
+  let server_id = "fixture-" + collision
+  let digits = ["2", "3", "4", "5", "6", "7", "8", "9"]
+  let keys = [
+    collision,
+    ..Array::makei(50, i => "SAFE23" + digits[i / 8] + digits[i % 8]),
+  ]
+  let grants = Ref(0)
+  let posts = Ref(0)
+  fn item(key : String, version : Int32, tags : Array[Json]) -> Json {
+    {
+      "key": key,
+      "version": version,
+      "library": { "type": "group", "id": 7 },
+      "data": {
+        "itemType": "note",
+        "note": "Fixture",
+        "tags": Json::array(tags),
+      },
+    }
+  }
+  with_tag_process(
+    (req, conn) => {
+      let headers : @http.Headers = { "Zotero-Server-ID": server_id }
+      if req.meth is Get && req.path.has_prefix("/api/groups/7/items/") {
+        let key = req.path[20:].to_owned()
+        headers["Last-Modified-Version"] = "7"
+        conn.send_response(200, "Detail", extra_headers=headers)
+        conn.text.write(item(key, 7, []).stringify())
+      } else if req.meth is Post && req.path == "/api/local/authorize" {
+        ignore(conn.read_all())
+        grants.val += 1
+        let grant = if grants.val == 1 { "SyntheticFirst" } else { collision }
+        conn.send_response(200, "Grant", extra_headers=headers)
+        let body : Json = { "key": grant, "remember": false }
+        conn.text.write(body.stringify())
+      } else if req.meth is Post && req.path == "/api/groups/7/items" {
+        ignore(conn.read_all())
+        posts.val += 1
+        assert_eq(req.headers.get("Zotero-API-Key"), Some("SyntheticFirst"))
+        let success = Map([])
+        let successful = Map([])
+        for i in 0..<50 {
+          success[i.to_string()] = Json::string(keys[i])
+          successful[i.to_string()] = item(keys[i], 8, [{ "tag": "reading" }])
+        }
+        let body : Json = {
+          "success": Json::object(success),
+          "successful": Json::object(successful),
+          "failed": {},
+          "unchanged": {},
+        }
+        headers["Last-Modified-Version"] = "8"
+        conn.send_response(200, "Receipt", extra_headers=headers)
+        conn.text.write(body.stringify())
+      } else {
+        fail("unexpected route")
+      }
+    },
+    (exe, home, _) => {
+      let args = ["add", "reading", "--library", "group:7", ..keys]
+      for json in [true, false] {
+        grants.val = 0
+        posts.val = 0
+        let r = tag_process(
+          exe,
+          home,
+          if json {
+            [..args, "--json"]
+          } else {
+            args
+          },
+          expected_credential_read=true,
+          saved=false,
+          terminal=true,
+        )
+        let out = r.stdout_text()
+        assert_eq(r.exit_code, 5, msg=r.stderr_text())
+        assert_false(
+          out.contains(collision) || r.stderr_text().contains(collision),
+        )
+        assert_true(out.contains(keys[1]))
+        if json {
+          guard @json.parse(out)
+            is { "meta": { "server_id": Null, .. }, "data": Array(rows), .. } else {
+            fail("expected redacted metadata and result rows")
+          }
+          assert_true(
+            rows[0] is { "index": 0, "key": Null, "status": "updated", .. },
+          )
+          assert_true(
+            rows[1]
+            is { "index": 1, "key": String(key), "status": "updated", .. } &&
+            key == keys[1],
+          )
+          assert_true(
+            rows[50] is { "index": 50, "status": "not_attempted", .. },
+          )
+          assert_true(
+            @json.parse(r.stderr_text())
+            is { "error": { "code": "INVALID_INPUT", .. }, .. },
+          )
+        } else {
+          assert_true(
+            out.contains("[redacted] updated") &&
+            out.contains(keys[1] + " updated"),
+          )
+        }
+        assert_eq(grants.val, 2)
+        assert_eq(posts.val, 1)
+      }
+    },
+    writes=true,
+    server_id~,
+  )
+}
+
+///|
+async test "Tag text keeps confirmed results and reports a later personal route HTTP 400" {
+  let digits = ["2", "3", "4", "5", "6", "7", "8", "9"]
+  let keys = Array::makei(51, i => "LATE23" + digits[i / 8] + digits[i % 8])
+  let posts = Ref(0)
+  let mismatches = Ref(0)
+  fn item(key : String, version : Int32, tags : Array[Json]) -> Json {
+    {
+      "key": key,
+      "version": version,
+      "library": { "type": "user", "id": 47 },
+      "data": {
+        "itemType": "note",
+        "note": "PrivateNoteFixture",
+        "tags": Json::array(tags),
+      },
+    }
+  }
+  with_tag_process(
+    (req, conn) => {
+      let headers : @http.Headers = { "Zotero-Server-ID": "A:1" }
+      match (req.meth, req.path) {
+        (Get, path) if path == "/api/users/0/items/" + keys[0] ||
+          path.has_prefix("/api/users/47/items/") => {
+          let key = path[path.length() - 8:].to_owned()
+          assert_true(keys.contains(key))
+          if posts.val == 1 {
+            assert_eq(path, "/api/users/47/items/" + keys[50])
+            mismatches.val += 1
+            conn.send_response(
+              400,
+              "PrivateServiceFixture",
+              extra_headers=headers,
+            )
+          } else {
+            headers["Last-Modified-Version"] = "7"
+            conn.send_response(200, "Detail", extra_headers=headers)
+            conn.text.write(item(key, 7, []).stringify())
+          }
+        }
+        (Post, "/api/users/47/items") => {
+          posts.val += 1
+          assert_eq(posts.val, 1)
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          guard @json.parse(@utf8.decode(conn.read_all())) is Array(rows) else {
+            fail("expected list POST")
+          }
+          assert_eq(rows.length(), 50)
+          let success = Map([])
+          let successful = Map([])
+          for i in 0..<50 {
+            assert_true(
+              rows[i]
+              is {
+                "key": String(key),
+                "version": 7,
+                "tags": [{ "tag": "reading", .. }],
+                ..
+              } &&
+              key == keys[i],
+            )
+            success[i.to_string()] = Json::string(keys[i])
+            successful[i.to_string()] = item(keys[i], 8, [{ "tag": "reading" }])
+          }
+          let report : Json = {
+            "success": Json::object(success),
+            "successful": Json::object(successful),
+            "failed": {},
+            "unchanged": {},
+          }
+          headers["Last-Modified-Version"] = "8"
+          conn.send_response(200, "Receipt", extra_headers=headers)
+          conn.text.write(report.stringify())
+        }
+        _ => fail("unexpected method or route")
+      }
+    },
+    (exe, home, _) => {
+      let result = tag_process(
+        exe,
+        home,
+        ["add", "reading", "--non-interactive", ..keys],
+        expected_credential_read=true,
+      )
+      assert_eq(result.exit_code, 5, msg=result.stderr_text())
+      assert_eq(posts.val, 1)
+      assert_eq(mismatches.val, 1)
+      assert_true(result.stdout_text().contains(keys[0] + " updated"))
+      assert_true(result.stdout_text().contains(keys[50] + " not_attempted"))
+      assert_true(
+        result.stderr_text().contains("HTTP 400"),
+        msg=result.stderr_text(),
+      )
+      assert_false(
+        (result.stdout_text() + result.stderr_text()).contains(
+          "PrivateServiceFixture",
+        ),
+      )
+    },
+    writes=true,
+  )
+}
+
+///|
+async test "Tag preview retains parent HTTP 404 without exposing the parent response" {
+  let parent_reads = Ref(0)
+  with_tag_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/groups/7/items/NATE2345" => {
+          conn.send_response(200, "Detail", extra_headers={
+            "Zotero-Server-ID": "A:1",
+            "Last-Modified-Version": "7",
+          })
+          conn.text.write(
+            "{\"key\":\"NATE2345\",\"version\":7,\"library\":{\"type\":\"group\",\"id\":7},\"data\":{\"itemType\":\"note\",\"parentItem\":\"PRNT2345\",\"note\":\"PrivateChildFixture\",\"tags\":[]}}",
+          )
+        }
+        "/api/groups/7/items/PRNT2345" => {
+          parent_reads.val += 1
+          conn.send_response(404, "PrivateParentFixture", extra_headers={
+            "Zotero-Server-ID": "A:1",
+          })
+          conn.text.write("PrivateParentFixture")
+        }
+        _ => fail("unexpected route")
+      }
+    },
+    (exe, home, _) => {
+      let args = [
+        "add", "reading", "NATE2345", "--library", "group:7", "--dry-run",
+      ]
+      for json in [true, false] {
+        let r = tag_process(
+          exe,
+          home,
+          if json {
+            [..args, "--json"]
+          } else {
+            args
+          },
+        )
+        let err = r.stderr_text()
+        assert_eq(r.exit_code, 2, msg=err)
+        assert_eq(r.stdout_text(), "")
+        assert_true(err.contains("The parent is unavailable"), msg=err)
+        assert_false(
+          err.contains("PrivateParentFixture") ||
+          err.contains("PrivateChildFixture"),
+        )
+        if json {
+          assert_true(
+            @json.parse(err)
+            is {
+              "error": { "code": "INVALID_INPUT", "http_status": 404, .. },
+              ..
+            },
+            msg=err,
+          )
+        } else {
+          assert_true(err.contains("HTTP 404"), msg=err)
+        }
+      }
+      assert_eq(parent_reads.val, 2)
+    },
+  )
+}

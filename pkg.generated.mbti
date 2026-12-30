@@ -10,6 +10,8 @@ import {
 // Values
 pub const VERSION : String = "0.1.0"
 
+pub fn is_item_tag_name(String) -> Bool
+
 // Errors
 pub suberror AmbiguousCollections {
   AmbiguousCollections(Array[CollectionNode])
@@ -593,6 +595,7 @@ pub struct ItemUpdateEntry {
 
 type ItemUpdateOperation
 pub fn ItemUpdateOperation::report(Self) -> ItemUpdateReport
+pub fn ItemUpdateOperation::report_redactions(Self) -> ItemUpdateRedactions?
 pub async fn ItemUpdateOperation::submit(Self, grant? : Authorization, authorize? : async () -> Authorization) -> ItemUpdateReport
 
 pub enum ItemUpdateOutcome {
@@ -612,6 +615,12 @@ pub struct ItemUpdatePreview {
   // private fields
 }
 pub fn ItemUpdatePreview::operation(Self) -> ItemUpdateOperation
+
+pub struct ItemUpdateRedactions {
+  server_id : Bool
+  library : Bool
+  entry_indices : ReadOnlyArray[Int32]
+}
 
 pub struct ItemUpdateReport {
   server_id : ServerId
@@ -923,8 +932,10 @@ pub struct Tag {
 }
 
 type Tags
+pub async fn Tags::add_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Tags::get(Self, String) -> Tag
 pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
+pub async fn Tags::remove_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
 
 pub struct UnconfirmedAnnotationWrite {
   server_id : ServerId

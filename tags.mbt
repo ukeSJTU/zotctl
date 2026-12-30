@@ -5,7 +5,7 @@ const LIST_TAGS = "tags.list"
 const GET_TAG = "tags.get"
 
 ///|
-/// A read-only handle for the tags in one selected library.
+/// A handle for reading tags and planning direct item tag changes in one library.
 ///
 /// ```mbt check
 /// test {

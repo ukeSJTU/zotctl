@@ -79,6 +79,17 @@ fn ItemUpdateKind::matches_intent(
 ) -> Bool {
   match self {
     BibliographyFields(_) => row.explicit_matches(item)
+    DirectTags(binding) => {
+      guard item.version.0 > 0L &&
+        item.item_type == row.item.item_type &&
+        item.raw is { "data": { "tags": actual, .. }, .. } &&
+        row.explicit.get("tags") is Some(expected) else {
+        return false
+      }
+      guard direct_tag_types(actual) is Some(received) else { return false }
+      binding.add == received.contains(binding.name) &&
+      same_direct_tags(expected, actual)
+    }
     DirectMembership(_) => {
       guard item.version.0 > 0L &&
         item.item_type == row.item.item_type &&
@@ -118,6 +129,7 @@ fn ItemUpdateRow::retained_matches(
   self : ItemUpdateRow,
   item : Item,
   include_explicit~ : Bool = false,
+  direct_tags~ : Bool = false,
 ) -> Bool {
   guard self.item.raw is { "data": Object(original), .. } &&
     item.raw is { "data": Object(current), .. } else {
@@ -134,6 +146,12 @@ fn ItemUpdateRow::retained_matches(
     guard current.get(field) is Some(actual) else { return false }
     if same_update_json(value, actual) {
       continue
+    }
+    if direct_tags {
+      if field == "tags" && same_direct_tags(value, actual) {
+        continue
+      }
+      return false
     }
     guard self.rules is Some(rules) else { return false }
     if field == "creators" && value is Array(before) && actual is Array(after) {

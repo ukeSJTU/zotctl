@@ -75,6 +75,8 @@ struct ItemUpdateOperation {
   outcomes : Array[ItemUpdateOutcome]
   checks : Array[ItemUpdateCheck]
   unchanged_receipts : Set[Int32]
+  tag_receipts : Map[String, (Item, Item)]
+  mut redactions : ItemUpdateRedactions?
   mut started : Bool
   mut dispatched : Bool
   mut has_batch_results : Bool
@@ -108,6 +110,8 @@ pub fn ItemUpdatePreview::operation(
     outcomes,
     checks: self.rows.map(_ => NotChecked),
     unchanged_receipts: Set([]),
+    tag_receipts: Map([]),
+    redactions: None,
     started: false,
     dispatched: false,
     has_batch_results: false,
@@ -187,7 +191,8 @@ pub async fn ItemUpdateOperation::submit(
     let (ready, grant) = match available {
       Some(grant) if !grant.used.val => (batch, grant)
       _ => {
-        let (ready, blocked) = self.plan.revalidate_bibliography_rows(batch)
+        let info = self.plan.items.library.client.attachment_write_server()
+        let (ready, blocked) = self.revalidate_bibliography_rows(batch, info)
         for (position, outcome) in blocked {
           self.outcomes[position] = outcome
         }
@@ -199,9 +204,8 @@ pub async fn ItemUpdateOperation::submit(
           }
           continue
         }
-        if self.plan.kind is DirectMembership(_) {
-          self.recheck_skipped_bibliographies()
-          self.confirm_membership_before_result()
+        if self.plan.kind.is_direct_relationship() {
+          self.recheck_update_preflight(info, verify_tag_schema=true)
           // A proved skip before permission cannot stand in for the post-permission read.
           self.invalidate_skipped_bibliography_evidence()
         }
@@ -217,7 +221,7 @@ pub async fn ItemUpdateOperation::submit(
     if @async.is_being_cancelled() {
       @async.pause()
     }
-    if self.plan.kind is DirectMembership(_) &&
+    if self.plan.kind.is_direct_relationship() &&
       interrupted is Err(f) &&
       ready.iter().all(pair => self.outcomes[pair.0] is Rejected(_)) {
       raise ClientError(f)
@@ -239,6 +243,23 @@ pub async fn ItemUpdateOperation::submit(
     self.confirm_membership_before_result()
   }
   self.report()
+}
+
+///|
+async fn ItemUpdateOperation::recheck_update_preflight(
+  self : ItemUpdateOperation,
+  info : ServerInfo,
+  verify_tag_schema~ : Bool,
+) -> Unit {
+  if self.plan.kind is DirectTags(_) {
+    self.recheck_skipped_bibliographies(tag_info=info)
+    if verify_tag_schema {
+      self.confirm_tag_schema(info)
+    }
+  } else {
+    self.recheck_skipped_bibliographies()
+    self.confirm_membership_before_result()
+  }
 }
 
 ///|
@@ -266,6 +287,7 @@ fn ItemUpdateOperation::invalidate_skipped_bibliography_evidence(
 ///|
 async fn ItemUpdateOperation::recheck_skipped_bibliographies(
   self : ItemUpdateOperation,
+  tag_info? : ServerInfo,
 ) -> Unit {
   let plan = self.plan
   let skipped = []
@@ -277,16 +299,23 @@ async fn ItemUpdateOperation::recheck_skipped_bibliographies(
   if skipped.is_empty() {
     return
   }
-  ignore(plan.items.library.client.attachment_write_server())
+  let info = match tag_info {
+    Some(info) => info
+    None => plan.items.library.client.attachment_write_server()
+  }
   for (position, row) in skipped {
     let key = row.item.key
     self.outcomes[position] = try {
-      let current = plan.items.read_bibliography_target(
-        key,
-        actual_library?=plan.actual_library,
-      )
+      let current = plan.read_update_target(key)
+      if plan.kind is DirectTags(binding) {
+        self.confirm_tag_parent(binding, row.item.key)
+        plan.items.validate_tag_replay(current, info)
+      }
       let intent = plan.kind.matches_intent(row, current)
-      let retained = row.retained_matches(current)
+      let retained = row.retained_matches(
+        current,
+        direct_tags=plan.kind is DirectTags(_),
+      )
       self.checks[position] = Current(current.version, intent, retained)
       if current.version.0 == row.item.version.0 && intent && retained {
         Unchanged
@@ -303,10 +332,17 @@ async fn ItemUpdateOperation::recheck_skipped_bibliographies(
         self.checks[position] = Absent
         Missing(f)
       }
-      ClientError(f) if plan.kind is DirectMembership(_) &&
-        malformed_membership_snapshot(f) => {
+      ClientError(f) if (
+          plan.kind.is_direct_relationship() && malformed_membership_snapshot(f)
+        ) ||
+        (plan.kind is DirectTags(_) && f.reason is InputError) => {
         self.checks[position] = CheckFailed(f)
         Rejected(f)
+      }
+      ClientError(f) if plan.kind is DirectTags(_) &&
+        f.reason is VersionConflict => {
+        self.checks[position] = CheckFailed(f)
+        Conflict(f)
       }
       e => raise e
     }
@@ -346,9 +382,13 @@ async fn ItemUpdateOperation::submit_bibliography_batch(
       gate.lock.acquire()
       let revision = gate.revision
       gate.lock.release()
-      guard !id.0.contains(grant.key) &&
-        pending.iter().all(pair => !pair.1.item.key.0.contains(grant.key)) else {
-        raise diagnostic(InputError, operation=ITEM_UPDATE)
+      if plan.kind is DirectTags(binding) {
+        self.check_tag_grant(binding, pending, path, grant)
+      } else {
+        guard !id.0.contains(grant.key) &&
+          pending.iter().all(pair => !pair.1.item.key.0.contains(grant.key)) else {
+          raise diagnostic(InputError, operation=ITEM_UPDATE)
+        }
       }
       if plan.kind is DirectMembership(binding) {
         guard !path.contains(grant.key) &&
@@ -370,9 +410,9 @@ async fn ItemUpdateOperation::submit_bibliography_batch(
           raise diagnostic(InputError, operation=COLLECTION_MEMBERSHIP)
         }
       }
-      let (send, blocked) = plan.revalidate_bibliography_rows(pending)
-      self.recheck_skipped_bibliographies()
-      self.confirm_membership_before_result()
+      let info = client.attachment_write_server()
+      let (send, blocked) = self.revalidate_bibliography_rows(pending, info)
+      self.recheck_update_preflight(info, verify_tag_schema=!send.is_empty())
       gate.lock.acquire()
       defer gate.lock.release()
       if gate.revision != revision || client.remaining() > 0 {
@@ -392,32 +432,31 @@ async fn ItemUpdateOperation::submit_bibliography_batch(
 }
 
 ///|
-async fn ItemUpdatePreview::revalidate_bibliography_rows(
-  self : ItemUpdatePreview,
+async fn ItemUpdateOperation::revalidate_bibliography_rows(
+  self : ItemUpdateOperation,
   pending : Array[(Int32, ItemUpdateRow)],
+  info : ServerInfo,
 ) -> (Array[(Int32, ItemUpdateRow)], Array[(Int32, ItemUpdateOutcome)]) {
-  let client = self.items.library.client
-  let info = client.attachment_write_server()
-  let bibliography = match self.kind {
+  let plan = self.plan
+  let client = plan.items.library.client
+  let bibliography = match plan.kind {
     BibliographyFields(patch) => Some((patch, client.schema_at(info)))
     DirectMembership(binding) => {
       binding.confirm()
       None
     }
+    DirectTags(_) => None
   }
   let send = []
   let blocked : Array[(Int32, ItemUpdateOutcome)] = []
   for (position, row) in pending {
     let key = row.item.key
-    let now = self.items.read_bibliography_target(
-      key,
-      actual_library?=self.actual_library,
-    ) catch {
+    let now = plan.read_update_target(key) catch {
       ClientError(f) if f.reason is NotFound => {
         blocked.push((position, ItemUpdateOutcome::Missing(f)))
         continue
       }
-      ClientError(f) if self.kind is DirectMembership(_) &&
+      ClientError(f) if plan.kind.is_direct_relationship() &&
         malformed_membership_snapshot(f) => {
         blocked.push((position, ItemUpdateOutcome::Rejected(f)))
         continue
@@ -430,8 +469,34 @@ async fn ItemUpdatePreview::revalidate_bibliography_rows(
       item_key=key,
     )
     if now.version.0 != row.item.version.0 ||
-      !row.retained_matches(now, include_explicit=true) {
+      !row.retained_matches(
+        now,
+        include_explicit=true,
+        direct_tags=plan.kind is DirectTags(_),
+      ) {
       blocked.push((position, ItemUpdateOutcome::Conflict(conflict)))
+      continue
+    }
+    if plan.kind is DirectTags(binding) {
+      self.confirm_tag_parent(binding, key) catch {
+        ClientError(f) if f.reason is VersionConflict => {
+          blocked.push((position, ItemUpdateOutcome::Conflict(f)))
+          continue
+        }
+        ClientError(f) if f.reason is InputError => {
+          blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+          continue
+        }
+        e => raise e
+      }
+      plan.items.validate_tag_replay(now, info) catch {
+        ClientError(f) if f.reason is InputError => {
+          blocked.push((position, ItemUpdateOutcome::Rejected(f)))
+          continue
+        }
+        e => raise e
+      }
+      send.push((position, row))
       continue
     }
     if bibliography is Some((patch, schema)) {
@@ -454,7 +519,7 @@ async fn ItemUpdatePreview::revalidate_bibliography_rows(
         continue
       }
     }
-    if self.kind is DirectMembership(_) && now.data is Bibliography(_) {
+    if plan.kind is DirectMembership(_) && now.data is Bibliography(_) {
       let rules = validate_membership_bibliography(now, client.schema_at(info)) catch {
         ClientError(f) if f.reason is InputError => {
           blocked.push((position, ItemUpdateOutcome::Rejected(f)))
@@ -537,9 +602,10 @@ async fn ItemUpdateOperation::send_bibliography_batch(
     if reply.has_creation_report(self.plan.server_id) {
       ignore(unknown(Connection, None))
       let parsed = { ..reply, body: (wire.read)(), }
-      let invalid = unknown(InvalidResponse, None)
-      if !self.decode_bibliography_batch(parsed, pending) {
-        return Some(Err(invalid))
+      ignore(unknown(InvalidResponse, None))
+      if self.decode_bibliography_batch(parsed, pending) is Err(reason) {
+        let ClientError(f) = diagnostic(reason, operation=ITEM_UPDATE, status?)
+        return Some(Err(f))
       }
     } else if self.plan.update_request_refusal(reply) is Some(reason) {
       self.has_batch_results = previous_batch_results
@@ -551,7 +617,7 @@ async fn ItemUpdateOperation::send_bibliography_batch(
       for (position, _) in pending {
         self.outcomes[position] = Rejected(failure)
       }
-      if self.plan.kind is DirectMembership(_) {
+      if self.plan.kind.is_direct_relationship() {
         return Some(Err(failure))
       }
     } else {
@@ -586,7 +652,7 @@ fn ItemUpdatePreview::update_request_refusal(
   reply : Reply,
 ) -> Reason? {
   let source = reply.headers.get("Zotero-Server-ID")
-  if self.kind is DirectMembership(_) {
+  if self.kind.is_direct_relationship() {
     if reply.status == 401 && source is None {
       return Some(AuthRequired)
     }
@@ -616,25 +682,46 @@ fn ItemUpdateOperation::decode_bibliography_batch(
   self : ItemUpdateOperation,
   reply : Reply,
   pending : Array[(Int32, ItemUpdateRow)],
-) -> Bool {
-  let doc = parse_creation_report(reply.body) catch { _ => return false }
-  guard creation_report_maps(doc, reply) is Some(maps) else { return false }
+) -> Result[Unit, Reason] {
+  let doc = parse_creation_report(reply.body) catch {
+    _ => return Err(InvalidResponse)
+  }
+  guard creation_report_maps(doc, reply) is Some(maps) else {
+    return Err(InvalidResponse)
+  }
   let library_version = collection_version(reply, ITEM_UPDATE) catch {
-    _ => return false
+    _ => return Err(InvalidResponse)
   }
   guard library_version > 0L &&
     pending.iter().all(pair => pair.1.item.version.0 <= library_version) else {
-    return false
+    return Err(InvalidResponse)
   }
   if self.plan.library is Group(_) ||
     (self.plan.actual_library is Some(user) && user > 0L) {
-    guard library_version >= self.highest_library_version else { return false }
+    guard library_version >= self.highest_library_version else {
+      return Err(InvalidResponse)
+    }
     self.highest_library_version = library_version
+  }
+  let library_conflicts = if self.plan.kind is DirectTags(_) {
+    tag_receipt_library_conflicts(maps.successful, pending)
+  } else {
+    Set([])
   }
   let disputed = disputed_bibliography_receipts(maps, pending)
   for ordinal, pair in pending {
     let (position, row) = pair
     let i = ordinal.to_string()
+    if library_conflicts.contains(row.item.key.0) {
+      let ClientError(f) = diagnostic(
+        LibraryMismatch,
+        operation=TAG_MEMBERSHIP,
+        status=reply.status,
+        item_key=row.item.key,
+      )
+      self.outcomes[position] = Unknown(f)
+      continue
+    }
     if disputed.contains(row.item.key.0) {
       continue
     }
@@ -689,12 +776,19 @@ fn ItemUpdateOperation::decode_bibliography_batch(
       now.version.0 > row.item.version.0 &&
       now.version.0 <= library_version &&
       self.plan.kind.matches_intent(row, now) &&
-      row.retained_matches(now) else {
+      row.retained_matches(now, direct_tags=self.plan.kind is DirectTags(_)) else {
       continue
+    }
+    if self.plan.kind is DirectTags(_) {
+      self.tag_receipts[row.item.key.0] = (row.item, now)
     }
     self.outcomes[position] = Updated(now.version)
   }
-  true
+  if !library_conflicts.is_empty() {
+    Err(LibraryMismatch)
+  } else {
+    Ok(())
+  }
 }
 
 ///|

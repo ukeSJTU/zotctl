@@ -1,7 +1,7 @@
 ///|
 fn tag_command() -> @clap.Command {
   @clap.Command::new("tag")
-  .about("Read tags from a local personal or group library")
+  .about("Read tags and change direct item tags in a local library")
   .subcommand_required(true)
   .subcommand(
     collection_bounds(
@@ -78,6 +78,8 @@ fn tag_command() -> @clap.Command {
       @clap.Arg::new("name").index(1).required(true).value_name("NAME"),
     ),
   )
+  .subcommand(tag_membership_command(true))
+  .subcommand(tag_membership_command(false))
 }
 
 ///|

@@ -19,7 +19,7 @@ pub struct ItemUpdateEntry {
 }
 
 ///|
-/// Preview of a strict bibliography update. Previewing does not acquire a grant.
+/// Preview of a strict update to an existing item. Previewing does not acquire a grant.
 ///
 /// ```mbt check
 /// test {
@@ -41,6 +41,12 @@ pub struct ItemUpdatePreview {
 priv enum ItemUpdateKind {
   BibliographyFields(ItemPatch)
   DirectMembership(MembershipBinding)
+  DirectTags(TagMembershipBinding)
+}
+
+///|
+fn ItemUpdateKind::is_direct_relationship(self : ItemUpdateKind) -> Bool {
+  self is (DirectMembership(_) | DirectTags(_))
 }
 
 ///|
@@ -157,6 +163,20 @@ pub async fn Items::preview_update_many(
 }
 
 ///|
+async fn ItemUpdatePreview::read_update_target(
+  self : ItemUpdatePreview,
+  key : ItemKey,
+) -> Item {
+  let direct_tags = self.kind is DirectTags(_)
+  self.items.read_bibliography_target(
+    key,
+    actual_library?=self.actual_library,
+    operation=if direct_tags { TAG_MEMBERSHIP } else { ITEM_UPDATE },
+    strict_instance=direct_tags,
+  )
+}
+
+///|
 async fn Items::read_bibliography_target(
   self : Items,
   key : ItemKey,
@@ -202,6 +222,10 @@ async fn Items::read_bibliography_target(
     _ => raise diagnostic(HttpError, operation~, status~)
   }
   let raw = parse_creation_report(reply.body) catch { _ => raise invalid }
+  if operation == TAG_MEMBERSHIP &&
+    tag_library_conflicts(raw, key, library, actual_library) {
+    raise diagnostic(LibraryMismatch, operation~, status~)
+  }
   guard raw
     is {
       "key": String(name),
