@@ -196,6 +196,10 @@ pub struct Collection {
   // private fields
 }
 
+pub(all) enum CollectionCascadeConsent {
+  AcceptPermanentCascade
+}
+
 pub(all) struct CollectionCreate {
   name : String
   parent : CollectionSelector?
@@ -203,6 +207,70 @@ pub(all) struct CollectionCreate {
 
 pub(all) enum CollectionCreationConsent {
   AllowCollectionCreation
+}
+
+pub enum CollectionDeleteCheck {
+  NotVerified
+  CollectionPresent(ObjectVersion)
+  CollectionAbsent
+}
+
+pub struct CollectionDeleteEntry {
+  key : CollectionKey
+  version : ObjectVersion
+  root : CollectionKey
+  duplicate_of : Int32?
+  // private fields
+}
+pub fn CollectionDeleteEntry::selector(Self) -> CollectionSelector
+
+pub struct CollectionDeleteImpact {
+  key : CollectionKey
+  path : ReadOnlyArray[String]
+  member_keys : ReadOnlyArray[ItemKey]
+}
+
+type CollectionDeleteOperation
+pub fn CollectionDeleteOperation::report(Self) -> CollectionDeleteReport?
+pub async fn CollectionDeleteOperation::submit(Self, accept~ : CollectionCascadeConsent, authorize~ : async () -> Authorization) -> CollectionDeleteReport
+
+pub enum CollectionDeleteOutcome {
+  CollectionDeleted
+  CollectionBatchCompleted
+  CollectionDeleteRejected(Failure)
+  Unknown(Failure)
+}
+
+pub struct CollectionDeletePreview {
+  server_id : ServerId
+  library : LibraryId
+  library_version : LibraryVersion
+  entries : ReadOnlyArray[CollectionDeleteEntry]
+  roots : ReadOnlyArray[CollectionKey]
+  impact : ReadOnlyArray[CollectionDeleteImpact]
+  batch : Bool
+  incomplete : Bool
+  personal_user_id : Int64?
+  // private fields
+}
+pub fn CollectionDeletePreview::operation(Self) -> CollectionDeleteOperation
+
+pub struct CollectionDeleteReport {
+  outcome : CollectionDeleteOutcome
+  server_id : ServerId
+  library : LibraryId
+  personal_user_id : Int64?
+  before_library_version : LibraryVersion
+  batch : Bool
+  library_version : LibraryVersion?
+  incomplete : Bool
+  unknown_entries : ReadOnlyArray[CollectionDeleteUnknownEntry]
+}
+
+pub struct CollectionDeleteUnknownEntry {
+  index : Int32
+  before : CollectionDeleteEntry
+  check : CollectionDeleteCheck
 }
 
 pub struct CollectionKey(String)
@@ -313,6 +381,8 @@ pub struct CollectionWriteResult {
 type Collections
 pub async fn Collections::add_items(Self, CollectionSelector, Array[ItemKey], personal_user_id? : Int64) -> CollectionMembershipPreview
 pub async fn Collections::children(Self, CollectionSelector, start? : Int32, limit? : Int32, all? : Bool) -> Page[Collection]
+pub async fn Collections::delete(Self, CollectionSelector) -> CollectionDeletePreview
+pub async fn Collections::delete_many(Self, Array[CollectionSelector]) -> CollectionDeletePreview
 pub async fn Collections::get(Self, CollectionKey) -> Collection
 pub async fn Collections::get_if_modified(Self, CollectionKey, Collection) -> ConditionalRead[Collection]
 pub async fn Collections::items(Self, CollectionSelector, start? : Int32, limit? : Int32, top? : Bool, recursive? : Bool, all? : Bool) -> Page[Item]

@@ -555,6 +555,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
         "create" => run_collection_create(options)
         "update" => run_collection_update(options, moving=false)
         "move" => run_collection_update(options, moving=true)
+        "delete" => run_collection_delete(options)
         "add" => run_collection_membership(options, true)
         "remove" => run_collection_membership(options, false)
         _ => run_collection_items(options)

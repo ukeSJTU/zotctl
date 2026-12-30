@@ -50,9 +50,15 @@ pub async fn Collections::tree(self : Collections) -> CollectionTree {
 async fn Collections::read_collection_tree(
   self : Collections,
   actual : Int64?,
+  pin_personal~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> CollectionTree {
   let operation = "collections.tree"
-  async fn read(start : Int32, limit : Int32) -> Page[Collection] {
+  async fn read(
+    start : Int32,
+    limit : Int32,
+    route_id : Int64?,
+  ) -> Page[Collection] {
     match
       self.read_collection_list(
         start,
@@ -61,7 +67,8 @@ async fn Collections::read_collection_tree(
         None,
         None,
         "collections.list",
-        write_library?=actual,
+        write_library?=route_id,
+        hide_delay?,
       ) {
       Modified(page) => page
       NotModified => raise diagnostic(InvalidResponse, operation~, status=304)
@@ -69,7 +76,14 @@ async fn Collections::read_collection_tree(
   }
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let records : Map[String, Collection] = Map([])
-  let first = read(0, 100)
+  let first = read(0, 100, actual)
+  let route_id = if pin_personal &&
+    actual is None &&
+    self.library.target_id() is Personal {
+    first.entries.get(0).map(row => row.library_id)
+  } else {
+    actual
+  }
   let mut actual = None
   for page = first {
     guard page.version.0 == first.version.0 else {
@@ -85,7 +99,7 @@ async fn Collections::read_collection_tree(
       records[row.key.0] = row
     }
     guard page.next_start is Some(start) else { break }
-    continue read(start, (page.total - start).min(100))
+    continue read(start, (page.total - start).min(100), route_id)
   }
   guard records.length() == first.total else { raise invalid }
   let children : Map[String, Array[Collection]] = Map([])

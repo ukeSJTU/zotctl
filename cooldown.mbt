@@ -2,6 +2,10 @@
 let deadlines : Map[String, BigInt] = Map([])
 
 ///|
+// Store only the expiry of the disclosure restriction, never the grant.
+let private_cooldown_deadlines : Map[String, BigInt] = Map([])
+
+///|
 // The attempt returns None if a response extended the cooldown while
 // acquiring a read slot or submission lock. Wait outside both gates.
 async fn[T] Client::dispatch(
@@ -10,6 +14,7 @@ async fn[T] Client::dispatch(
   status : Int32?,
   attempt : async () -> T?,
   before? : async () -> Unit,
+  hide_delay? : (BigInt) -> Bool,
 ) -> T {
   for spent = 0 {
     if before is Some(check) {
@@ -23,12 +28,16 @@ async fn[T] Client::dispatch(
       continue spent
     }
     if ms > BigInt::from_int(30000 - spent) {
-      raise diagnostic(
-        HttpError,
-        status?,
-        delay=(ms + 999) / 1000,
-        operation=req.operation,
-      )
+      let seconds = (ms + 999) / 1000
+      let delay = if hide_delay is Some(hide) && hide(seconds) {
+        if self.cooldowns.get(self.service) is Some(deadline) {
+          private_cooldown_deadlines[self.service] = deadline
+        }
+        None
+      } else {
+        self.public_cooldown_delay(Some(seconds))
+      }
+      raise diagnostic(HttpError, status?, delay?, operation=req.operation)
     }
     (self.wait)(ms.to_int())
     continue spent + ms.to_int()
@@ -50,7 +59,39 @@ fn retryable(status : Int32) -> Bool {
 }
 
 ///|
-fn Client::record_cooldown(self : Client, response : Reply) -> BigInt? {
+fn Client::record_cooldown(
+  self : Client,
+  response : Reply,
+  hide_delay? : (BigInt) -> Bool,
+) -> BigInt? {
+  let seconds = self.observe_cooldown(response, hide_delay?)
+  self.public_cooldown_delay(seconds, hide_delay?)
+}
+
+///|
+fn Client::public_cooldown_delay(
+  self : Client,
+  seconds : BigInt?,
+  hide_delay? : (BigInt) -> Bool,
+) -> BigInt? {
+  guard seconds is Some(delay) else { return None }
+  if (hide_delay is Some(hide) && hide(delay)) ||
+    (
+      private_cooldown_deadlines.get(self.service) is Some(end) &&
+      end > BigInt::from_int64((self.now_ms)())
+    ) {
+    None
+  } else {
+    seconds
+  }
+}
+
+///|
+fn Client::observe_cooldown(
+  self : Client,
+  response : Reply,
+  hide_delay? : (BigInt) -> Bool,
+) -> BigInt? {
   guard retryable(response.status) &&
     response.headers.get("Retry-After") is Some(header) else {
     return None
@@ -67,18 +108,33 @@ fn Client::record_cooldown(self : Client, response : Reply) -> BigInt? {
     guard http_delay(header, utc) is Some(delay) else { return None }
     (BigInt::from_int64(delay), BigInt::from_int64(utc + delay) * 1000)
   }
+  let id = self.service
+  drop_expired_cooldowns(self.cooldowns, now)
+  drop_expired_cooldowns(private_cooldown_deadlines, now)
+  let current = self.cooldowns.get(id).unwrap_or(now)
+  let active_until = if current > deadline { current } else { deadline }
+  if active_until > current {
+    self.cooldowns[id] = active_until
+  }
+  if active_until > now &&
+    (
+      private_cooldown_deadlines.contains(id) ||
+      (hide_delay is Some(hide) && hide(seconds))
+    ) {
+    private_cooldown_deadlines[id] = active_until
+  }
+  Some(seconds)
+}
+
+///|
+fn drop_expired_cooldowns(records : Map[String, BigInt], now : BigInt) -> Unit {
   let expired = []
-  for url, end in self.cooldowns {
+  for url, end in records {
     if end <= now {
       expired.push(url)
     }
   }
   for url in expired {
-    self.cooldowns.remove(url)
+    records.remove(url)
   }
-  let id = self.service
-  if deadline > self.cooldowns.get(id).unwrap_or(now) {
-    self.cooldowns[id] = deadline
-  }
-  Some(seconds)
 }

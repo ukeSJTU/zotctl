@@ -133,6 +133,7 @@ async fn Collections::read_collection_detail(
   operation : String,
   write_library? : Int64,
   strict_instance~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> ConditionalRead[Collection] {
   let actual_library = match write_library {
     Some(_) => write_library
@@ -144,6 +145,7 @@ async fn Collections::read_collection_detail(
     conditional=cached.map(c => (c.server_id, c.version.0)),
     actual_library?,
     strict_instance~,
+    hide_delay?,
   )
   if reply.status == 304 && cached is Some(previous) {
     validate_collection_not_modified(reply, previous.version.0, operation)
@@ -183,6 +185,7 @@ async fn Collections::collection_read(
   conditional~ : (ServerId, Int64)? = None,
   actual_library? : Int64,
   strict_instance~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> (ServerId, Reply) {
   let client = self.library.client
   let (id, headers) = client.bound_headers(strict_instance=true)
@@ -207,6 +210,7 @@ async fn Collections::collection_read(
       require_instance_on_success: true,
     },
     strict_instance~,
+    hide_delay?,
   )
   if reply.status == 304 && (!anchored || conditional is None) {
     raise diagnostic(InvalidResponse, operation~, status=304)
@@ -435,6 +439,7 @@ async fn Collections::read_collection_list(
   cached : Page[Collection]?,
   operation : String,
   write_library? : Int64,
+  hide_delay? : (BigInt) -> Bool,
 ) -> ConditionalRead[Page[Collection]] {
   let route = if top { "collections/top" } else { "collections" }
   let query_path = collection_page_path(route, start, limit, since, operation)
@@ -457,6 +462,7 @@ async fn Collections::read_collection_list(
     operation,
     conditional=cached.map(p => (p.server_id, p.version.0)),
     actual_library?,
+    hide_delay?,
   )
   if reply.status == 304 && cached is Some(previous) {
     validate_collection_not_modified(reply, previous.version.0, operation)

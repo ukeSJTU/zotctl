@@ -1792,6 +1792,84 @@ reads back a collection on its own temporary loopback fixture:
 (cd examples/collection_writes && moon run . --target native --deny-warn)
 ```
 
+## Permanently delete collections
+
+Preview first. `collection delete` erases collections, not their items. It is
+not `collection remove`, which only removes specified direct memberships.
+
+```sh
+zotctl collection delete 'Research/Reading' --dry-run --json
+zotctl collection delete 'key:CHLD2345' 'name:Archive' --library group:7 --dry-run
+# Only after reviewing the preview and accepting permanent cascade risk:
+zotctl collection delete 'Research/Reading' --accept-cascade --non-interactive
+```
+
+One to fifty positional selectors use the same key, exact name and full path
+rules as `collection get`. There is no `--stdin` or extra confirmation prompt.
+Repeated selections resolve to the first occurrence of each key. If a selected
+ancestor covers another explicit target, the preview shows the overlap and the
+request targets the ancestor only. With multiple input selectors, the CLI uses
+one physical batch, even when just one dispatch root remains. Split larger
+inputs explicitly and preview each batch again. Missing, trashed, invisible, or
+ambiguous targets are rejected. Missing `--accept-cascade` on a non-preview
+invocation exits 2 without networking or accessing credentials. Dry runs never
+request or load credentials. A personal library identified only as user `0`
+can be previewed but cannot be deleted from; identified personal requests stay
+on the original numeric account route. Groups use the selected group route.
+
+The preview names the instance, library, original selections, dispatch roots,
+visible descendant keys and paths, and each affected collection's direct member
+keys (including readable trashed items). An indirect child does not count as a
+direct member; its direct parent must appear in the same complete scan.
+**Even an apparently empty leaf can have hidden trashed descendants.**
+Permanent deletion can erase those collections and their membership
+relationships too. The preview is always incomplete; items themselves are not
+deleted.
+
+Execution revalidates the original visible impact before acquiring permission,
+after authorization, and at the final submission gate. `--non-interactive`
+forbids a permission prompt, not use of an existing permission. The final read
+and DELETE are not atomic. A single DELETE uses the original object version;
+Zotero only rejects a newer object version. A batch uses the original library
+version; Zotero checks it at the start and erases each key in a separate
+transaction. External edits and partial effects remain possible. Neither
+request is replayed automatically.
+
+A trusted empty 204 confirms a single deletion but **only request completion**
+for a batch, not a result for each key. Batch JSON always uses a `data` array:
+a preview puts ordered input rows there (with `action`, `roots`, and `impact`
+in `meta`); a trusted 204 returns `data: []` with `meta.request_completed: true`.
+Confirmation requires one matching instance header and a valid,
+nondecreasing library version. The HTTP client
+rejects illegal, duplicate or nonzero length framing and transfer encoding on a
+204; it cannot observe stray bytes the server did not frame as a body. A definite
+refusal leaves stdout empty and exits by cause (1–4). A lost or otherwise
+untrustworthy receipt exits 5 (`WRITE_UNKNOWN`). The same-library original-key
+check, when safe, reports currently present, absent, or not verified; it does
+not attribute the state to the DELETE. An absence requires a fresh verification
+of the original library after that key’s 404. A single unknown result is
+reported on stderr only. A batch preserves one unknown stdout row per original selector,
+with its index, original key and version, check, and covering root or duplicate
+information. Diagnostics remain on stderr. A retry delay that collides with
+the known grant is not printed or reported. The cooldown still applies,
+but later calls to the same service (including from a new SDK client)
+omit the delay while that cooldown is active. Do not retry blindly.
+
+In the SDK, `library.collections().delete(selector)` and `delete_many(selectors)`
+return a bound immutable `CollectionDeletePreview`. Keep the operation from
+`preview.operation()` and call `submit(accept=AcceptPermanentCascade,
+authorize=...)`, passing an authorization callback. Inspect `operation.report()`
+for the latest snapshot, including after cancellation. The [standalone Native
+SDK example](examples/collection_delete/main.mbt) uses only an ephemeral loopback
+fixture and a synthetic grant, and reads the surviving item back:
+
+```sh
+(cd examples/collection_delete && moon run . --target native --deny-warn)
+moon test --target native collection_delete_preview_test.mbt \
+  collection_delete_submit_test.mbt collection_delete_recovery_test.mbt
+moon test tests/collections.mbtx --target native --deny-warn -f 'collection delete*'
+```
+
 ## Read direct item children
 
 `zotctl item children KEY` takes one parent key and uses the

@@ -32,6 +32,7 @@ fn collection_command() -> @clap.Command {
   .subcommand(collection_create_command())
   .subcommand(collection_update_command())
   .subcommand(collection_move_command())
+  .subcommand(collection_delete_command())
   .subcommand(collection_membership_command(true))
   .subcommand(collection_membership_command(false))
   .subcommand(

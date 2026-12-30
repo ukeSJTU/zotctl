@@ -112,6 +112,7 @@ async fn with_collection_process(
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (String, String, Array[String]) -> Unit,
   writes~ : Bool = false,
+  deletes~ : Bool = false,
 ) -> Unit {
   let home = @fs.tmpdir(prefix="zotctl-collection-home-")
   defer @fs.remove(home, recursive=true)
@@ -128,7 +129,11 @@ async fn with_collection_process(
       tasks.spawn_bg(no_wait=true) <| () => {
         server.run_forever() <| ((req, conn) => {
           paths.push(req.path)
-          assert_true(req.meth is Get || (writes && req.meth is Post))
+          assert_true(
+            req.meth is Get ||
+            (writes && req.meth is Post) ||
+            (deletes && req.meth is Delete),
+          )
           if req.meth is Get {
             assert_eq(conn.read_all(), b"")
             for
@@ -155,7 +160,9 @@ async fn with_collection_process(
             )
             respond(req, conn)
           }
-          conn.end_response()
+          if !deletes {
+            conn.end_response()
+          }
         })
       }
       run(executable, home, paths)
@@ -2784,5 +2791,584 @@ async test "collection update exits four without stdout or dispatch when its ori
       assert_false(paths.contains("/api/groups/7/collections"))
     },
     writes=true,
+  )
+}
+
+///|
+async test "collection delete dry-run identifies the bound selection and warns about hidden trashed descendants" {
+  let root = cli_collection("ABCD2345", "Research")
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/users/0/collections?start=0&limit=100" =>
+          cli_collection_page(conn, [root])
+        "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, root)
+        "/api/users/47/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1" =>
+          cli_collection_page(conn, [])
+        _ => fail("unexpected preview request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "delete", "name:Research", "--dry-run", "--json", "--non-interactive",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "meta": {
+            "server_id": "collection-fixture",
+            "library": "personal",
+            "personal_user_id": 47,
+            "dry_run": True,
+            "incomplete": True,
+            ..
+          },
+          "data": {
+            "action": "delete",
+            "entries": [{ "selector": "name:Research", "key": "ABCD2345", .. }],
+            "roots": ["ABCD2345"],
+            "impact": [{ "path": ["Research"], "member_keys": [], .. }],
+            ..
+          },
+          ..
+        },
+      )
+      let text = collection_process(executable, home, [
+        "delete", "name:Research", "--dry-run",
+      ])
+      assert_eq(text.exit_code, 0)
+      assert_true(text.stdout_text().contains("hidden trashed descendants"))
+      assert_true(text.stdout_text().contains("not atomic"))
+      assert_true(text.stdout_text().contains("items are not deleted"))
+      let help = collection_process(executable, home, ["delete", "--help"])
+      assert_eq(help.exit_code, 0)
+      assert_true(help.stdout_text().contains("--accept-cascade"))
+      assert_true(help.stdout_text().contains("hidden trashed descendants"))
+    },
+  )
+}
+
+///|
+async test "collection delete lost batch receipt keeps original Unknown rows on stdout and diagnostics on stderr" {
+  let root = cli_collection("ABCD2345", "Research", kind="group", id=7)
+  let child = cli_collection(
+    "CHLD2345",
+    "Child",
+    parent="ABCD2345",
+    kind="group",
+    id=7,
+  )
+  let other = cli_collection("ELSE2345", "Else", kind="group", id=7)
+  let dispatched = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections?start=0&limit=100") =>
+          if dispatched.val {
+            cli_collection_page(conn, [other], version="11")
+          } else {
+            cli_collection_page(conn, [root, child, other])
+          }
+        (
+          Get,
+          "/api/groups/7/collections/ABCD2345"
+          | "/api/groups/7/collections/CHLD2345",
+        ) if dispatched.val =>
+          conn.send_response(404, "FixtureSecretResponse", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+          })
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, root)
+        (Get, "/api/groups/7/collections/CHLD2345") =>
+          cli_collection_detail(conn, child)
+        (Get, "/api/groups/7/collections/ELSE2345") =>
+          cli_collection_detail(conn, other)
+        (Get, path) if path.contains("/items?") && !dispatched.val =>
+          cli_collection_page(conn, [])
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Delete, "/api/groups/7/collections?collectionKey=ABCD2345,ELSE2345") => {
+          assert_false(dispatched.val)
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("FixtureCollectionCliGrant"),
+          )
+          assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("10"))
+          assert_eq(conn.read_all(), b"")
+          dispatched.val = true
+          conn.close()
+        }
+        _ => fail("unexpected delete request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "delete", "name:Child", "ABCD2345", "ELSE2345", "Research/Child", "--library",
+          "group:7", "--accept-cascade", "--json",
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 5, msg=r.stderr_text())
+      let out = r.stdout_text()
+      assert_true(!out.is_empty(), msg="missing batch Unknown rows")
+      assert_true(
+        @json.parse(out)
+        is {
+          "data": [
+            {
+              "index": 0,
+              "status": "unknown",
+              "key": "CHLD2345",
+              "root": "ABCD2345",
+              "independently_targeted": False,
+              "before_version": 8,
+              "check": { "state": "absent", .. },
+              ..
+            },
+            {
+              "index": 1,
+              "status": "unknown",
+              "key": "ABCD2345",
+              "independently_targeted": True,
+              "check": { "state": "absent", .. },
+              ..
+            },
+            {
+              "index": 2,
+              "status": "unknown",
+              "key": "ELSE2345",
+              "check": { "state": "present", "version": 8, .. },
+              ..
+            },
+            {
+              "index": 3,
+              "status": "unknown",
+              "key": "CHLD2345",
+              "duplicate_of": 0,
+              "independently_targeted": False,
+              ..
+            },
+          ],
+          "meta": { "incomplete": True, "library": "group:7", .. },
+          ..
+        },
+      )
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "WRITE_UNKNOWN", .. }, .. },
+      )
+      for sentinel in ["FixtureCollectionCliGrant", "FixtureSecretResponse"] {
+        assert_false((out + r.stderr_text()).contains(sentinel))
+      }
+    },
+    writes=true,
+    deletes=true,
+  )
+}
+
+///|
+async test "collection delete without explicit consent fails locally without credentials" {
+  with_collection_process(
+    (_, _) => fail("consent failure must not send a request"),
+    (executable, home, paths) => {
+      let r = collection_process(executable, home, [
+        "delete", "ABCD2345", "--json", "--non-interactive",
+      ])
+      assert_eq(r.exit_code, 2)
+      assert_eq(r.stdout_text(), "")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "INVALID_INPUT", .. }, .. },
+      )
+      assert_true(r.stderr_text().contains("--accept-cascade"))
+      assert_true(paths.is_empty())
+    },
+  )
+}
+
+///|
+async test "collection delete non-interactive refuses a missing permission without prompting" {
+  let root = cli_collection("ABCD2345", "Research")
+  with_collection_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      match req.path {
+        "/api/users/0/collections?start=0&limit=100"
+        | "/api/users/47/collections?start=0&limit=100" =>
+          cli_collection_page(conn, [root])
+        "/api/users/47/collections/ABCD2345" =>
+          cli_collection_detail(conn, root)
+        "/api/users/47/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1" =>
+          cli_collection_page(conn, [])
+        _ => fail("non-interactive input prompted or wrote: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "delete", "ABCD2345", "--accept-cascade", "--json", "--non-interactive",
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 3)
+      assert_eq(r.stdout_text(), "")
+      assert_true(
+        @json.parse(r.stderr_text())
+        is { "error": { "code": "AUTH_REQUIRED", .. }, .. },
+      )
+    },
+  )
+}
+
+///|
+async test "collection delete confirms a personal single erase without referring to items as deleted" {
+  with_cli_collection_delete_single(204, (executable, home) => {
+    let r = collection_process(
+      executable,
+      home,
+      ["delete", "ABCD2345", "--accept-cascade", "--json"],
+      terminal=true,
+      expect_credential_read=true,
+    )
+    assert_eq(r.exit_code, 0, msg=r.stderr_text())
+    assert_eq(r.stderr_text(), "")
+    assert_true(
+      @json.parse(r.stdout_text())
+      is {
+        "data": { "status": "deleted", "key": "ABCD2345", .. },
+        "meta": {
+          "batch": False,
+          "library": "personal",
+          "personal_user_id": 47,
+          "incomplete": True,
+          ..
+        },
+        ..
+      },
+    )
+    assert_true(r.stdout_text().contains("items are not deleted"))
+    assert_false(r.stdout_text().contains("FixtureCollectionCliGrant"))
+  })
+}
+
+///|
+async fn with_cli_collection_delete_single(
+  reply : Int32,
+  run : async (String, String) -> Unit,
+) -> Unit {
+  let root = cli_collection("ABCD2345", "Research")
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (
+          Get,
+          "/api/users/0/collections?start=0&limit=100"
+          | "/api/users/47/collections?start=0&limit=100",
+        ) => cli_collection_page(conn, [root])
+        (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, root)
+        (
+          Get,
+          "/api/users/47/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1",
+        ) => cli_collection_page(conn, [])
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Delete, "/api/users/47/collections/ABCD2345") => {
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("FixtureCollectionCliGrant"),
+          )
+          assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("8"))
+          assert_eq(req.headers.get("Zotero-Write-Token"), None)
+          assert_eq(conn.read_all(), b"")
+          if reply == 0 {
+            conn.close()
+          } else {
+            conn.send_response(
+              reply,
+              if reply == 204 {
+                "Done"
+              } else {
+                "PrivateServiceReason"
+              },
+              extra_headers={
+                "Zotero-Server-ID": "collection-fixture",
+                "Last-Modified-Version": "11",
+              },
+            )
+            if reply != 204 {
+              conn.text.write("PrivateServiceBody")
+            }
+          }
+        }
+        _ => fail("unexpected request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      run(executable, home)
+      assert_eq(
+        paths.iter().filter(path => path == "/api/local/authorize").count(),
+        1,
+      )
+    },
+    writes=true,
+    deletes=true,
+  )
+}
+
+///|
+async test "collection delete a rejected version condition exits four with only a safe diagnostic" {
+  with_cli_collection_delete_single(412, (executable, home) => {
+    let r = collection_process(
+      executable,
+      home,
+      ["delete", "ABCD2345", "--accept-cascade", "--json"],
+      terminal=true,
+      expect_credential_read=true,
+    )
+    assert_eq(r.exit_code, 4)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is { "error": { "code": "VERSION_CONFLICT", "http_status": 412, .. }, .. },
+    )
+    for
+      secret in [
+        "FixtureCollectionCliGrant", "PrivateServiceReason", "PrivateServiceBody",
+      ] {
+      assert_false(r.stderr_text().contains(secret))
+    }
+  })
+}
+
+///|
+async test "collection delete a lost single receipt reports the original key and check only on stderr" {
+  with_cli_collection_delete_single(0, (executable, home) => {
+    let r = collection_process(
+      executable,
+      home,
+      ["delete", "ABCD2345", "--accept-cascade", "--json"],
+      terminal=true,
+      expect_credential_read=true,
+    )
+    assert_eq(r.exit_code, 5)
+    assert_eq(r.stdout_text(), "")
+    assert_true(
+      @json.parse(r.stderr_text())
+      is {
+        "error": {
+          "code": "WRITE_UNKNOWN",
+          "details": {
+            "key": "ABCD2345",
+            "before_version": 8,
+            "check": { "state": "present", "version": 8, .. },
+            ..
+          },
+          ..
+        },
+        ..
+      },
+    )
+  })
+}
+
+///|
+async test "collection delete a group batch 204 is request completion, not per-input success" {
+  let root = cli_collection("ABCD2345", "Research", kind="group", id=7)
+  with_collection_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/collections?start=0&limit=100") =>
+          cli_collection_page(conn, [root])
+        (Get, "/api/groups/7/collections/ABCD2345") =>
+          cli_collection_detail(conn, root)
+        (
+          Get,
+          "/api/groups/7/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1",
+        ) => cli_collection_page(conn, [])
+        (Post, "/api/local/authorize") => collection_cli_grant(conn)
+        (Delete, "/api/groups/7/collections?collectionKey=ABCD2345") => {
+          assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("10"))
+          assert_eq(conn.read_all(), b"")
+          // The fixture models a target that disappeared after the final read.
+          conn.send_response(204, "Done", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+            "Last-Modified-Version": "10",
+          })
+        }
+        _ => fail("unexpected batch request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      let r = collection_process(
+        executable,
+        home,
+        [
+          "delete", "ABCD2345", "name:Research", "--library", "group:7", "--accept-cascade",
+          "--json",
+        ],
+        terminal=true,
+        expect_credential_read=true,
+      )
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [],
+          "meta": {
+            "request_completed": True,
+            "batch": True,
+            "library": "group:7",
+            "incomplete": True,
+            ..
+          },
+          ..
+        },
+      )
+      assert_false(r.stdout_text().contains("\"status\":\"deleted\""))
+      assert_eq(
+        paths.iter().filter(path => path.contains("?collectionKey=")).count(),
+        1,
+      )
+    },
+    writes=true,
+    deletes=true,
+  )
+}
+
+///|
+async test "collection delete batch dry-run puts ordered inputs in data and shared impact in meta" {
+  let root = cli_collection("ABCD2345", "Research", kind="group", id=7)
+  with_collection_process(
+    (req, conn) => {
+      match req.path {
+        "/api/groups/7/collections?start=0&limit=100" =>
+          cli_collection_page(conn, [root])
+        "/api/groups/7/collections/ABCD2345" =>
+          cli_collection_detail(conn, root)
+        "/api/groups/7/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1" =>
+          cli_collection_page(conn, [])
+        _ => fail("unexpected batch preview request: \{req.path}")
+      }
+    },
+    (executable, home, _) => {
+      let r = collection_process(executable, home, [
+        "delete", "ABCD2345", "name:Research", "--library", "group:7", "--dry-run",
+        "--json",
+      ])
+      assert_eq(r.exit_code, 0, msg=r.stderr_text())
+      assert_eq(r.stderr_text(), "")
+      assert_true(
+        @json.parse(r.stdout_text())
+        is {
+          "data": [
+            { "index": 0, "selector": "ABCD2345", "key": "ABCD2345", .. },
+            { "index": 1, "selector": "name:Research", "duplicate_of": 0, .. },
+          ],
+          "meta": {
+            "dry_run": True,
+            "batch": True,
+            "action": "delete",
+            "roots": ["ABCD2345"],
+            "impact": [
+              { "key": "ABCD2345", "path": ["Research"], "member_keys": [], .. },
+            ],
+            ..
+          },
+          ..
+        },
+      )
+    },
+  )
+}
+
+///|
+async test "collection delete hides a numeric grant colliding with Retry-After in Release stderr" {
+  let root = cli_collection("ABCD2345", "Research")
+  let grant = "90735281"
+  let authorized = Ref(false)
+  let deny_delete = Ref(false)
+  with_collection_process(
+    (req, conn) => {
+      let slow : @http.Headers = {
+        "Zotero-Server-ID": "collection-fixture",
+        "Retry-After": grant,
+      }
+      match (req.meth, req.path) {
+        (Get, "/api/users/47/collections?start=0&limit=100") if authorized.val &&
+          !deny_delete.val =>
+          conn.send_response(429, "Slow down", extra_headers=slow)
+        (
+          Get,
+          "/api/users/0/collections?start=0&limit=100"
+          | "/api/users/47/collections?start=0&limit=100",
+        ) => cli_collection_page(conn, [root])
+        (Get, "/api/users/47/collections/ABCD2345") =>
+          cli_collection_detail(conn, root)
+        (
+          Get,
+          "/api/users/47/collections/ABCD2345/items?start=0&limit=100&includeTrashed=1",
+        ) => cli_collection_page(conn, [])
+        (Post, "/api/local/authorize") => {
+          authorized.val = true
+          assert_eq(@json.parse(conn.text.read_all()), { "appName": "Zotctl" })
+          conn.send_response(200, "OK", extra_headers={
+            "Zotero-Server-ID": "collection-fixture",
+          })
+          conn.text.write("{\"key\":\"\{grant}\",\"remember\":false}")
+        }
+        (Delete, "/api/users/47/collections/ABCD2345") if deny_delete.val => {
+          assert_eq(req.headers.get("Zotero-API-Key"), Some(grant))
+          conn.send_response(429, "Slow down", extra_headers=slow)
+        }
+        _ => fail("unexpected cooldown request: \{req.path}")
+      }
+    },
+    (executable, home, paths) => {
+      for on_delete in [false, true] {
+        deny_delete.val = on_delete
+        for json in [false, true] {
+          authorized.val = false
+          let args = ["delete", "ABCD2345", "--accept-cascade"]
+          if json {
+            args.push("--json")
+          }
+          let r = collection_process(
+            executable,
+            home,
+            args,
+            terminal=true,
+            expect_credential_read=true,
+          )
+          assert_eq(r.exit_code, 1, msg=r.stderr_text())
+          assert_eq(r.stdout_text(), "")
+          assert_false(r.stderr_text().contains(grant))
+          if json {
+            assert_true(
+              @json.parse(r.stderr_text())
+              is {
+                "error": { "code": "HTTP_ERROR", "http_status": 429, .. },
+                ..
+              },
+            )
+          }
+        }
+      }
+      assert_eq(
+        paths.iter().filter(path => path == "/api/local/authorize").count(),
+        4,
+      )
+    },
+    writes=true,
+    deletes=true,
   )
 }

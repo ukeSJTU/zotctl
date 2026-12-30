@@ -360,13 +360,17 @@ async fn Client::read(
   req : Request,
   catalog_version? : Int32,
   strict_instance~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> Reply {
   let backoff = [500, 1000]
   for attempt = 0, previous = None {
     let exhausted = attempt == backoff.length()
-    let r = self.dispatch(req, previous, () => {
-      self.read_attempt(req, catalog_version, strict_instance)
-    }) catch {
+    let r = self.dispatch(
+      req,
+      previous,
+      () => self.read_attempt(req, catalog_version, strict_instance),
+      hide_delay?,
+    ) catch {
       e => {
         if @async.is_being_cancelled() {
           raise e
@@ -408,12 +412,12 @@ async fn Client::read(
         operation=req.operation,
       )
     }
-    let seconds = self.record_cooldown(r)
+    let seconds = self.observe_cooldown(r, hide_delay?)
     if exhausted || (seconds is Some(n) && n > 30) {
       raise diagnostic(
         HttpError,
         status=r.status,
-        delay?=seconds,
+        delay?=self.public_cooldown_delay(seconds, hide_delay?),
         operation=req.operation,
       )
     }
