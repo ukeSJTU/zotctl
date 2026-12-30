@@ -1596,6 +1596,62 @@ moon test tests/tags_sdk.mbtx --target native --deny-warn
 moon test tests/tags.mbtx --target native --deny-warn
 ```
 
+## Delete tags from a library
+
+```sh
+zotctl tag delete 'to review' 'C++' --dry-run --json
+zotctl tag delete 'to review' --library group:7 --dry-run
+zotctl tag delete 'to review' --library group:7 --non-interactive
+zotctl tag delete --dry-run -- '-'
+```
+
+`tag delete NAME...` removes matching manual and automatic tag associations
+from the selected library, including trashed items, child items and annotations.
+It does not delete items or edit annotations directly. Zotero may clear tag
+colors and advance affected item versions. Unlike `tag remove`, it does not
+take item keys or a piped selection. Preview first: normal execution uses the
+usual write authorization and does not ask for an additional confirmation.
+
+`--dry-run` does not load credentials or ask for authorization. It reports the
+library and its version, original inputs (zero-based), and duplicates pointing
+to their first occurrence. Available type and `numItems` values are reported
+by the service; type 0 can include multiple types. Do not add the counts as
+if they counted distinct items. The preview does not enumerate every affected
+item or color. Anonymous personal libraries are preview-only. A signed-in
+personal deletion must first verify the account and then stays on its numeric
+library route. IDs beyond Zotero's safe integer range are refused rather than
+rounded. No write or authorization is attempted if **any** name is
+missing: `TAG_NOT_FOUND` identifies the first missing input by index, not name.
+
+Supply 1–50 names before deduplication. Matching is case-sensitive and exact;
+the command does not trim names or infer Unicode equivalences. Since Zotero
+normalizes names when resolving IDs, only spellings listed exactly in its
+complete catalogue can be submitted. Empty names, control characters, leading
+or trailing whitespace, `||`, and batches that would split differently on the
+server are rejected. Literal `+`, `%`, interior spaces and a single interior
+`|` can be used. Put `--` before names beginning with a hyphen.
+
+The command sends one conditional DELETE. A confirmed HTTP 204 means the
+request completed (`data: []`, `meta.request_completed: true`), not that any
+individual deletion can be attributed to it. Unknown results keep an array in
+original input order on stdout and a diagnostic on stderr. In text mode stderr
+also identifies the original library and instance, the version before submission,
+and the verification version when available. Read-only checks report whether a name is `present`, `not_listed`, or `not_verified` in the
+original library; none proves what the DELETE did. Do not retry blindly. Exit
+codes include 1 for not found, 2 for invalid input, 3 for missing permission,
+4 for a version or identity conflict, and 5 for an unknown result.
+
+The SDK exposes `library.tags().delete(names)` for the immutable preview. Call
+`preview.operation().submit(authorize=...)` to submit, and retain the operation
+if you need to inspect `operation.report()` after cancellation. The
+[standalone example](examples/tag_delete/main.mbt) previews, submits, and reads
+back using only a synthetic loopback fixture and a fake grant:
+
+```sh
+(cd examples/tag_delete && moon run . --target native --deny-warn)
+moon test tests/item_tags.mbtx --target native --deny-warn -f 'tag delete*'
+```
+
 ## Add or remove direct item tags
 
 ```sh

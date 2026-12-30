@@ -5,7 +5,8 @@ const LIST_TAGS = "tags.list"
 const GET_TAG = "tags.get"
 
 ///|
-/// A handle for reading tags and planning direct item tag changes in one library.
+/// A handle for reading tags, planning whole-library tag deletions and
+/// changing direct item tags in one library.
 ///
 /// ```mbt check
 /// test {
@@ -263,6 +264,16 @@ async fn Library::scan_tags(
   operation : String,
 ) -> (RecordScan, Array[Tag]) {
   let (server_id, reply) = self.read_tag_resource(path, operation)
+  self.decode_tag_catalog(server_id, reply, operation)
+}
+
+///|
+fn Library::decode_tag_catalog(
+  self : Library,
+  server_id : ServerId,
+  reply : Reply,
+  operation : String,
+) -> (RecordScan, Array[Tag]) raise ClientError {
   let version = LibraryVersion(collection_version(reply, operation))
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
   let rows = complete_tag_rows(reply, operation)

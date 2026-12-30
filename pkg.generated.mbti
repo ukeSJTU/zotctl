@@ -466,6 +466,7 @@ pub enum ExportValidationReason {
 pub struct Failure {
   operation : String
   item_key : ItemKey?
+  input_index : Int32?
   reason : Reason
   http_status : Int32?
   retry_after_seconds : @bigint.BigInt?
@@ -1001,8 +1002,64 @@ pub struct Tag {
   raw : @json.Json
 }
 
+pub enum TagDeleteCheck {
+  TagNotVerified
+  TagPresent(ReadOnlyArray[TagDeleteStatistic])
+  TagNotListed
+}
+
+pub struct TagDeleteEntry {
+  name : String
+  duplicate_of : Int32?
+  statistics : ReadOnlyArray[TagDeleteStatistic]
+}
+
+type TagDeleteOperation
+pub fn TagDeleteOperation::report(Self) -> TagDeleteReport?
+pub async fn TagDeleteOperation::submit(Self, authorize~ : async () -> Authorization) -> TagDeleteReport
+
+pub enum TagDeleteOutcome {
+  TagDeleteCompleted
+  TagDeleteRejected(Failure)
+  Unknown(Failure)
+}
+
+pub struct TagDeletePreview {
+  library : LibraryId
+  personal_user_id : Int64?
+  server_id : ServerId
+  library_version : LibraryVersion
+  entries : ReadOnlyArray[TagDeleteEntry]
+  // private fields
+}
+pub fn TagDeletePreview::operation(Self) -> TagDeleteOperation
+
+pub struct TagDeleteReport {
+  outcome : TagDeleteOutcome
+  library : LibraryId
+  personal_user_id : Int64?
+  server_id : ServerId
+  before_library_version : LibraryVersion
+  library_version : LibraryVersion?
+  checked_library_version : LibraryVersion?
+  unknown_entries : ReadOnlyArray[TagDeleteUnknownEntry]
+}
+
+pub struct TagDeleteStatistic {
+  tag_type : Int64
+  num_items : Int64
+}
+
+pub struct TagDeleteUnknownEntry {
+  index : Int32
+  before : TagDeleteEntry
+  independently_targeted : Bool
+  check : TagDeleteCheck
+}
+
 type Tags
 pub async fn Tags::add_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
+pub async fn Tags::delete(Self, Array[String]) -> TagDeletePreview
 pub async fn Tags::get(Self, String) -> Tag
 pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 pub async fn Tags::remove_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview

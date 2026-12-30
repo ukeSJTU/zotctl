@@ -542,6 +542,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       match action {
         "add" => run_tag_membership(options, true)
         "remove" => run_tag_membership(options, false)
+        "delete" => run_tag_delete(options)
         "list" => run_tag_list(options)
         _ => run_tag_get(options)
       }

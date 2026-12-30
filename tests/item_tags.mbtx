@@ -143,6 +143,7 @@ async fn with_tag_process(
   respond : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   exercise : async (String, String, Array[String]) -> Unit,
   writes~ : Bool = false,
+  tag_delete~ : Bool = false,
   server_id~ : String = "A:1",
 ) -> Unit {
   let home = @fs.tmpdir(prefix="zotctl-tag-home-")
@@ -157,7 +158,8 @@ async fn with_tag_process(
       tasks.spawn_bg(no_wait=true, () => {
         server.run_forever((req, conn) => {
           paths.push(req.path)
-          assert_true(req.meth is Get || (writes && req.meth is Post))
+          assert_true(req.meth is Get || (writes && req.meth is Post) ||
+            (tag_delete && req.meth is Delete))
           if req.meth is Get {
             assert_eq(conn.read_all(), b"")
             assert_eq(req.headers.get("Zotero-API-Key"), None)
@@ -182,6 +184,279 @@ async fn with_tag_process(
       exercise(executable, home, paths)
     })
   })
+}
+
+///|
+async test "tag delete dry-run projects service-reported counts and duplicates without credentials" {
+  with_tag_process(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      assert_eq(req.path, "/api/groups/7/tags")
+      tag_delete_cli_catalog(conn, [
+        { "tag": "-", "meta": { "type": 0, "numItems": 8 } },
+        { "tag": "-", "meta": { "type": 1, "numItems": 2 } },
+      ])
+    },
+    (exe, home, _) => {
+      let result = tag_process(exe, home, ["delete", "--dry-run", "--json", "--library", "group:7", "--", "-", "-"])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      let doc = @json.parse(result.stdout_text())
+      assert_true(doc is {
+        "data": [
+          { "index": 0, "name": "-", "duplicate_of": Null, "independently_targeted": true,
+            "service_reported_statistics": [{ "type": 0, "numItems": 8, .. }, { "type": 1, "numItems": 2, .. }], .. },
+          { "index": 1, "name": "-", "duplicate_of": 0, "independently_targeted": false, .. },
+        ],
+        "meta": { "schema_version": 1, "library": "group:7", "dry_run": true, .. },
+        ..
+      })
+      let text = tag_process(exe, home, ["delete", "--dry-run", "--library", "group:7", "--", "-"])
+      assert_eq(text.exit_code, 0, msg=text.stderr_text())
+      assert_true(text.stdout_text().contains("service-reported"))
+      assert_false(text.stdout_text().contains("manual-only"))
+    },
+  )
+}
+
+///|
+async test "tag delete uses personal numeric evidence and normal authorization then reads back independently" {
+  let deleted = Ref(false)
+  with_tag_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/users/0/items?includeTrashed=1&format=versions" | "/api/users/47/items?includeTrashed=1&format=versions") => {
+          conn.send_response(200, "Versions", extra_headers={
+            "Zotero-Server-ID": "A:1", "Last-Modified-Version": "10", "Total-Results": "1",
+          })
+          conn.text.write("{\"ABCD2345\":8}")
+        }
+        (Get, "/api/users/0/items/ABCD2345" | "/api/users/47/items/ABCD2345") => {
+          conn.send_response(200, "Witness", extra_headers={
+            "Zotero-Server-ID": "A:1", "Last-Modified-Version": "8",
+          })
+          conn.text.write("{\"key\":\"ABCD2345\",\"version\":8,\"library\":{\"type\":\"user\",\"id\":47},\"data\":{\"itemType\":\"book\",\"deleted\":true}}")
+        }
+        (Get, "/api/users/47/tags") if !deleted.val =>
+          tag_delete_cli_catalog(conn, [{ "tag": "C++", "meta": { "type": 1, "numItems": 1 } }])
+        (Post, "/api/local/authorize") => {
+          ignore(conn.read_all())
+          conn.send_response(200, "Grant", extra_headers={ "Zotero-Server-ID": "A:1" })
+          conn.text.write("{\"key\":\"SyntheticTagDeleteGrant\",\"remember\":false}")
+        }
+        (Delete, "/api/users/47/tags?tag=C%2B%2B") => {
+          assert_false(deleted.val)
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("SyntheticTagDeleteGrant"))
+          assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("10"))
+          assert_eq(conn.read_all(), b"")
+          deleted.val = true
+          conn.send_response(204, "Deleted", extra_headers={
+            "Zotero-Server-ID": "A:1", "Last-Modified-Version": "11",
+          })
+        }
+        (Get, "/api/users/0/tags") if deleted.val =>
+          tag_delete_cli_catalog(conn, [{ "tag": "Personal keep", "meta": { "type": 0, "numItems": 1 } }], version="11")
+        _ => fail("unexpected route: \{req.path}")
+      }
+    },
+    (exe, home, paths) => {
+      let preview = tag_process(exe, home, ["delete", "C++", "--json", "--dry-run"])
+      assert_eq(preview.exit_code, 0, msg=preview.stderr_text())
+      assert_true(@json.parse(preview.stdout_text()) is { "meta": { "personal_user_id": 47, .. }, .. })
+      assert_false(paths.contains("/api/local/authorize"))
+      let result = tag_process(exe, home, ["delete", "C++", "--json"], saved=false, terminal=true, expected_credential_read=true)
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_eq(result.stderr_text(), "")
+      assert_true(@json.parse(result.stdout_text()) is {
+        "data": [], "meta": { "request_completed": true, "library_version": 11, .. }, ..,
+      })
+      assert_false(result.stdout_text().contains("SyntheticTagDeleteGrant"))
+      let read = tag_process(exe, home, ["list", "--all", "--include-trashed", "--json"])
+      assert_eq(read.exit_code, 0, msg=read.stderr_text())
+      assert_true(@json.parse(read.stdout_text()) is { "data": [{ "tag": "Personal keep", .. }], .. })
+      assert_eq(paths.iter().filter(path => path == "/api/users/47/tags?tag=C%2B%2B").count(), 1)
+      assert_eq(paths.iter().filter(path => path == "/api/local/authorize").count(), 1)
+    },
+    writes=true,
+    tag_delete=true,
+  )
+}
+
+///|
+async test "tag delete reports the first missing zero-based index without authorization even on dry-run" {
+  with_tag_process(
+    (req, conn) => {
+      assert_eq(req.path, "/api/groups/7/tags")
+      tag_delete_cli_catalog(conn, [{ "tag": "Present", "meta": { "type": 0, "numItems": 1 } }])
+    },
+    (exe, home, paths) => {
+      for extra in [[], ["--dry-run"]] {
+        let result = tag_process(exe, home, ["delete", "Present", "Present", "SensitiveMissing", "Later", "--json", "--library", "group:7", ..extra])
+        assert_eq(result.exit_code, 1, msg=result.stderr_text())
+        assert_eq(result.stdout_text(), "")
+        assert_false(result.stderr_text().contains("SensitiveMissing"))
+        assert_true(@json.parse(result.stderr_text()) is {
+          "error": { "code": "TAG_NOT_FOUND", "details": { "input_index": 2, .. }, .. }, ..,
+        })
+      }
+      let before = paths.length()
+      let invalid = tag_process(exe, home, ["delete", "a|", "next", "--json", "--library", "group:7"])
+      assert_eq(invalid.exit_code, 2, msg=invalid.stderr_text())
+      assert_eq(paths.length(), before)
+      assert_eq(invalid.stdout_text(), "")
+      let auth = tag_process(exe, home, ["delete", "Present", "--non-interactive", "--json", "--library", "group:7"], saved=false, expected_credential_read=true)
+      assert_eq(auth.exit_code, 3, msg=auth.stderr_text())
+      assert_true(@json.parse(auth.stderr_text()) is { "error": { "code": "AUTH_REQUIRED", .. }, .. })
+      assert_false(paths.contains("/api/local/authorize"))
+    },
+  )
+}
+
+///|
+async test "tag delete distinguishes a definite conflict from unknown and keeps diagnostics safe" {
+  let receipt_status = Ref(412)
+  let sent = Ref(false)
+  with_tag_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/tags") => {
+          let rows : Array[Json] = if sent.val && receipt_status.val == 502 { [] }
+            else { [{ "tag": "Target", "meta": { "type": 0, "numItems": 1 } }] }
+          tag_delete_cli_catalog(conn, rows, version=if rows.is_empty() { "11" } else { "10" })
+        }
+        (Delete, "/api/groups/7/tags?tag=Target") => {
+          assert_false(sent.val)
+          sent.val = true
+          assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+          assert_eq(conn.read_all(), b"")
+          conn.send_response(receipt_status.val, "SecretReasonSentinel", extra_headers={
+            "Zotero-Server-ID": "A:1", "Location": "http://127.0.0.1/HiddenPathSentinel",
+          })
+          conn.text.write("RestoredOnlyA PrivateBodySentinel")
+        }
+        _ => fail("unexpected write or permission")
+      }
+    },
+    (exe, home, paths) => {
+      for status in [412, 502] {
+        receipt_status.val = status
+        sent.val = false
+        let result = tag_process(exe, home, ["delete", "Target", "Target", "--json", "--non-interactive", "--library", "group:7"], expected_credential_read=true)
+        let stdout = result.stdout_text()
+        let stderr = result.stderr_text()
+        assert_true(sent.val)
+        for private in ["SecretReasonSentinel", "HiddenPathSentinel", "RestoredOnlyA", "PrivateBodySentinel"] {
+          assert_false((stdout + stderr).contains(private))
+        }
+        if status == 412 {
+          assert_eq(result.exit_code, 4, msg=stderr)
+          assert_eq(stdout, "")
+          assert_true(@json.parse(stderr) is { "error": { "code": "VERSION_CONFLICT", .. }, .. })
+        } else {
+          assert_eq(result.exit_code, 5, msg=stderr)
+          assert_true(@json.parse(stderr) is { "error": { "code": "WRITE_UNKNOWN", .. }, .. })
+          assert_true(@json.parse(stdout) is {
+            "data": [
+              { "index": 0, "status": "unknown", "check": { "state": "not_listed", .. }, .. },
+              { "index": 1, "duplicate_of": 0, "independently_targeted": false, .. },
+            ],
+            "meta": { "before_library_version": 10, "checked_library_version": 11, .. }, ..,
+          })
+        }
+      }
+      assert_eq(paths.iter().filter(path => path == "/api/groups/7/tags?tag=Target").count(), 2)
+      assert_false(paths.contains("/api/local/authorize"))
+    },
+    tag_delete=true,
+  )
+}
+
+///|
+async test "tag delete text Unknown prints safe library and version evidence without changing stdout" {
+  let sent = Ref(false)
+  let recovery_version = Ref("11")
+  let credential = "8765432109"
+  with_tag_process(
+    (req, conn) => {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/tags") => {
+          let rows : Array[Json] = if sent.val { [] }
+            else { [{ "tag": "Target", "meta": { "type": 0, "numItems": 1 } }] }
+          tag_delete_cli_catalog(conn, rows, version=if sent.val { recovery_version.val } else { "10" })
+        }
+        (Post, "/api/local/authorize") => {
+          ignore(conn.read_all())
+          conn.send_response(200, "Grant", extra_headers={ "Zotero-Server-ID": "A:1" })
+          let grant : Json = { "key": credential, "remember": false }
+          conn.text.write(grant.stringify())
+        }
+        (Delete, "/api/groups/7/tags?tag=Target") => {
+          assert_false(sent.val)
+          sent.val = true
+          assert_eq(conn.read_all(), b"")
+          assert_eq(req.headers.get("Zotero-API-Key"), Some(credential))
+          conn.send_response(502, "PrivateReason", extra_headers={
+            "Zotero-Server-ID": "A:1", "Location": "/PrivatePath",
+          })
+          conn.text.write("PrivateBody " + credential)
+        }
+        _ => fail("unexpected request")
+      }
+    },
+    (exe, home, paths) => {
+      for collide in [false, true] {
+        recovery_version.val = if collide { credential } else { "11" }
+        sent.val = false
+        let result = tag_process(exe, home, ["delete", "Target", "--library", "group:7"], saved=false, terminal=true, expected_credential_read=true)
+        let stderr = result.stderr_text()
+        assert_eq(result.exit_code, 5, msg=stderr)
+        for private in [credential, "PrivateReason", "PrivateBody", "PrivatePath", "Target"] {
+          assert_false(stderr.contains(private))
+        }
+        assert_true(stderr.contains("\"library\":\"group:7\""), msg=stderr)
+        assert_true(stderr.contains("\"server_id\":\"A:1\""), msg=stderr)
+        assert_true(stderr.contains("\"before_library_version\":10"), msg=stderr)
+        let checked = if collide { "null" } else { "11" }
+        assert_true(stderr.contains("\"checked_library_version\":\{checked}"), msg=stderr)
+        let rows = @json.parse(result.stdout_text())
+        if collide {
+          assert_true(rows is [{ "status": "unknown", "check": { "state": "not_verified", .. }, .. }])
+        } else {
+          assert_true(rows is [{ "status": "unknown", "check": { "state": "not_listed", .. }, .. }])
+        }
+      }
+      assert_eq(paths.iter().filter(path => path == "/api/groups/7/tags?tag=Target").count(), 2)
+    },
+    writes=true,
+    tag_delete=true,
+  )
+}
+
+///|
+async test "tag delete help documents full-library scope and preview without contacting Zotero" {
+  with_tag_process(
+    (_, _) => fail("help must not read or write Zotero"),
+    (exe, home, paths) => {
+      let result = tag_process(exe, home, ["delete", "--help"])
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      let text = result.stdout_text()
+      assert_true(text.contains("whole library"))
+      assert_true(text.contains("--dry-run"))
+      assert_true(text.contains("--non-interactive"))
+      assert_false(text.contains("--stdin"))
+      assert_true(paths.is_empty())
+    },
+  )
+}
+
+///|
+async fn tag_delete_cli_catalog(conn : @http.ServerConnection, rows : Array[Json], version~ : String = "10") -> Unit {
+  conn.send_response(200, "Fixture", extra_headers={
+    "Zotero-Server-ID": "A:1",
+    "Last-Modified-Version": version,
+    "Total-Results": rows.length().to_string(),
+  })
+  conn.text.write(Json::array(rows).stringify())
 }
 
 ///|

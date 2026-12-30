@@ -9,6 +9,7 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   | FULLTEXT_ATTACHMENT
   | FULLTEXT_GET
   | GET_TAG
+  | TAG_DELETE
   | LIST_TAGS
   | LIST_ITEM_TAGS) ||
   is_reading_record_operation(self.operation) ||

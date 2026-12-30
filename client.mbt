@@ -205,10 +205,20 @@ pub enum Reason {
 }
 
 ///|
+/// A safe diagnostic. When present, `input_index` is the zero-based position
+/// in the caller's original input, not the position after deduplication.
+///
+/// ```mbt check
+/// test {
+///   let input_index = (failure : @zotctl.Failure) => failure.input_index
+///   ignore(input_index)
+/// }
+/// ```
 #derive(Debug)
 pub struct Failure {
   operation : String
   item_key : ItemKey?
+  input_index : Int32?
   reason : Reason
   http_status : Int32?
   retry_after_seconds : BigInt?
@@ -285,13 +295,7 @@ pub fn Client::new(
   timeout_ms~ : Int32 = 10000,
 ) -> Client raise ClientError {
   guard timeout_ms > 0 && local_service(base_url) is Some(service) else {
-    raise ClientError({
-      operation: "new",
-      item_key: None,
-      reason: InputError,
-      http_status: None,
-      retry_after_seconds: None,
-    })
+    raise diagnostic(InputError, operation="new")
   }
   let url = if base_url.has_suffix("/") { base_url } else { base_url + "/" }
   // Never resolve a local service name through external DNS.
@@ -322,10 +326,12 @@ fn diagnostic(
   delay? : BigInt,
   operation~ : String = "server_info",
   item_key? : ItemKey,
+  input_index? : Int32,
 ) -> ClientError {
   ClientError({
     operation,
     item_key,
+    input_index,
     reason,
     http_status: status,
     retry_after_seconds: delay,

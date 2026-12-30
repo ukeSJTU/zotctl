@@ -1,7 +1,7 @@
 ///|
 fn tag_command() -> @clap.Command {
   @clap.Command::new("tag")
-  .about("Read tags and change direct item tags in a local library")
+  .about("Read and delete library tags, or change direct item tags")
   .subcommand_required(true)
   .subcommand(
     collection_bounds(
@@ -80,6 +80,7 @@ fn tag_command() -> @clap.Command {
   )
   .subcommand(tag_membership_command(true))
   .subcommand(tag_membership_command(false))
+  .subcommand(tag_delete_command())
 }
 
 ///|
