@@ -32,6 +32,7 @@ pub struct ImportSnapshot {
   priv items : Items
   priv versions : Map[String, Int64]
   priv metadata : Map[String, ImportMetadataEvidence]
+  priv records : Map[String, Json]?
   priv collections : Map[String, (Int64, String, String?)]?
 }
 
@@ -50,18 +51,22 @@ priv struct ImportMetadataEvidence {
 /// Scan the entire library, including the trash, without authorization.
 /// Two independent versions tables must agree with the item pages. With
 /// `with_schema`, the reads are bound to the discovered schema version and
-/// bibliography metadata uses its runtime aliases.
+/// bibliography metadata uses its runtime aliases. `track_records` also
+/// witnesses retained item data when planning strict import updates.
 ///
 /// ```mbt check
 /// test {
 ///   let items = @zotctl.Client::new().personal_library().items()
-///   let scan : async () -> @zotctl.ImportSnapshot = () => items.scan_import()
+///   let scan : async () -> @zotctl.ImportSnapshot = () => {
+///     items.scan_import(with_schema=true, track_records=true)
+///   }
 ///   ignore(scan)
 /// }
 /// ```
 pub async fn Items::scan_import(
   self : Items,
   with_schema~ : Bool = false,
+  track_records~ : Bool = false,
 ) -> ImportSnapshot {
   if self.library.target_id() is Group(group) && group.0 > MAX_IMPORT_INTEGER {
     raise diagnostic(InputError, operation=SCAN_IMPORT)
@@ -71,7 +76,7 @@ pub async fn Items::scan_import(
   } else {
     None
   }
-  self.scan_import_rechecked(None, schema)
+  self.scan_import_rechecked(None, schema, track_records~)
 }
 
 ///|
@@ -79,11 +84,12 @@ async fn Items::scan_import_rechecked(
   self : Items,
   user : Int64?,
   schema : Schema?,
+  track_records~ : Bool = false,
 ) -> ImportSnapshot {
   let account = Ref(user)
-  self.scan_import_round(account, schema) catch {
+  self.scan_import_round(account, schema, track_records~) catch {
     ClientError(failure) if failure.reason is VersionConflict =>
-      self.scan_import_round(account, schema)
+      self.scan_import_round(account, schema, track_records~)
     e => raise e
   }
 }
@@ -93,6 +99,7 @@ async fn Items::scan_import_round(
   self : Items,
   account : Ref[Int64?],
   schema : Schema?,
+  track_records~ : Bool,
 ) -> ImportSnapshot {
   let operation = SCAN_IMPORT
   let library = self.library.target_id()
@@ -114,6 +121,7 @@ async fn Items::scan_import_round(
   let query = ItemQuery::new()
   let entries = []
   let metadata = Map([])
+  let records = if track_records { Some(Map([])) } else { None }
   let rules_by_type : Map[String, BibliographyRules] = Map([])
   let versions : Map[String, Int64] = Map([])
   let version = for start = 0, limit = 100, expected = None {
@@ -159,7 +167,17 @@ async fn Items::scan_import_round(
         raise invalid
       }
       versions[item.key.0] = item.version.0
-      guard item.raw is { "data": Object(fields), .. } else { raise invalid }
+      guard item.raw is { "data": Object(fields) as data, .. } else {
+        raise invalid
+      }
+      if records is Some(records) {
+        records[item.key.0] = @json.parse(
+          data.stringify(),
+          preserve_number_repr=true,
+        ) catch {
+          _ => raise invalid
+        }
+      }
       let recycled = match fields.get("deleted") {
         Some(True) => true
         Some(False) | None => false
@@ -235,6 +253,7 @@ async fn Items::scan_import_round(
     items: self,
     versions,
     metadata,
+    records,
     collections: None,
   }
 }

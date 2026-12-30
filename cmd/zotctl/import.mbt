@@ -23,8 +23,12 @@ fn parsing_import(args : Array[String]) -> Bool {
 ///|
 fn import_command() -> @clap.Command {
   local_options(
-    @clap.Command::new("import").about(
-      "Import DOI metadata or editable Zotero/CSL JSON. Choose --doi DOI, --file PATH, or --stdin. Skips exact existing items. --dry-run never reads credentials or writes.",
+    @clap.Command::new("import")
+    .about(
+      "Import DOI metadata or editable Zotero/CSL JSON. Choose --doi DOI, --file PATH, or --stdin. Skips exact existing items by default. --dry-run never reads credentials or writes.",
+    )
+    .long_about(
+      "Import DOI metadata or editable Zotero/CSL JSON. Choose --doi DOI, --file PATH, or --stdin. --on-existing add appends only explicit direct memberships to a unique active exact DOI match. --dry-run never reads credentials or writes. Zotero checks the library precondition at the start of a batch, not as a transaction; the account can change after the final read. Anonymous users/0 cannot prove account identity.",
     ),
   )
   .arg(@clap.Arg::new("file").long("file").value_name("PATH"))
@@ -34,7 +38,7 @@ fn import_command() -> @clap.Command {
   .arg(@clap.Arg::new("format").long("format").value_name("doi|csljson|zotero"))
   .arg(@clap.Arg::new("collection").long("collection").value_name("SELECTOR"))
   .arg(@clap.Arg::new("tag").long("tag").value_name("NAME").action(Append))
-  .arg(@clap.Arg::new("on-existing").long("on-existing").value_name("skip"))
+  .arg(@clap.Arg::new("on-existing").long("on-existing").value_name("skip|add"))
   .arg(@clap.Arg::new("dry-run").long("dry-run").action(SetTrue))
 }
 
@@ -62,9 +66,22 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
         json, "INVALID_INPUT", "Supported formats: doi, csljson, zotero", 2,
       )
   }
-  guard options.get_one("on-existing") is (None | Some("skip")) else {
+  let on_existing : @importer.ImportExistingPolicy = match
+    options.get_one("on-existing") {
+    None | Some("skip") => Skip
+    Some("add") => Add
+    _ =>
+      return report(
+        json, "INVALID_INPUT", "Expected --on-existing skip or add", 2,
+      )
+  }
+  let tags = options.get_many("tag").unwrap_or([])
+  if on_existing is Add &&
+    tags.is_empty() &&
+    options.get_one("collection") is None {
     return report(
-      json, "INVALID_INPUT", "Only --on-existing skip is supported", 2,
+      json, "INVALID_INPUT", "--on-existing add requires --collection or --tag",
+      2,
     )
   }
   if doi is Some(value) &&
@@ -107,7 +124,6 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
   let settings = request_item_settings(options)
   let client = request_client(settings)
   let (library, name) = item_library(settings, client)
-  let tags = options.get_many("tag").unwrap_or([])
   let resolver = if input.format() is DoiList {
     Some(
       @doi.Resolver::new(
@@ -123,7 +139,13 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
     collection?,
     tags=tags[:],
     resolver?,
+    on_existing~,
   ) catch {
+    @importer.MissingImportMembership =>
+      return report(
+        json, "INVALID_INPUT", "--on-existing add requires --collection or --tag",
+        2,
+      )
     @importer.InvalidImportTag =>
       return report(
         json, "INVALID_INPUT", "Import tags must be literal non-empty names without surrounding whitespace or control characters",
@@ -161,7 +183,7 @@ async fn run_import_command(options : @clap.ArgMatches) -> Unit {
     })
     incomplete = incomplete || problem
     dispatched = dispatched || row.write_result is Some(_)
-    if row.write_result is Some(Created(_, _)) {
+    if row.write_result is Some(Created(_, _) | Updated(_, _)) {
       written += 1
     }
     value
@@ -297,6 +319,7 @@ fn import_result_json(
         IncompleteMetadata => "incomplete_metadata"
         ExactMatches => "ambiguous_exact_doi"
         MetadataMatches => "possible_metadata_duplicate"
+        UnsafeExistingItem => "unsafe_existing_item"
       },
     )
   }
@@ -322,8 +345,15 @@ fn import_result_json(
       }),
     )
   }
-  if dry_run && entry.write is Some(after) {
+  if dry_run && entry.action is Create && entry.write is Some(after) {
     data["after"] = after
+  }
+  if entry.addition is Some(addition) {
+    data["original_version"] = import_number(addition.version.0)
+    data["added_collections"] = Json::array(
+      addition.collections.map(key => Json::string(key.0)),
+    )
+    data["added_tags"] = Json::array(addition.tags.map(Json::string))
   }
   if row.before_version is Some(version) {
     data["before_library_version"] = import_number(version.0)
@@ -331,10 +361,27 @@ fn import_result_json(
   if row.personal_user_id is Some(user) {
     data["user_id"] = import_number(user)
   }
+  match row.check {
+    Some(Current(version, matches, retained)) =>
+      data["check"] = {
+        "state": "current",
+        "version": import_number(version.0),
+        "memberships_match": matches,
+        "retained_fields_match": retained,
+      }
+    Some(Absent) => data["check"] = { "state": "absent" }
+    Some(CheckFailed(failure)) =>
+      data["check"] = { "state": "failed", "reason": failure_label(failure).0 }
+    _ => ()
+  }
   let (status, incomplete) = match row.write_result {
     Some(Created(_, version)) => {
       data["version"] = import_number(version.0)
       ("created", false)
+    }
+    Some(Updated(_, version)) => {
+      data["version"] = import_number(version.0)
+      ("updated", false)
     }
     Some(Failed(code)) => {
       data["http_status"] = Json::number(code.to_double())
@@ -342,6 +389,9 @@ fn import_result_json(
     }
     Some(Rejected(failure)) => {
       data["reason"] = Json::string(failure_label(failure).0)
+      if entry.action is AddToExisting && failure.http_status is Some(status) {
+        data["http_status"] = Json::number(status.to_double())
+      }
       ("failed", true)
     }
     Some(Unknown(evidence)) => {
@@ -349,6 +399,10 @@ fn import_result_json(
         data["server_id"] = Json::string(id.0)
       }
       data["reason"] = Json::string(failure_label(evidence.failure).0)
+      if entry.action is AddToExisting &&
+        evidence.failure.http_status is Some(status) {
+        data["http_status"] = Json::number(status.to_double())
+      }
       data["response_keys"] = Json::array(
         evidence.response_keys
         .iter()
@@ -374,6 +428,12 @@ fn import_result_json(
           } else {
             ("not_dispatched", true)
           }
+        AddToExisting =>
+          if dry_run {
+            ("add_to_existing", false)
+          } else {
+            ("not_dispatched", true)
+          }
         Existing => ("existing", false)
         Duplicate(first) => {
           data["duplicate_of"] = Json::number(first.to_double())
@@ -382,6 +442,9 @@ fn import_result_json(
         Review => ("review", true)
         Failed => ("failed", true)
       }
+  }
+  if !dry_run && entry.action is AddToExisting {
+    data["action"] = Json::string("add_to_existing")
   }
   data[if dry_run { "action" } else { "status" }] = Json::string(status)
   (Json::object(data), incomplete)

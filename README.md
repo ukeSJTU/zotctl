@@ -183,6 +183,7 @@ zotctl import --doi 10.1038/nature14539 --collection 'name:Reading' --dry-run --
 zotctl import --file dois.txt --format doi --library group:7 --tag '待读'
 zotctl import --stdin --format csljson --non-interactive < references.json
 zotctl import --file books.json --format zotero --library group:7 --on-existing skip
+zotctl import --file books.json --library group:7 --on-existing add --collection 'name:Reading' --tag '待读'
 ```
 
 Choose exactly one of `--doi DOI`, `--file PATH`, or `--stdin`. Input is UTF-8
@@ -225,9 +226,8 @@ links/resources, licenses, content domain and score can be omitted with an
 hints can also be omitted; distinct dates or substantive unmapped fields need
 review. The preview contains only the proposed mapped fields, not raw responses.
 
-A selected collection and manual tags
-are added only to new items; literal tags must not contain controls or
-require trimming. An existing tag keeps its type when its trimmed name matches.
+A selected collection and manual tags are added to new items. Literal tags
+must not contain controls or require trimming. An existing tag keeps its type when its trimmed name matches.
 If Unicode normalization could make an appended tag replace an automatic tag,
 the row needs review instead of being written. Input collection keys must exist
 in the selected library.
@@ -235,39 +235,57 @@ in the selected library.
 The preview reports one decision per input row, including the target, the
 proposed data for creates, and zero-based duplicate and candidate positions.
 Zotctl checks the whole selected library, including other collections and
-its trash, not just the destination collection. One active exact DOI match
-is skipped without modification. Recycled or multiple exact matches and
-possible metadata matches are for review: nothing is restored or overwritten.
+its trash, not just the destination collection. By default (`--on-existing skip`),
+one active exact DOI match is skipped without modification. To append direct
+memberships to that original item, use `--on-existing add` with at least one
+explicit `--collection` or `--tag`. This ignores source metadata and source
+memberships for the update: it edits neither the title nor any other
+bibliographic field. Existing direct collection memberships, tag names and
+manual or automatic types are retained. An automatic tag of the exact same
+name remains automatic. Names or existing data that Zotctl cannot safely
+replay (including unproven NFC stability) are marked for review. A plan with
+no membership difference reports `existing` and requests no authorization.
+A preview with changes reports `add_to_existing` and shows the original key,
+object version, and only the actual additions. Recycled or multiple exact
+matches and possible metadata matches are for review: nothing is restored or
+overwritten.
 Repeated DOIs in one input refer to the first eligible row, including when
 that first row needs review or fails. A resolved DOI is written in its normalized
 input spelling only if storage is stable under Zotero normalization. In particular,
 non-ASCII stored DOI text needs review before creation; exact stored matches still
 skip. ASCII percent-encoded DOI URLs in JSON are kept as written. Preview may
 perform read-only library and DOI requests but never loads credentials, prompts,
-or writes. Plans without creates do not load credentials, and `--stdin` never
+or writes. Plans with no writes do not load credentials, and `--stdin` never
 opens an authorization prompt.
 
-Each write batch contains at most 50 creates and uses the checked library
-version as a precondition. Zotctl rechecks the captured target after DOI
-resolution and again before authorizing and before dispatching. A new invocation
-builds a fresh plan. Zotero checks the condition
-at the start of a batch, not atomically with every save, so another writer
-can still race within the batch. A new empty personal library may expose no
+Each write batch contains at most 50 items of one kind (create or append),
+in input order. An append sends only the original key and positive object
+version plus the complete changed relationship arrays, without a create token.
+Both kinds use the checked library version as a precondition. Zotctl rechecks
+the captured target after DOI resolution and before authorizing and dispatching;
+it also verifies original item details before a strict update. A new invocation
+builds a fresh plan. Zotero checks the library precondition only at the start of
+the batch. Saves are not a transaction, and another writer or an account change
+after the final read can still race with submission. A new empty personal library may expose no
 account ID; the importer cannot prove the account remained the same if neither
 observation exposes an ID. A first write can only be bound to the instance and
-the local personal route in that case. After observing a positive ID, the importer uses that numeric
-account route. A response loss leaves `unknown` evidence for inspection.
-Without an observed personal account or a trusted receipt identifying it, Zotctl
-leaves the result unchecked. Read-back candidates are not proof that this write
-created them. Do not
-blindly replay. Later batches can be left `not_dispatched` while earlier
-confirmed results remain in the report.
+the local personal route in that case. After observing a positive ID, the importer
+uses that numeric account route. A nonempty anonymous library stays on `/users/0`:
+observable account or library changes stop the operation, but anonymous access
+cannot prove which account is active. A lost or contradictory reply leaves an
+`unknown` result; an append may independently report the current state of the
+original key, without attributing that state to the request. Without an observed
+personal account or a trusted receipt identifying it, creation is left unchecked.
+Do not blindly replay. With `add`, any dispatched result not independently
+confirmed stops later batches; confirmed earlier results remain and later rows
+are marked `not_dispatched`. A continuation also stops if the complete library
+cannot be explained by the confirmed writes.
 
 Reports are written to stdout; `--json` emits `data` in input order plus
 `meta.format`, `meta.dry_run`, and the number actually written. DOI results include
 the observed service and a classified reason and HTTP status when available.
-Preview creates do not count
-as writes. Complete imports and successful skips exit 0; an incomplete
+Preview rows do not count as writes; confirmed appends report `updated`.
+Complete imports and successful skips exit 0; an incomplete
 report (including failed, review, or unknown rows) exits 5. Missing
 permission without a dispatch exits 3; initial usage, service, and target
 errors use the normal CLI error codes.
@@ -280,7 +298,8 @@ For the independent SDK, see the [offline example](examples/import/main.mbt):
 
 It runs a synthetic loopback service, parses CSL with `ImportInput::parse`,
 plans with `plan_import`, submits via a per-batch authorization callback, and
-reads the result back independently. Use `map_csl` for offline conversion of
+reads the result back independently. It then uses `on_existing=Add` to append a
+tag to the same key, and reruns the plan without another authorization. Use `map_csl` for offline conversion of
 one CSL row before target schema and matching checks. The plan retains original
 input (`source_rows`) and separately exposes successful lookups (`resolved_csl`)
 for SDK review. Keep the single-use `ImportOperation` to inspect its `report()`

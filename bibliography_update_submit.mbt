@@ -75,7 +75,9 @@ struct ItemUpdateOperation {
   outcomes : Array[ItemUpdateOutcome]
   checks : Array[ItemUpdateCheck]
   unchanged_receipts : Set[Int32]
-  tag_receipts : Map[String, (Item, Item)]
+  relationship_receipts : Map[String, (Item, Item)]
+  mut import_receipt_version : Int64?
+  mut import_cooldown_client : Client?
   mut redactions : ItemUpdateRedactions?
   mut started : Bool
   mut dispatched : Bool
@@ -110,7 +112,9 @@ pub fn ItemUpdatePreview::operation(
     outcomes,
     checks: self.rows.map(_ => NotChecked),
     unchanged_receipts: Set([]),
-    tag_receipts: Map([]),
+    relationship_receipts: Map([]),
+    import_receipt_version: None,
+    import_cooldown_client: None,
     redactions: None,
     started: false,
     dispatched: false,
@@ -174,7 +178,7 @@ pub async fn ItemUpdateOperation::submit(
   grant? : Authorization,
   authorize? : async () -> Authorization,
 ) -> ItemUpdateReport {
-  guard !self.started else {
+  guard !self.started && !(self.plan.kind is ImportMembership(_)) else {
     raise diagnostic(InputError, operation=ITEM_UPDATE)
   }
   self.started = true
@@ -446,6 +450,7 @@ async fn ItemUpdateOperation::revalidate_bibliography_rows(
       None
     }
     DirectTags(_) => None
+    ImportMembership(_) => abort("use import update preflight")
   }
   let send = []
   let blocked : Array[(Int32, ItemUpdateOutcome)] = []
@@ -558,17 +563,14 @@ async fn ItemUpdateOperation::send_bibliography_batch(
   bytes : Bytes,
   pending : Array[(Int32, ItemUpdateRow)],
   grant : Authorization,
+  transport_client? : Client,
 ) -> Result[Unit, Failure]? {
-  let client = self.plan.items.library.client
+  let client = transport_client.unwrap_or(self.plan.items.library.client)
+  let operation = request.operation
   let mut dispatched = false
   let mut status = None
   fn unknown(reason : Reason, delay : BigInt?) -> Failure {
-    let ClientError(failure) = diagnostic(
-      reason,
-      operation=ITEM_UPDATE,
-      status?,
-      delay?,
-    )
+    let ClientError(failure) = diagnostic(reason, operation~, status?, delay?)
     for (position, _) in pending {
       self.outcomes[position] = Unknown(failure)
     }
@@ -583,9 +585,7 @@ async fn ItemUpdateOperation::send_bibliography_batch(
     if @async.is_being_cancelled() {
       @async.pause()
     }
-    guard !grant.used.val else {
-      raise diagnostic(AuthRequired, operation=ITEM_UPDATE)
-    }
+    guard !grant.used.val else { raise diagnostic(AuthRequired, operation~) }
     if !grant.remember {
       grant.used.val = true
     }
@@ -603,17 +603,14 @@ async fn ItemUpdateOperation::send_bibliography_batch(
       ignore(unknown(Connection, None))
       let parsed = { ..reply, body: (wire.read)(), }
       ignore(unknown(InvalidResponse, None))
-      if self.decode_bibliography_batch(parsed, pending) is Err(reason) {
-        let ClientError(f) = diagnostic(reason, operation=ITEM_UPDATE, status?)
+      if self.decode_bibliography_batch(parsed, pending, operation~)
+        is Err(reason) {
+        let ClientError(f) = diagnostic(reason, operation~, status?)
         return Some(Err(f))
       }
     } else if self.plan.update_request_refusal(reply) is Some(reason) {
       self.has_batch_results = previous_batch_results
-      let ClientError(failure) = diagnostic(
-        reason,
-        operation=ITEM_UPDATE,
-        status?,
-      )
+      let ClientError(failure) = diagnostic(reason, operation~, status?)
       for (position, _) in pending {
         self.outcomes[position] = Rejected(failure)
       }
@@ -639,7 +636,7 @@ async fn ItemUpdateOperation::send_bibliography_batch(
         raise e
       }
       if !dispatched {
-        raise diagnostic(transport_reason(e), operation=ITEM_UPDATE, status?)
+        raise diagnostic(transport_reason(e), operation~, status?)
       }
       Some(Err(unknown(transport_reason(e), None)))
     }
@@ -682,6 +679,7 @@ fn ItemUpdateOperation::decode_bibliography_batch(
   self : ItemUpdateOperation,
   reply : Reply,
   pending : Array[(Int32, ItemUpdateRow)],
+  operation~ : String,
 ) -> Result[Unit, Reason] {
   let doc = parse_creation_report(reply.body) catch {
     _ => return Err(InvalidResponse)
@@ -689,7 +687,7 @@ fn ItemUpdateOperation::decode_bibliography_batch(
   guard creation_report_maps(doc, reply) is Some(maps) else {
     return Err(InvalidResponse)
   }
-  let library_version = collection_version(reply, ITEM_UPDATE) catch {
+  let library_version = collection_version(reply, operation) catch {
     _ => return Err(InvalidResponse)
   }
   guard library_version > 0L &&
@@ -703,7 +701,16 @@ fn ItemUpdateOperation::decode_bibliography_batch(
     }
     self.highest_library_version = library_version
   }
-  let library_conflicts = if self.plan.kind is DirectTags(_) {
+  let minimum = match self.plan.kind {
+    ImportMembership(snapshot) => snapshot.version.0
+    _ => 0L
+  }
+  guard library_version >= minimum else { return Err(InvalidResponse) }
+  if self.plan.kind is ImportMembership(_) {
+    self.import_receipt_version = Some(library_version)
+  }
+  let library_conflicts = if self.plan.kind
+    is (DirectTags(_) | ImportMembership(_)) {
     tag_receipt_library_conflicts(maps.successful, pending)
   } else {
     Set([])
@@ -715,7 +722,11 @@ fn ItemUpdateOperation::decode_bibliography_batch(
     if library_conflicts.contains(row.item.key.0) {
       let ClientError(f) = diagnostic(
         LibraryMismatch,
-        operation=TAG_MEMBERSHIP,
+        operation=if self.plan.kind is DirectTags(_) {
+          TAG_MEMBERSHIP
+        } else {
+          operation
+        },
         status=reply.status,
         item_key=row.item.key,
       )
@@ -753,7 +764,7 @@ fn ItemUpdateOperation::decode_bibliography_batch(
       let ClientError(failure) = diagnostic(
         reason,
         status~,
-        operation=ITEM_UPDATE,
+        operation~,
         item_key=row.item.key,
       )
       self.outcomes[position] = match status {
@@ -774,13 +785,18 @@ fn ItemUpdateOperation::decode_bibliography_batch(
     guard now.key.0 == row.item.key.0 &&
       now.record_library_id() == row.item.record_library_id() &&
       now.version.0 > row.item.version.0 &&
+      now.version.0 > minimum &&
       now.version.0 <= library_version &&
       self.plan.kind.matches_intent(row, now) &&
-      row.retained_matches(now, direct_tags=self.plan.kind is DirectTags(_)) else {
+      (if self.plan.kind is ImportMembership(_) {
+        row.retained_import_fields(now)
+      } else {
+        row.retained_matches(now, direct_tags=self.plan.kind is DirectTags(_))
+      }) else {
       continue
     }
-    if self.plan.kind is DirectTags(_) {
-      self.tag_receipts[row.item.key.0] = (row.item, now)
+    if self.plan.kind is (DirectTags(_) | ImportMembership(_)) {
+      self.relationship_receipts[row.item.key.0] = (row.item, now)
     }
     self.outcomes[position] = Updated(now.version)
   }

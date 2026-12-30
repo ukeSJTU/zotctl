@@ -42,11 +42,12 @@ priv enum ItemUpdateKind {
   BibliographyFields(ItemPatch)
   DirectMembership(MembershipBinding)
   DirectTags(TagMembershipBinding)
+  ImportMembership(ImportSnapshot)
 }
 
 ///|
 fn ItemUpdateKind::is_direct_relationship(self : ItemUpdateKind) -> Bool {
-  self is (DirectMembership(_) | DirectTags(_))
+  self is (DirectMembership(_) | DirectTags(_) | ImportMembership(_))
 }
 
 ///|
@@ -167,12 +168,21 @@ async fn ItemUpdatePreview::read_update_target(
   self : ItemUpdatePreview,
   key : ItemKey,
 ) -> Item {
-  let direct_tags = self.kind is DirectTags(_)
+  let (operation, catalog_version) = match self.kind {
+    DirectTags(_) => (TAG_MEMBERSHIP, None)
+    ImportMembership(snapshot) =>
+      (
+        IMPORT_UPDATE,
+        snapshot.schema.map(schema => schema.zotero_schema_version),
+      )
+    _ => (ITEM_UPDATE, None)
+  }
   self.items.read_bibliography_target(
     key,
     actual_library?=self.actual_library,
-    operation=if direct_tags { TAG_MEMBERSHIP } else { ITEM_UPDATE },
-    strict_instance=direct_tags,
+    operation~,
+    strict_instance=operation != ITEM_UPDATE,
+    catalog_version?,
   )
 }
 
@@ -183,6 +193,7 @@ async fn Items::read_bibliography_target(
   actual_library? : Int64,
   operation~ : String = ITEM_UPDATE,
   strict_instance~ : Bool = false,
+  catalog_version? : Int32,
 ) -> Item {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
@@ -196,6 +207,7 @@ async fn Items::read_bibliography_target(
       require_instance_on_success: true,
     },
     strict_instance~,
+    catalog_version?,
   )
   let status = reply.status
   let invalid = diagnostic(InvalidResponse, operation~, status~)

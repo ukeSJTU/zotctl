@@ -27,6 +27,7 @@ async fn with_import_writes(
   history_cooldown~ : Bool = false,
   authorization_cooldown~ : Bool = false,
   throttle_discovery~ : () -> Bool = () => false,
+  reject_first_create~ : Bool = false,
 ) -> Unit {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
   let rows : Array[Json] = []
@@ -38,6 +39,7 @@ async fn with_import_writes(
     authorizations: 0,
   }
   let mut version = 0
+  let mut source_position = 0
   let mut drifted = false
   let issued : Set[String] = Set([])
   @async.with_task_group(group => {
@@ -147,7 +149,18 @@ async fn with_import_writes(
           }
           let successful = Map([])
           let keys = Map([])
+          let failed : Map[String, Json] = Map([])
           for pos, item in items {
+            let index = source_position
+            source_position += 1
+            if reject_first_create && index == 0 {
+              failed[pos.to_string()] = {
+                "key": "",
+                "code": 422,
+                "message": "Synthetic invalid item",
+              }
+              continue
+            }
             let data = if attach_doi && version == 0 {
               guard item is Object(fields) else {
                 fail("expected bibliography")
@@ -158,7 +171,9 @@ async fn with_import_writes(
               Json::object(saved)
             } else {
               assert_true(
-                item is { "DOI": String(doi), .. } && doi == "10.42/\{version}",
+                item is { "DOI": String(doi), .. } &&
+                doi ==
+                "10.42/\{if reject_first_create { index } else { version }}",
               )
               item
             }
@@ -191,7 +206,7 @@ async fn with_import_writes(
           doc = {
             "successful": Json::object(successful),
             "success": Json::object(keys),
-            "failed": {},
+            "failed": Json::object(failed),
             "unchanged": {},
           }
         } else if path.has_prefix("/api/groups/7/items?") ||
@@ -255,6 +270,73 @@ fn import_source(
   })
   let input = "[" + parts.join(",") + "]"
   @import.ImportInput::parse_zotero(@utf8.encode(input))
+}
+
+///|
+async test "ImportOperation Add stops after one unconfirmed create in a 50-row batch" {
+  with_import_writes(
+    (client, writes) => {
+      let plan = @import.plan_import(
+        client.group_library(@sdk.GroupId::parse("7")),
+        import_source(51),
+        on_existing=Add,
+        tags=["Reading"],
+      )
+      let report = plan
+        .operation()
+        .submit(() => Some(client.authorize("Synthetic import")))
+      assert_eq(writes.sizes, [50])
+      assert_eq(writes.authorizations, 1)
+      assert_true(report.entries[0].write_result is Some(Failed(422)))
+      assert_true(report.entries[49].write_result is Some(Created(_, _)))
+      assert_true(report.entries[50].write_result is None)
+    },
+    reject_first_create=true,
+  )
+}
+
+///|
+async test "ImportOperation default and explicit Skip continue after a per-item 422" {
+  for explicit in [false, true] {
+    with_import_writes(
+      (client, writes) => {
+        let library = client.group_library(@sdk.GroupId::parse("7"))
+        let plan = if explicit {
+          @import.plan_import(library, import_source(51), on_existing=Skip)
+        } else {
+          @import.plan_import(library, import_source(51))
+        }
+        let report = plan
+          .operation()
+          .submit(() => Some(client.authorize("Synthetic import")))
+        assert_eq(writes.sizes, [50, 1])
+        assert_eq(writes.conditions, ["0", "49"])
+        assert_true(report.entries[0].write_result is Some(Failed(422)))
+        assert_true(report.entries[50].write_result is Some(Created(_, _)))
+      },
+      reject_first_create=true,
+    )
+  }
+}
+
+///|
+async test "ImportOperation Add continues past unchanged created tags outside the update replay subset" {
+  with_import_writes((client, writes) => {
+    let library = client.group_library(@sdk.GroupId::parse("7"))
+    let report = @import.plan_import(
+        library,
+        import_source(51),
+        on_existing=Add,
+        tags=["é"],
+      )
+      .operation()
+      .submit(() => Some(client.authorize("Synthetic import")))
+    assert_eq(writes.sizes, [50, 1])
+    assert_true(
+      report.failure is None &&
+      report.entries.iter().all(row => row.write_result is Some(Created(_, _))),
+    )
+  })
 }
 
 ///|

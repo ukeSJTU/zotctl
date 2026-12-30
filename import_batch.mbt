@@ -45,6 +45,7 @@ pub fn ImportSnapshot::create_batch(
     ..operation,
     import_snapshot: Some(self),
     import_indices: indices.map(view => view.to_owned()),
+    import_created_items: self.records.map(_ => Map([])),
   }
 }
 
@@ -227,7 +228,9 @@ pub async fn CreateBatchOperation::import_checkpoint(
     .all(entry => {
       let (key, metadata) = entry
       fresh.metadata.get(key) == Some(metadata)
-    }) else {
+    }) &&
+    before.same_import_records(fresh) &&
+    self.same_import_created_items(fresh) else {
     raise diagnostic(VersionConflict, operation~)
   }
   let fresh = fresh.check_import_collections(items, before)
@@ -236,20 +239,40 @@ pub async fn CreateBatchOperation::import_checkpoint(
 }
 
 ///|
+fn CreateBatchOperation::same_import_created_items(
+  self : CreateBatchOperation,
+  fresh : ImportSnapshot,
+) -> Bool {
+  guard self.import_created_items is Some(saved) else { return true }
+  let mut verified = 0
+  for entry in fresh.entries {
+    if saved.get(entry.item.key.0) is Some(expected) {
+      guard same_import_saved_item(expected, entry.item) else { return false }
+      verified += 1
+    }
+  }
+  verified == saved.length()
+}
+
+///|
 async fn ImportSnapshot::read_import_again(
   self : ImportSnapshot,
   items : Items,
   schema : Schema?,
   user : Int64?,
+  operation~ : String = CREATE_BATCH,
 ) -> ImportSnapshot {
-  let operation = CREATE_BATCH
   guard schema is Some(schema) &&
     self.schema is Some(previous) &&
     schema.zotero_schema_version == previous.zotero_schema_version &&
     schema.text == previous.text else {
     raise diagnostic(VersionConflict, operation~)
   }
-  let fresh = items.scan_import_rechecked(user, Some(schema))
+  let fresh = items.scan_import_rechecked(
+    user,
+    Some(schema),
+    track_records=self.records is Some(_),
+  )
   guard self.server_id.0 == fresh.server_id.0 else {
     raise diagnostic(InstanceChanged, operation~)
   }
@@ -264,13 +287,31 @@ async fn ImportSnapshot::check_import_snapshot(
   self : ImportSnapshot,
   items : Items,
   schema : Schema?,
+  operation~ : String = CREATE_BATCH,
 ) -> Unit {
-  let operation = CREATE_BATCH
-  let fresh = self.read_import_again(items, schema, self.user_id)
+  let fresh = self.read_import_again(items, schema, self.user_id, operation~)
   guard fresh.version.0 == self.version.0 &&
     import_versions_equal(self.versions, fresh.versions) &&
-    self.metadata == fresh.metadata else {
+    self.metadata == fresh.metadata &&
+    self.same_import_records(fresh) else {
     raise diagnostic(VersionConflict, operation~)
   }
   ignore(fresh.check_import_collections(items, self))
+}
+
+///|
+fn ImportSnapshot::same_import_records(
+  self : ImportSnapshot,
+  fresh : ImportSnapshot,
+  except~ : (String) -> Bool = _ => false,
+) -> Bool {
+  guard self.records is Some(before) else { return true }
+  guard fresh.records is Some(after) else { return false }
+  before
+  .iter()
+  .all(pair => {
+    let (key, data) = pair
+    except(key) ||
+    (after.get(key) is Some(current) && same_update_json(data, current))
+  })
 }

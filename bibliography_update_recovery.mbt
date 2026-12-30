@@ -28,7 +28,7 @@ async fn ItemUpdateOperation::check_bibliography_batch(
     if self.outcomes[position] is Unknown({ reason: InstanceChanged, .. } as f) {
       raise ClientError(f)
     }
-    if plan.kind is DirectTags(_) &&
+    if plan.kind is (DirectTags(_) | ImportMembership(_)) &&
       self.outcomes[position] is Unknown({ reason: LibraryMismatch, .. } as f) {
       raise ClientError(f)
     }
@@ -53,7 +53,11 @@ async fn ItemUpdateOperation::check_bibliography_batch(
       Current(
         current.version,
         plan.kind.matches_intent(row, current),
-        row.retained_matches(current, direct_tags=plan.kind is DirectTags(_)),
+        if plan.kind is ImportMembership(_) {
+          row.retained_import_fields(current)
+        } else {
+          row.retained_matches(current, direct_tags=plan.kind is DirectTags(_))
+        },
       )
     } catch {
       ClientError(f) if f.reason is NotFound => Absent
@@ -83,7 +87,8 @@ fn ItemUpdateOperation::apply_item_update_check(
   check : ItemUpdateCheck,
 ) -> Unit {
   self.checks[position] = check
-  if check is Current(version, true, true) &&
+  if !(self.plan.kind is ImportMembership(_)) &&
+    check is Current(version, true, true) &&
     version.0 >= row.item.version.0 &&
     self.unchanged_receipts.contains(position) {
     self.outcomes[position] = Unchanged

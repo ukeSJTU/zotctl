@@ -248,35 +248,11 @@ async fn Items::validate_tag_replay(
   }
   if item.data is Bibliography(_) {
     let schema = self.library.client.schema_at(info)
-    let rules = validate_membership_bibliography(item, schema) catch {
-      ClientError(f) if f.reason is InputError =>
-        raise reject("unsafe_bibliography")
-      e => raise e
-    }
-    // Zotero also normalizes retained fields and creator names when replaying
-    // a merged item. Reject strings outside the proven NFC-stable subset.
-    guard fields
-      .iter()
-      .all(pair => {
-        match pair {
-          (name, String(value)) if rules.fields.contains(name) =>
-            attachment_field_nfc_stable(value)
-          ("creators", Array(creators)) =>
-            creators
-            .iter()
-            .all(creator => {
-              creator is Object(values) &&
-              values
-              .values()
-              .all(value => {
-                value is String(text) && attachment_field_nfc_stable(text)
-              })
-            })
-          _ => true
-        }
-      }) else {
-      raise reject("unsafe_bibliography")
-    }
+    validate_tag_bibliography_replay(
+      item,
+      schema,
+      reject("unsafe_bibliography"),
+    )
     return
   }
   let problem = if item.item_type == "note" {
@@ -291,6 +267,42 @@ async fn Items::validate_tag_replay(
     ignore(bibliography_collections(collections)) catch {
       _ => raise reject("invalid_collections")
     }
+  }
+}
+
+///|
+fn validate_tag_bibliography_replay(
+  item : Item,
+  schema : Schema,
+  invalid : ClientError,
+) -> Unit raise ClientError {
+  let rules = validate_membership_bibliography(item, schema) catch {
+    ClientError(f) if f.reason is InputError => raise invalid
+    e => raise e
+  }
+  guard item.raw is { "data": Object(fields), .. } else { raise invalid }
+  // Merging an item also replays and NFC-normalizes unchanged fields.
+  guard fields
+    .iter()
+    .all(pair => {
+      match pair {
+        (name, String(value)) if rules.fields.contains(name) =>
+          attachment_field_nfc_stable(value)
+        ("creators", Array(creators)) =>
+          creators
+          .iter()
+          .all(creator => {
+            creator is Object(values) &&
+            values
+            .values()
+            .all(value => {
+              value is String(text) && attachment_field_nfc_stable(text)
+            })
+          })
+        _ => true
+      }
+    }) else {
+    raise invalid
   }
 }
 
@@ -353,7 +365,7 @@ async fn ItemUpdateOperation::confirm_tag_parent(
     before.key,
     self.plan.actual_library,
   )
-  let expected = match self.tag_receipts.get(before.key.0) {
+  let expected = match self.relationship_receipts.get(before.key.0) {
     Some((original, saved)) if same_tag_parent_snapshot(before, original) =>
       saved
     _ => before

@@ -33,6 +33,40 @@ async fn main {
             ignore(conn.read_all())
             { "key": "SyntheticImportGrant", "remember": false }
           }
+          (Post, "/api/groups/7/items") if saved.val is Some(_) => {
+            assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("1"))
+            assert_eq(
+              req.headers.get("Zotero-API-Key"),
+              Some("SyntheticImportGrant"),
+            )
+            assert_true(req.headers.get("Zotero-Write-Token") is None)
+            let patch = @json.parse(conn.text.read_all())
+            assert_eq(patch, [
+              {
+                "key": "DEMY2345",
+                "version": 1,
+                "tags": [{ "tag": "Read later" }],
+              },
+            ])
+            guard saved.val is Some(Object(old)) &&
+              old.get("data") is Some(Object(before)) else {
+              fail("missing bibliography")
+            }
+            let data = before.copy()
+            data["tags"] = [{ "tag": "Read later" }]
+            let record = old.copy()
+            record["version"] = Json::number(2)
+            record["data"] = Json::object(data)
+            let record = Json::object(record)
+            saved.val = Some(record)
+            headers["Last-Modified-Version"] = "2"
+            {
+              "successful": { "0": record },
+              "success": { "0": "DEMY2345" },
+              "failed": {},
+              "unchanged": {},
+            }
+          }
           (Post, "/api/groups/7/items") => {
             assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("0"))
             assert_eq(
@@ -56,6 +90,9 @@ async fn main {
                 ..
               },
             )
+            guard data is Object(fields) else { fail("expected bibliography") }
+            fields["tags"] = Json::array([])
+            fields["collections"] = Json::array([])
             let record : Json = {
               "key": "DEMY2345",
               "version": 1,
@@ -73,17 +110,27 @@ async fn main {
           }
           (Get, "/api/groups/7/items/DEMY2345") => {
             assert_true(req.headers.get("Zotero-API-Key") is None)
-            headers["Last-Modified-Version"] = "1"
-            saved.val.unwrap()
+            let record = saved.val.unwrap()
+            guard record is { "version": version, .. } else {
+              fail("missing version")
+            }
+            headers["Last-Modified-Version"] = version.stringify()
+            record
           }
           (Get, path) if path.has_prefix("/api/groups/7/items?") => {
-            let present = saved.val is Some(_)
-            let version = if present { "1" } else { "0" }
-            headers["Last-Modified-Version"] = version
-            headers["Total-Results"] = version
+            let version = match saved.val {
+              Some({ "version": latest, .. }) => latest
+              _ => Json::number(0)
+            }
+            headers["Last-Modified-Version"] = version.stringify()
+            headers["Total-Results"] = if saved.val is Some(_) {
+              "1"
+            } else {
+              "0"
+            }
             if path.has_suffix("&format=versions") {
-              if present {
-                { "DEMY2345": 1 }
+              if saved.val is Some(_) {
+                { "DEMY2345": version }
               } else {
                 Json::empty_object()
               }
@@ -121,12 +168,47 @@ async fn main {
     let item = library.items().get(key)
     assert_eq(item.version.0, version.0)
     assert_true(item.data is Bibliography({ doi: Some("10.42/example"), .. }))
-    let rerun = @importer.plan_import(library, input)
+    let append = @importer.plan_import(library, input, on_existing=Add, tags=[
+      "Read later",
+    ])
+    assert_true(
+      append.entries()
+      is [
+        {
+          action: AddToExisting,
+          addition: Some({ tags: ["Read later"], .. }),
+          ..
+        },
+      ],
+    )
+    let updated = append
+      .operation()
+      .submit(() => Some(client.authorize_import("Offline importer example")))
+    assert_true(
+      updated.entries
+      is [{ write_result: Some(Updated(Some(original), _)), .. }] &&
+      original.0 == key.0,
+    )
+    let item = library.items().get(key)
+    assert_true(
+      item.raw
+      is {
+        "data": {
+          "title": "Example",
+          "tags": [{ "tag": "Read later", .. }],
+          ..
+        },
+        ..
+      },
+    )
+    let rerun = @importer.plan_import(library, input, on_existing=Add, tags=[
+        "Read later",
+      ])
       .operation()
       .submit(() => fail("existing DOI must not authorize"))
     assert_true(rerun.entries is [{ entry: { action: Existing, .. }, .. }])
     println(
-      "Created and read back \{key.0} from offline CSL; rerun kept the existing DOI",
+      "Created \{key.0} from offline CSL, appended a tag and read it back; rerun was a no-op",
     )
   })
 }

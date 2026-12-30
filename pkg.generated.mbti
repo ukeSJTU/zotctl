@@ -625,6 +625,10 @@ pub struct GroupList {
 
 pub struct GroupMetadataVersion(Int64)
 
+type ImportAppend
+pub fn ImportAppend::additions(Self) -> (ObjectVersion, CollectionKey?, Array[String])
+pub fn ImportAppend::patch(Self) -> @json.Json
+
 pub struct ImportDraft {
   data : BibliographicData
   mapped : Bool
@@ -649,6 +653,8 @@ pub struct ImportSnapshot {
 pub async fn ImportSnapshot::bind_collections(Self, selector? : CollectionSelector) -> (Self, CollectionKey?)
 pub fn ImportSnapshot::contains_collection(Self, CollectionKey) -> Bool
 pub fn ImportSnapshot::create_batch(Self, Array[NewItem], indices? : ArrayView[Int32]) -> CreateBatchOperation raise ClientError
+pub fn ImportSnapshot::import_update_batch(Self, ArrayView[ImportAppend]) -> ItemUpdateOperation raise ClientError
+pub fn ImportSnapshot::plan_import_append(Self, Item, ArrayView[String], collection? : CollectionKey) -> ImportAppend? raise ClientError
 pub async fn ImportSnapshot::revalidate(Self) -> Unit
 
 pub struct Item {
@@ -702,6 +708,7 @@ pub enum ItemUpdateCheck {
   Absent
   CheckFailed(Failure)
 }
+pub fn ItemUpdateCheck::filter_import_evidence(Self, (String) -> Bool) -> Self?
 
 pub struct ItemUpdateEntry {
   index : Int32
@@ -711,9 +718,12 @@ pub struct ItemUpdateEntry {
 }
 
 type ItemUpdateOperation
+pub async fn ItemUpdateOperation::import_update_checkpoint(Self) -> ImportSnapshot
 pub fn ItemUpdateOperation::report(Self) -> ItemUpdateReport
 pub fn ItemUpdateOperation::report_redactions(Self) -> ItemUpdateRedactions?
+pub async fn ItemUpdateOperation::revalidate_import_update(Self) -> Unit
 pub async fn ItemUpdateOperation::submit(Self, grant? : Authorization, authorize? : async () -> Authorization) -> ItemUpdateReport
+pub async fn ItemUpdateOperation::submit_import_update(Self, Authorization, ArrayView[Authorization], ArrayView[CreateBatchOperation]) -> Unit
 
 pub enum ItemUpdateOutcome {
   Updated(ObjectVersion)
@@ -773,7 +783,7 @@ pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePrevie
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
 pub async fn Items::scan_active_bibliography(Self) -> BibliographySnapshot
-pub async fn Items::scan_import(Self, with_schema? : Bool) -> ImportSnapshot
+pub async fn Items::scan_import(Self, with_schema? : Bool, track_records? : Bool) -> ImportSnapshot
 pub async fn Items::scan_library_check(Self, files? : Bool, doi? : Bool, item_type? : String) -> LibraryCheckSnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]

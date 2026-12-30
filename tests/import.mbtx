@@ -74,6 +74,7 @@ async fn with_import_process(
   unknown_write~ : Bool = false,
   chinese_automatic_tag~ : Bool = false,
   collection_rows~ : Array[Json] = [],
+  append_payloads? : Array[String],
   local_requests? : Array[(@http.RequestMethod, String)],
   sdk_consumer? : String,
   doi_response? : async (String) -> (Int32, Map[@http.CaseInsensitiveString, String], Json),
@@ -137,16 +138,43 @@ async fn with_import_process(
           } else if path.has_prefix("/api/groups/7/collections?") {
             assert_true(req.meth is Get)
             headers["Total-Results"] = collection_rows.length().to_string()
-            headers["Last-Modified-Version"] = group_rows.length().to_string()
+            headers["Last-Modified-Version"] = import_fixture_version(group_rows, append_payloads is Some(_)).to_string()
             doc = Json::array(collection_rows)
           } else if path != "/api/" {
             let is_group = path.has_prefix("/api/groups/7/items")
             let route = if is_group { "/api/groups/7/items" } else if path.has_prefix("/api/users/17/items") { "/api/users/17/items" } else { "/api/users/0/items" }
             assert_true(path.has_prefix(route))
             let rows = if is_group { group_rows } else { personal }
-            if req.meth is Post {
+            let version = import_fixture_version(rows, append_payloads is Some(_))
+            let mut object_version = None
+            if req.meth is Post && append_payloads is Some(payloads) {
               assert_eq(path, route)
-              assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some(rows.length().to_string()))
+              assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some(version.to_string()))
+              assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
+              assert_true(req.headers.get("Zotero-Write-Token") is None)
+              let body = conn.text.read_all()
+              payloads.push(body)
+              guard @json.parse(body) is [Object(patch)] &&
+                patch.get("key") is Some(String(key)) &&
+                rows is [Object(row)] && row.get("key") == Some(Json::string(key)) &&
+                row.get("version") == patch.get("version") && row.get("data") is Some(Object(before)) else { fail("not a strict update of the fixture") }
+              let data = before.copy()
+              for name, value in patch {
+                assert_true(name is ("key" | "version" | "collections" | "tags"))
+                if name is ("collections" | "tags") { data[name] = value }
+              }
+              let saved = row.copy()
+              saved["version"] = Json::number((version + 1).to_double())
+              saved["data"] = Json::object(data)
+              rows[0] = Json::object(saved)
+              if unknown_write {
+                conn.close()
+                return
+              }
+              doc = { "successful": { "0": rows[0] }, "success": { "0": key }, "unchanged": {}, "failed": {} }
+            } else if req.meth is Post {
+              assert_eq(path, route)
+              assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some(version.to_string()))
               assert_eq(req.headers.get("Zotero-API-Key"), Some("RestoredOnlyA"))
               assert_true(req.headers.get("Zotero-Write-Token") is Some(token) && token.length() >= 5 && token.length() <= 32)
               guard @json.parse(conn.text.read_all()) is Array([Object(fields)]) else { fail("expected one create") }
@@ -181,11 +209,14 @@ async fn with_import_process(
               doc = Json::object(table)
             } else if path.has_prefix(route + "/") {
               doc = rows.iter().find_first(row => row is { "key": String(key), .. } && path == route + "/" + key).unwrap()
+              if append_payloads is Some(_) && doc is { "version": v, .. } {
+                object_version = Some(v.stringify())
+              }
             } else {
               doc = Json::array(rows)
             }
             headers["Total-Results"] = rows.length().to_string()
-            headers["Last-Modified-Version"] = rows.length().to_string()
+            headers["Last-Modified-Version"] = object_version.unwrap_or(import_fixture_version(rows, append_payloads is Some(_)).to_string())
           }
           conn.send_response(200, "Synthetic", extra_headers=headers)
           conn.text.write(doc.stringify())
@@ -199,6 +230,138 @@ async fn with_import_process(
       run(executable, home, personal, group_rows)
     })
   })
+}
+
+///|
+fn import_fixture_version(rows : Array[Json], append : Bool) -> Int32 raise {
+  if !append { return rows.length() }
+  let mut version = 5
+  for row in rows {
+    guard row is { "version": Number(number, ..), .. } else { fail("fixture version missing") }
+    version = version.max(number.to_int())
+  }
+  version
+}
+
+///|
+async test "import Add uses one exact strict POST and re-import is an unauthenticated skip" {
+  let payloads = []
+  let requests : Array[(@http.RequestMethod, String)] = []
+  let scan : Array[(@http.RequestMethod, String)] = [
+    (Get, "/api/groups/7/items?includeTrashed=1&format=versions"),
+    (Get, "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1"),
+    (Get, "/api/groups/7/items?includeTrashed=1&format=versions"),
+    (Get, "/api/groups/7/collections?start=0&limit=100"),
+  ]
+  let initial : Array[(@http.RequestMethod, String)] = [(Get, "/api/"), (Get, "/api/schema"), ..scan]
+  let detail : (@http.RequestMethod, String) = (Get, "/api/groups/7/items/KEEP2345")
+  let recheck : Array[(@http.RequestMethod, String)] = [(Get, "/api/"), ..scan, detail]
+  let collection : Json = { "key": "READ2345", "version": 1,
+    "library": { "type": "group", "id": 7 }, "data": { "name": "Reading", "parentCollection": false },
+  }
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": {
+      "itemType": "book", "title": "Keep the original", "DOI": "10.42/existing",
+      "tags": [{ "tag": "Old", "type": 1 }], "collections": [],
+    } })
+    let args = ["import", "--doi", "10.42/existing", "--library", "group:7", "--on-existing", "add",
+      "--tag", "Old", "--tag", "C++", "--collection", "name:Reading", "--json"]
+    let preview = import_command(exe, home, [..args, "--dry-run"], saved=false).run(stdout=Collect, stderr=Collect)
+    assert_eq(preview.exit_code, 0, msg=preview.stderr_text())
+    assert_eq(preview.stderr_text(), "")
+    assert_true(@json.parse(preview.stdout_text()) is { "data": [{ "action": "add_to_existing", "key": "KEEP2345", "original_version": 1, "added_tags": ["C++"], "added_collections": ["READ2345"], .. }], .. })
+    assert_true(payloads.is_empty())
+    assert_false(@fs.exists(home + "/reads"))
+    assert_eq(requests, initial, msg="append preview requests")
+    requests.clear()
+    let executed = import_command(exe, home, args).run(stdout=Collect, stderr=Collect)
+    assert_eq(executed.exit_code, 0, msg=executed.stdout_text() + executed.stderr_text())
+    assert_eq(executed.stderr_text(), "")
+    assert_true(@json.parse(executed.stdout_text()) is { "data": [{ "action": "add_to_existing", "status": "updated", "key": "KEEP2345", "version": 6, .. }], "meta": { "written": 1, .. }, .. })
+    assert_eq(payloads, ["[{\"tags\":[{\"tag\":\"Old\",\"type\":1},{\"tag\":\"C++\"}],\"collections\":[\"READ2345\"],\"key\":\"KEEP2345\",\"version\":1}]"])
+    assert_eq(requests, [..initial, ..recheck, ..recheck, (Post, "/api/groups/7/items")], msg="append execution requests")
+    requests.clear()
+    let readback = import_command(exe, home, ["item", "get", "KEEP2345", "--library", "group:7", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(readback.exit_code, 0, msg=readback.stderr_text())
+    assert_true(@json.parse(readback.stdout_text()) is { "data": { "data": { "title": "Keep the original", "collections": ["READ2345"], "tags": [{ "tag": "Old", "type": 1, .. }, { "tag": "C++", .. }], .. }, .. }, .. }, msg=readback.stdout_text())
+    assert_eq(requests, [(Get, "/api/"), detail], msg="append independent readback requests")
+    requests.clear()
+    @fs.remove(home + "/reads")
+    let repeated = import_command(exe, home, args, saved=false).run(stdout=Collect, stderr=Collect)
+    assert_eq(repeated.exit_code, 0, msg=repeated.stderr_text())
+    assert_eq(repeated.stderr_text(), "")
+    assert_true(@json.parse(repeated.stdout_text()) is { "data": [{ "status": "existing", .. }], "meta": { "written": 0, .. }, .. })
+    assert_eq(payloads.length(), 1)
+    assert_false(@fs.exists(home + "/reads"))
+    assert_eq(requests, initial, msg="append no-op repeat requests")
+  }, collection_rows=[collection], append_payloads=payloads, local_requests=requests)
+}
+
+///|
+async test "import Add CLI distinguishes a lost reply from matching current state" {
+  let payloads = []
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": {
+      "itemType": "book", "title": "Original", "DOI": "10.42/existing", "tags": [], "collections": [],
+    } })
+    let run = import_command(exe, home, ["import", "--doi", "10.42/existing", "--library", "group:7",
+      "--on-existing", "add", "--tag", "Reading", "--json"]).run(stdout=Collect, stderr=Collect)
+    assert_eq(run.exit_code, 5, msg=run.stderr_text())
+    assert_eq(payloads.length(), 1)
+    assert_true(@json.parse(run.stdout_text()) is {
+      "data": [{ "action": "add_to_existing", "status": "unknown", "key": "KEEP2345",
+        "check": { "state": "current", "version": 6, "memberships_match": true, "retained_fields_match": true, .. }, .. }],
+      "meta": { "written": 0, .. }, ..
+    }, msg=run.stdout_text())
+  }, append_payloads=payloads, unknown_write=true)
+}
+
+///|
+async test "import Add from stdin with no saved authorization does not prompt or dispatch" {
+  let payloads = []
+  let paths : Array[(@http.RequestMethod, String)] = []
+  with_import_process((exe, home, _, rows) => {
+    rows.push({ "key": "KEEP2345", "version": 1, "library": { "type": "group", "id": 7 }, "data": {
+      "itemType": "book", "title": "Original", "DOI": "10.42/existing", "tags": [], "collections": [],
+    } })
+    let source = home + "/input"
+    @fs.write_text(source, "10.42/existing\n")
+    let run = import_command(exe, home, ["import", "--stdin", "--format", "doi", "--library", "group:7",
+      "--on-existing", "add", "--tag", "Reading", "--json"], saved=false).run(stdin=FromFile(source), stdout=Collect, stderr=Collect)
+    assert_eq(run.exit_code, 3, msg=run.stderr_text())
+    assert_true(@json.parse(run.stderr_text()) is { "error": { "code": "AUTH_REQUIRED", .. }, .. })
+    assert_true(@json.parse(run.stdout_text()) is { "data": [{ "action": "add_to_existing", "status": "not_dispatched", .. }], .. })
+    assert_true(payloads.is_empty() && !paths.iter().any(pair => pair.0 is Post))
+  }, append_payloads=payloads, local_requests=paths, deny_prompt=true)
+}
+
+///|
+async test "import Add without explicit memberships does not read stdin, credentials, or the target" {
+  let requests = []
+  with_import_process((exe, home, _, _) => {
+    let run = import_command(exe, home, ["import", "--stdin", "--on-existing", "add", "--json"], saved=false).run(stdout=Collect, stderr=Collect)
+    assert_eq(run.exit_code, 2, msg=run.stderr_text())
+    assert_eq(run.stdout_text(), "")
+    assert_true(run.stderr_text().contains("requires --collection or --tag"))
+    assert_true(requests.is_empty())
+    assert_false(@fs.exists(home + "/reads"))
+  }, local_requests=requests)
+}
+
+///|
+async test "import rejects unknown or repeated on-existing policies before I/O" {
+  let requests = []
+  with_import_process((exe, home, _, _) => {
+    for policy in [["--on-existing", "PrivatePolicy"], ["--on-existing", "skip", "--on-existing", "add"]] {
+      let run = import_command(exe, home, ["import", "--doi", "10.42/existing", "--tag", "Reading", "--json", ..policy]).run(stdout=Collect, stderr=Collect)
+      assert_eq(run.exit_code, 2, msg=run.stderr_text())
+      assert_eq(run.stdout_text(), "")
+      assert_true(@json.parse(run.stderr_text()) is { "error": { "code": "INVALID_INPUT", .. }, .. })
+      assert_false(run.stderr_text().contains("PrivatePolicy"))
+    }
+    assert_true(requests.is_empty())
+    assert_false(@fs.exists(home + "/reads"))
+  }, local_requests=requests)
 }
 
 ///|

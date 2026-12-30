@@ -104,6 +104,9 @@ fn CreateBatchOperation::decode_batch(
         item.matches_create_source(plan.library_id) &&
         draft.matches_creation_receipt(item, plan.rows[index]) {
         users = users.observe(item)
+        if self.import_created_items is Some(created) {
+          created[key] = item
+        }
         results[index] = Created(item.key, item.version)
       }
     }

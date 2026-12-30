@@ -3,8 +3,10 @@
 ///
 /// ```mbt check
 /// test {
-///   let is_invalid = (error : @import.InputError) => error is InvalidZoteroJson
-///   ignore(is_invalid)
+///   let is_missing_membership = (error : @import.InputError) => {
+///     error is MissingImportMembership
+///   }
+///   ignore(is_missing_membership)
 /// }
 /// ```
 pub suberror InputError {
@@ -13,6 +15,7 @@ pub suberror InputError {
   InvalidCslJson
   AmbiguousImportFormat
   InvalidImportTag
+  MissingImportMembership
 }
 
 ///|

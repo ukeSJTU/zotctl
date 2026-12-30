@@ -1,11 +1,12 @@
 ///|
-/// A result in source order. A planned create with no write result was not
-/// dispatched. `before_version` identifies the batch's write precondition.
+/// A result in source order. A planned write with no write result was not
+/// dispatched. `before_version` identifies the batch's write precondition;
+/// `check` is a read-only observation, never evidence of attribution.
 ///
 /// ```mbt check
 /// test {
-///   let position = (result : @import.ImportResult) => result.entry.index
-///   ignore(position)
+///   let observation = (result : @import.ImportResult) => result.check
+///   ignore(observation)
 /// }
 /// ```
 pub struct ImportResult {
@@ -13,6 +14,7 @@ pub struct ImportResult {
   before_version : @sdk.LibraryVersion?
   personal_user_id : Int64?
   write_result : ImportWriteOutcome?
+  check : @sdk.ItemUpdateCheck?
 }
 
 ///|
@@ -21,13 +23,14 @@ pub struct ImportResult {
 /// ```mbt check
 /// test {
 ///   let confirmed = (outcome : @import.ImportWriteOutcome) => {
-///     outcome is Created(_, _)
+///     outcome is (Created(_, _) | Updated(_, _))
 ///   }
 ///   ignore(confirmed)
 /// }
 /// ```
 pub enum ImportWriteOutcome {
   Created(@sdk.ItemKey?, @sdk.ObjectVersion)
+  Updated(@sdk.ItemKey?, @sdk.ObjectVersion)
   Failed(Int32)
   Rejected(@sdk.Failure)
   Unknown(ImportUnknown)
@@ -104,9 +107,16 @@ struct ImportOperation {
 
 ///|
 priv struct ImportAttempt {
-  batch : @sdk.CreateBatchOperation
+  batch : ImportWriteBatch
   indices : Array[Int32]
   version : @sdk.LibraryVersion
+  user : Int64?
+}
+
+///|
+priv enum ImportWriteBatch {
+  CreateBatch(@sdk.CreateBatchOperation)
+  UpdateBatch(@sdk.ItemUpdateOperation)
 }
 
 ///|
@@ -146,23 +156,71 @@ pub fn ImportOperation::report(self : ImportOperation) -> ImportReport {
       before_version: None,
       personal_user_id: None,
       write_result: None,
+      check: None,
     })
   for attempt in self.batches {
-    if attempt.batch.outcomes() is Some(outcomes) {
-      for pos, outcome in outcomes {
-        let index = attempt.indices[pos]
-        let entry = entries[index].entry
-        let entry = match outcome {
-          Created(key, _) => { ..entry, key: Some(key), }
-          _ => entry
+    match attempt.batch {
+      CreateBatch(batch) =>
+        if batch.outcomes() is Some(outcomes) {
+          for pos, outcome in outcomes {
+            let index = attempt.indices[pos]
+            let entry = entries[index].entry
+            let entry = match outcome {
+              Created(key, _) => { ..entry, key: Some(key), }
+              _ => entry
+            }
+            entries[index] = {
+              entry,
+              before_version: Some(attempt.version),
+              personal_user_id: batch
+              .import_user_id()
+              .filter(user => self.allows_identifier(user.to_string())),
+              write_result: Some(self.report_write(outcome)),
+              check: None,
+            }
+          }
         }
-        entries[index] = {
-          entry,
-          before_version: Some(attempt.version),
-          personal_user_id: attempt.batch
-          .import_user_id()
-          .filter(user => self.allows_identifier(user.to_string())),
-          write_result: Some(self.report_write(outcome)),
+      UpdateBatch(batch) => {
+        let report = batch.report()
+        for row in report.entries {
+          let index = attempt.indices[row.index]
+          let entry = entries[index].entry
+          let allowed = value => self.allows_identifier(value)
+          let key = Some(row.key).filter(key => allowed(key.0))
+          let result = match row.outcome {
+            Updated(version) => Some(ImportWriteOutcome::Updated(key, version))
+            Missing(f) | Conflict(f) | Rejected(f) =>
+              Some(Rejected(f.filter_import_evidence(allowed)))
+            Unknown(f) =>
+              Some(
+                Unknown({
+                  server_id: Some(report.server_id).filter(id => allowed(id.0)),
+                  library: Some(report.library).filter(library => {
+                    match library {
+                      Personal => true
+                      Group(id) => allowed(id.0.to_string())
+                    }
+                  }),
+                  index,
+                  failure: f.filter_import_evidence(allowed),
+                  response_keys: [],
+                  candidates: [],
+                  checked_complete: row.check is (Current(_, _, _) | Absent),
+                }),
+              )
+            _ => None
+          }
+          if result is Some(_) {
+            entries[index] = {
+              entry,
+              before_version: Some(attempt.version),
+              personal_user_id: attempt.user.filter(user => {
+                allowed(user.to_string())
+              }),
+              write_result: result,
+              check: row.check.filter_import_evidence(allowed),
+            }
+          }
         }
       }
     }
@@ -183,6 +241,13 @@ pub fn ImportOperation::report(self : ImportOperation) -> ImportReport {
         } else {
           entry.write
         },
+        addition: entry.addition.map(addition => {
+          ..addition,
+          collections: addition.collections.filter(key => {
+            self.allows_identifier(key.0)
+          }),
+          tags: addition.tags.filter(tag => self.allows_identifier(tag)),
+        }),
         candidates: entry.candidates.filter(candidate => {
           match candidate {
             ExactLibraryCandidate(key, _) | MetadataLibraryCandidate(key, _) =>
@@ -223,7 +288,12 @@ pub fn ImportOperation::allows_identifier(
   self.grants.iter().all(grant => grant.allows_import_identifier(identifier)) &&
   self.batches
   .iter()
-  .all(attempt => attempt.batch.allows_import_identifier(identifier))
+  .all(attempt => {
+    match attempt.batch {
+      CreateBatch(batch) => batch.allows_import_identifier(identifier)
+      UpdateBatch(_) => true
+    }
+  })
 }
 
 ///|
@@ -288,17 +358,29 @@ async fn ImportOperation::run_import(
   authorize : async () -> @sdk.Authorization?,
 ) -> Unit {
   let indices = []
-  let drafts = []
   for index, row in self.plan.rows {
-    if row.draft is Some(draft) {
+    if row.draft is Some(_) || row.append is Some(_) {
       indices.push(index)
-      drafts.push(draft)
     }
   }
   let mut target = self.plan.target
-  for start = 0; start < drafts.length(); {
-    let end = (start + 50).min(drafts.length())
-    target.revalidate()
+  for start = 0; start < indices.length(); {
+    let updating = self.plan.rows[indices[start]].append is Some(_)
+    let mut end = start + 1
+    while end < (start + 50).min(indices.length()) &&
+          (self.plan.rows[indices[end]].append is Some(_)) == updating {
+      end += 1
+    }
+    let positions = indices[start:end].to_owned()
+    let update = if updating {
+      let appends = positions.map(index => self.plan.rows[index].append.unwrap())
+      let batch = target.import_update_batch(appends[:])
+      batch.revalidate_import_update()
+      Some(batch)
+    } else {
+      target.revalidate()
+      None
+    }
     guard authorize() is Some(grant) else {
       self.authorization_missing = true
       return
@@ -307,22 +389,46 @@ async fn ImportOperation::run_import(
       raise ReusedAuthorization
     }
     let previous_grants = self.grants[:]
-    let previous_batches = self.batches.map(attempt => attempt.batch)
+    let previous_batches = self.batches.filter_map(attempt => {
+      match attempt.batch {
+        CreateBatch(batch) => Some(batch)
+        UpdateBatch(_) => None
+      }
+    })
     self.grants.push(grant)
-    let batch = target.create_batch(
-      drafts[start:end].to_owned(),
-      indices=indices[start:end],
-    )
+    if update is Some(batch) {
+      self.batches.push({
+        batch: UpdateBatch(batch),
+        indices: positions,
+        version: target.version,
+        user: target.user_id,
+      })
+      batch.submit_import_update(grant, previous_grants, previous_batches[:])
+      if !batch.report().entries.iter().all(row => row.outcome is Updated(_)) {
+        return
+      }
+      if end < indices.length() {
+        target = batch.import_update_checkpoint()
+      }
+      continue end
+    }
+    let drafts = positions.map(index => self.plan.rows[index].draft.unwrap())
+    let batch = target.create_batch(drafts, indices=positions[:])
     self.batches.push({
-      batch,
-      indices: indices[start:end].to_owned(),
+      batch: CreateBatch(batch),
+      indices: positions,
       version: target.version,
+      user: target.user_id,
     })
     let outcomes = batch.submit_import(
       grant,
       previous_grants,
       previous_batches[:],
     )
+    if self.plan.on_existing is Add &&
+      outcomes.iter().any(outcome => !(outcome is Created(_, _))) {
+      return
+    }
     if outcomes
       .iter()
       .any(outcome => {
@@ -330,7 +436,11 @@ async fn ImportOperation::run_import(
       }) {
       return
     }
-    if end < drafts.length() {
+    if end < indices.length() {
+      let pending = indices[end:]
+        .iter()
+        .filter_map(index => self.plan.rows[index].draft)
+        .to_array()
       let created : Set[String] = Set([])
       for outcome in outcomes {
         if outcome is Created(key, _) {
@@ -338,7 +448,7 @@ async fn ImportOperation::run_import(
         }
       }
       target = batch.import_checkpoint(verify=fresh => {
-        no_new_import_matches(fresh, drafts[end:], created)
+        no_new_import_matches(fresh, pending[:], created, self.plan.on_existing)
       })
     }
     continue end
@@ -350,6 +460,7 @@ fn no_new_import_matches(
   fresh : @sdk.ImportSnapshot,
   pending : ArrayView[@sdk.NewItem],
   created : Set[String],
+  on_existing : ImportExistingPolicy,
 ) -> Bool {
   guard fresh.schema is Some(schema) else { return false }
   let matches = []
@@ -359,16 +470,23 @@ fn no_new_import_matches(
     }
     matches.push(@duplicates.MatchInput::from_bibliography(prepared.data))
   }
-  let split = matches.length()
+  // Old pairs were already present at planning. Skip keeps its original
+  // pending-draft check; Add also checks new keys against the whole library.
+  let new_positions : Set[Int32] = Set([])
   for row in fresh.entries {
-    if created.contains(row.item.key.0) {
-      guard row.item.data is Bibliography(data) else { return false }
-      matches.push(@duplicates.MatchInput::from_bibliography(data))
+    let new_key = created.contains(row.item.key.0)
+    if !new_key && on_existing is Skip {
+      continue
     }
+    guard row.item.data is Bibliography(data) else { return false }
+    if new_key {
+      new_positions.insert(matches.length())
+    }
+    matches.push(@duplicates.MatchInput::from_bibliography(data))
   }
   @duplicates.find_matches(
     matches,
-    selected=index => index < split,
-    crossing=true,
+    selected=index => new_positions.contains(index),
+    crossing=on_existing is Skip,
   ).is_empty()
 }

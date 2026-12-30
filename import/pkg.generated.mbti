@@ -10,7 +10,7 @@ import {
 // Values
 pub fn map_csl(@json.Json) -> CslMapping
 
-pub async fn plan_import(@zotctl.Library, ImportInput, tags? : ArrayView[String], collection? : @zotctl.CollectionSelector, resolver? : @doi.Resolver) -> ImportPlan
+pub async fn plan_import(@zotctl.Library, ImportInput, tags? : ArrayView[String], collection? : @zotctl.CollectionSelector, resolver? : @doi.Resolver, on_existing? : ImportExistingPolicy) -> ImportPlan
 
 // Errors
 pub suberror InputError {
@@ -19,6 +19,7 @@ pub suberror InputError {
   InvalidCslJson
   AmbiguousImportFormat
   InvalidImportTag
+  MissingImportMembership
 }
 
 pub suberror OperationError {
@@ -35,10 +36,17 @@ pub struct CslMapping {
 
 pub enum ImportAction {
   Create
+  AddToExisting
   Existing
   Duplicate(Int32)
   Review
   Failed
+}
+
+pub struct ImportAddition {
+  version : @zotctl.ObjectVersion
+  collections : Array[@zotctl.CollectionKey]
+  tags : Array[String]
 }
 
 pub enum ImportCandidate {
@@ -53,10 +61,16 @@ pub struct ImportEntry {
   issue : ImportIssue?
   key : @zotctl.ItemKey?
   write : @json.Json?
+  addition : ImportAddition?
   candidates : Array[ImportCandidate]
   resolution_failure : @doi.Failure?
   resolution_source : @doi.Source?
   ignored_service_metadata : Bool
+}
+
+pub(all) enum ImportExistingPolicy {
+  Skip
+  Add
 }
 
 pub(all) enum ImportFormat {
@@ -83,6 +97,7 @@ pub enum ImportIssue {
   IncompleteMetadata
   ExactMatches
   MetadataMatches
+  UnsafeExistingItem
 }
 
 type ImportOperation
@@ -109,6 +124,7 @@ pub struct ImportResult {
   before_version : @zotctl.LibraryVersion?
   personal_user_id : Int64?
   write_result : ImportWriteOutcome?
+  check : @zotctl.ItemUpdateCheck?
 }
 
 pub struct ImportUnknown {
@@ -123,6 +139,7 @@ pub struct ImportUnknown {
 
 pub enum ImportWriteOutcome {
   Created(@zotctl.ItemKey?, @zotctl.ObjectVersion)
+  Updated(@zotctl.ItemKey?, @zotctl.ObjectVersion)
   Failed(Int32)
   Rejected(@zotctl.Failure)
   Unknown(ImportUnknown)

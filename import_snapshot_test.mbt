@@ -10,6 +10,65 @@ async fn with_import_read_fixture(
 }
 
 ///|
+#warnings("-alert_internal")
+async test "ImportSnapshot refuses to plan an append from caller-mutated scanned data" {
+  with_import_read_fixture(
+    (req, conn) => {
+      assert_true(req.meth is Get)
+      conn.send_response(200, "Fixture", extra_headers={
+        "Total-Results": "1",
+        "Last-Modified-Version": "5",
+        "Zotero-Server-ID": "groups-fixture",
+        "Zotero-Schema-Version": "44",
+      })
+      let value : Json = if req.path == "/api/schema" {
+        {
+          "version": 44,
+          "itemTypes": [
+            {
+              "itemType": "book",
+              "fields": [{ "field": "title" }],
+              "creatorTypes": [],
+            },
+          ],
+        }
+      } else if req.path.has_suffix("&format=versions") {
+        { "AAAA2345": 1 }
+      } else {
+        [
+          scan_row(
+            "AAAA2345",
+            {
+              "itemType": "book",
+              "title": "Original",
+              "tags": [],
+              "collections": [],
+            },
+            group=true,
+          ),
+        ]
+      }
+      conn.text.write(value.stringify())
+    },
+    (client, _) => {
+      let items = client.group_library(@zotctl.GroupId::parse("7")).items()
+      let scan = items.scan_import(with_schema=true, track_records=true)
+      guard scan.entries is [{ item, .. }] &&
+        item.raw is { "data": Object(fields), .. } else {
+        fail("fixture did not produce a bibliography")
+      }
+      fields["title"] = Json::string("Caller replacement")
+      let outcome = Ok(scan.plan_import_append(item, ["Reading"])) catch {
+        e => Err(e)
+      }
+      assert_true(
+        outcome is Err(@zotctl.ClientError({ reason: InputError, .. })),
+      )
+    },
+  )
+}
+
+///|
 async test "Items::scan_import reads the whole group including recycled bibliographies between full witnesses" {
   let versions = "/api/groups/7/items?includeTrashed=1&format=versions"
   let listing = "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1"

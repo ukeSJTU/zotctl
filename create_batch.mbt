@@ -13,6 +13,7 @@ struct CreateBatchOperation {
   import_indices : Array[Int32]?
   mut result : Array[CreateOutcome]?
   mut receipt_version : Int64?
+  import_created_items : Map[String, Item]?
   mut receipt_user : Int64?
   mut import_account_conflict : Bool
   mut import_cooldown_filter : ((BigInt) -> Bool)?
@@ -54,6 +55,7 @@ fn prepare_create_batch(
     import_indices: None,
     result: None,
     receipt_version: None,
+    import_created_items: None,
     receipt_user: None,
     import_account_conflict: false,
     import_cooldown_filter: None,

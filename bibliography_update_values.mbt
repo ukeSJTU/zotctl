@@ -90,6 +90,16 @@ fn ItemUpdateKind::matches_intent(
       binding.add == received.contains(binding.name) &&
       same_direct_tags(expected, actual)
     }
+    ImportMembership(_) => {
+      guard item.raw is { "data": Object(fields), .. } else { return false }
+      row.changed
+      .iter()
+      .all(pair => {
+        let (name, expected) = pair
+        fields.get(name) is Some(actual) &&
+        import_membership_equal(name, expected, actual)
+      })
+    }
     DirectMembership(_) => {
       guard item.version.0 > 0L &&
         item.item_type == row.item.item_type &&
@@ -216,6 +226,42 @@ fn retained_bibliography_tags_match(before : Json, after : Json) -> Bool {
     }
   }
   true
+}
+
+///|
+fn import_membership_equal(field : String, before : Json, after : Json) -> Bool {
+  match field {
+    "collections" => same_membership_keys(before, after)
+    "tags" => same_direct_tags(before, after)
+    _ => same_update_json(before, after)
+  }
+}
+
+///|
+fn ItemUpdateRow::retained_import_fields(
+  self : ItemUpdateRow,
+  now : Item,
+) -> Bool {
+  guard now.record_library_id() == self.item.record_library_id() &&
+    self.item.raw is { "data": Object(before), .. } &&
+    now.raw is { "data": Object(after), .. } else {
+    return false
+  }
+  fn retained(field : String) -> Bool {
+    !(field is ("dateModified" | "key" | "version")) &&
+    !self.changed.contains(field)
+  }
+  before
+  .iter()
+  .all(pair => {
+    let (field, expected) = pair
+    !retained(field) ||
+    (
+      after.get(field) is Some(actual) &&
+      import_membership_equal(field, expected, actual)
+    )
+  }) &&
+  after.keys().all(field => !retained(field) || before.contains(field))
 }
 
 ///|

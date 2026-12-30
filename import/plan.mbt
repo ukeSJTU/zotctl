@@ -3,12 +3,13 @@
 ///
 /// ```mbt check
 /// test {
-///   let first = (action : @import.ImportAction) => action is Duplicate(0)
-///   ignore(first)
+///   let appends = (action : @import.ImportAction) => action is AddToExisting
+///   ignore(appends)
 /// }
 /// ```
 pub enum ImportAction {
   Create
+  AddToExisting
   Existing
   Duplicate(Int32)
   Review
@@ -37,8 +38,10 @@ pub enum ImportCandidate {
 ///
 /// ```mbt check
 /// test {
-///   let invalid = (reason : @import.ImportIssue) => reason is InvalidRow
-///   ignore(invalid)
+///   let cannot_append = (reason : @import.ImportIssue) => {
+///     reason is UnsafeExistingItem
+///   }
+///   ignore(cannot_append)
 /// }
 /// ```
 pub enum ImportIssue {
@@ -53,10 +56,12 @@ pub enum ImportIssue {
   IncompleteMetadata
   ExactMatches
   MetadataMatches
+  UnsafeExistingItem
 }
 
 ///|
-/// One ordered import decision and the outbound data, if creation is planned.
+/// One ordered import decision and the outbound data, if a write is planned.
+/// `addition` lists only the proposed additions to an existing item.
 /// `resolution_source` is present only when a DOI service was identified;
 /// `resolution_failure` contains the classified lookup failure, if any.
 ///
@@ -74,10 +79,26 @@ pub struct ImportEntry {
   issue : ImportIssue?
   key : @sdk.ItemKey?
   write : Json?
+  addition : ImportAddition?
   candidates : Array[ImportCandidate]
   resolution_failure : @doi.Failure?
   resolution_source : @doi.Source?
   ignored_service_metadata : Bool
+}
+
+///|
+/// The original object version and the direct memberships actually to append.
+///
+/// ```mbt check
+/// test {
+///   let labels = (addition : @import.ImportAddition) => addition.tags
+///   ignore(labels)
+/// }
+/// ```
+pub struct ImportAddition {
+  version : @sdk.ObjectVersion
+  collections : Array[@sdk.CollectionKey]
+  tags : Array[String]
 }
 
 ///|
@@ -92,6 +113,7 @@ pub struct ImportEntry {
 struct ImportPlan {
   target : @sdk.ImportSnapshot
   input : ImportInput
+  on_existing : ImportExistingPolicy
   rows : Array[PlannedImportRow]
 }
 
@@ -151,6 +173,7 @@ priv struct PlannedImportRow {
   issue : ImportIssue?
   key : @sdk.ItemKey?
   draft : @sdk.NewItem?
+  append : @sdk.ImportAppend?
   candidates : Array[ImportCandidate]
   resolution_failure : @doi.Failure?
   resolution_source : @doi.Source?
@@ -172,6 +195,7 @@ fn planned_row(
     issue,
     key,
     draft,
+    append: None,
     candidates,
     resolution_failure,
     resolution_source: resolution_failure.bind(failure => failure.source),
@@ -198,12 +222,37 @@ pub fn ImportPlan::entries(self : ImportPlan) -> Array[ImportEntry] {
       Duplicate(first) => self.rows[first].key
       _ => row.key
     },
-    write: row.draft.map(item => item.to_json()),
+    write: match row.append {
+      Some(append) => Some(append.patch())
+      None => row.draft.map(item => item.to_json())
+    },
+    addition: row.append.map(append => {
+      let (version, collection, tags) = append.additions()
+      let collections = match collection {
+        Some(key) => [key]
+        None => []
+      }
+      { version, collections, tags, }
+    }),
     candidates: row.candidates.copy(),
     resolution_failure: row.resolution_failure,
     resolution_source: row.resolution_source,
     ignored_service_metadata: row.ignored_service_metadata,
   })
+}
+
+///|
+/// How an exact match to an active existing item is handled.
+///
+/// ```mbt check
+/// test {
+///   let policy : @import.ImportExistingPolicy = Add
+///   assert_true(policy is Add)
+/// }
+/// ```
+pub(all) enum ImportExistingPolicy {
+  Skip
+  Add
 }
 
 ///|
@@ -215,7 +264,12 @@ pub fn ImportPlan::entries(self : ImportPlan) -> Array[ImportEntry] {
 /// test {
 ///   let library = @sdk.Client::new().personal_library()
 ///   let plan : async (@import.ImportInput) -> @import.ImportPlan = input => {
-///     @import.plan_import(library, input, resolver=@doi.Resolver::new())
+///     @import.plan_import(
+///       library,
+///       input,
+///       on_existing=Skip,
+///       resolver=@doi.Resolver::new(),
+///     )
 ///   }
 ///   ignore(plan)
 /// }
@@ -226,7 +280,11 @@ pub async fn plan_import(
   tags~ : ArrayView[String] = [],
   collection? : @sdk.CollectionSelector,
   resolver? : @doi.Resolver,
+  on_existing~ : ImportExistingPolicy = Skip,
 ) -> ImportPlan {
+  guard !(on_existing is Add && tags.is_empty() && collection is None) else {
+    raise MissingImportMembership
+  }
   let tags = tags.to_owned()
   let collection = collection.map(selector => {
     match selector {
@@ -249,7 +307,9 @@ pub async fn plan_import(
       raise InvalidImportTag
     }
   }
-  let scan = library.items().scan_import(with_schema=true)
+  let scan = library
+    .items()
+    .scan_import(with_schema=true, track_records=on_existing is Add)
   let raw_rows = input.rows()
   let (snapshot, destination) = if collection is Some(_) ||
     (
@@ -265,6 +325,9 @@ pub async fn plan_import(
   }
   let library_by_doi : Map[String, Array[ImportCandidate]] = Map([])
   let target = snapshot.entries.copy()
+  let target_by_key = Map::from_array(
+    target.map(row => (row.item.key.0, row.item)),
+  )
   target.sort_by_key(row => row.item.key.0)
   let inputs = Array::make(raw_rows.length(), @duplicates.MatchInput::new())
   for row in target {
@@ -297,8 +360,29 @@ pub async fn plan_import(
           inputs[index] = metadata
           return Some(
             match candidates {
-              [ExactLibraryCandidate(key, false)] =>
-                planned_row(Existing, key=Some(key), candidates~)
+              [ExactLibraryCandidate(key, false)] => {
+                let existing = planned_row(Existing, key=Some(key), candidates~)
+                if on_existing is Skip {
+                  existing
+                } else {
+                  let append = snapshot.plan_import_append(
+                    target_by_key[key.0],
+                    tags[:],
+                    collection?=destination,
+                  ) catch {
+                    _ =>
+                      return Some({
+                        ..existing,
+                        action: Review,
+                        issue: Some(UnsafeExistingItem),
+                      })
+                  }
+                  match append {
+                    None => existing
+                    Some(_) => { ..existing, action: AddToExisting, append, }
+                  }
+                }
+              }
               _ => planned_row(Review, issue=Some(ExactMatches), candidates~)
             },
           )
@@ -452,7 +536,7 @@ pub async fn plan_import(
       }
     }
   }
-  { target: snapshot, input, rows, }
+  { target: snapshot, input, on_existing, rows, }
 }
 
 ///|
