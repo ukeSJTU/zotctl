@@ -30,7 +30,7 @@ test "reject invalid timeouts and non-local or ambiguous endpoints" {
 
 ///|
 async test "Z001 complete 403 headers suffice even if body stalls" {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   let requests = []
   @async.with_task_group() <| group => {
@@ -58,7 +58,7 @@ async test "Z001 complete 403 headers suffice even if body stalls" {
 
 ///|
 async test "Z001 direct SDK recovers and pins the first healthy instance" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let paths = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {

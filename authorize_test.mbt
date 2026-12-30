@@ -8,7 +8,7 @@ async fn auth_server(
   root~ : Int32 = 200,
   retry~ : String = "17",
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let paths = []
   let instance = "auth-\{server.local_addr().port}"
   @async.with_task_group() <| group => {

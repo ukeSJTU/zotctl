@@ -4,14 +4,14 @@ async fn with_tag_write_service(
   exercise : async (@zotctl.Client) -> Unit,
   schema_version~ : () -> Int32 = () => 44,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
+  // The SDK shares its write gate by server ID, not by listener address.
+  let server_id = "tag-write-fixture-\{server.local_addr().port}"
   @async.with_timeout(7000, () => {
     @async.with_task_group(tasks => {
       tasks.spawn_bg(no_wait=true, () => {
         server.run_forever((req, conn) => {
-          let headers : @http.Headers = {
-            "Zotero-Server-ID": "tag-write-fixture",
-          }
+          let headers : @http.Headers = { "Zotero-Server-ID": server_id }
           if req.meth is Get && req.path == "/api/" {
             headers["X-Zotero-Version"] = "10.0.11"
             headers["Zotero-API-Version"] = "3"
@@ -27,6 +27,39 @@ async fn with_tag_write_service(
       )
     })
   })
+}
+
+///|
+async test "independent tag write fixtures advertise different server IDs" {
+  let ids = []
+  for _ in 0..<2 {
+    with_tag_write_service(
+      (_, _, _) => fail("expected only discovery requests"),
+      client => ids.push(client.server_info().server_id.0),
+    )
+  }
+  if ids[0] == ids[1] {
+    fail("independent tag fixtures advertised the same server ID: \{ids[0]}")
+  }
+}
+
+///|
+async test "one tag write fixture keeps its server ID through discovery and authorization" {
+  with_tag_write_service(
+    (request, conn, headers) => {
+      assert_true(request.meth is Post)
+      assert_eq(request.path, "/api/local/authorize")
+      ignore(conn.read_all())
+      tag_test_reply(
+        conn, headers, "{\"key\":\"SyntheticGrant\",\"remember\":false}",
+      )
+    },
+    client => {
+      let discovered = client.server_info().server_id.0
+      assert_eq(client.authorize("Synthetic grant").server_id.0, discovered)
+      assert_eq(client.server_info().server_id.0, discovered)
+    },
+  )
 }
 
 ///|

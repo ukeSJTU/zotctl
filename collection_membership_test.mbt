@@ -2,7 +2,7 @@
 async test "CollectionMembershipPreview rechecks the trusted schema before POST and rejects an invalidated creator role" {
   let version = Ref("44")
   let posts = Ref(0)
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true, () => {
       server.run_forever((req, conn) => {

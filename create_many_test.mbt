@@ -331,7 +331,7 @@ async fn switching_many_service(
   current : () -> (String, String),
   run : async (String, Array[String]) -> Unit,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let url = "http://\{server.local_addr()}/api/"
   let paths = []
   @async.with_task_group() <| group => {

@@ -26,7 +26,7 @@ async fn with_catalog(
     status: 200,
     body: b"[]",
   }
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever() <| ((req, conn) => {
@@ -308,7 +308,7 @@ async test "catalog rejects missing and ambiguous identities but reports a valid
 async fn with_raw_catalog(
   run : async (@zotctl.SchemaCatalog, Array[String], Ref[String], Ref[String]) -> Unit,
 ) -> Unit {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   let requests : Array[String] = []
   let root_identity = Ref(catalog_identity_header)

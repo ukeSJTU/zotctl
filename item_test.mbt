@@ -5,7 +5,7 @@ async fn with_items(
   id~ : String = "fixture-01",
   root~ : Int32 = 200,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let requests = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {
@@ -471,7 +471,7 @@ async test "Z037 matching nested identity in the Zotero book sample" {
 
 ///|
 async test "Z037 instance mismatch is final even when a 200 body stalls" {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {

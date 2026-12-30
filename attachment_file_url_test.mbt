@@ -145,7 +145,7 @@ async test "Attachments::file_url rejects 201 with a valid media type and URL" {
 
 ///|
 async test "Attachments::file_url rejects a 302 without following the loopback Location" {
-  let target = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let target = listen_loopback_http()
   with_groups(
     (_, conn) => conn.send_response(200, "unexpected redirected request"),
     (_, target_requests) => {
@@ -232,7 +232,7 @@ async test "Attachments::file_url maps HTTP failures without item keys and prior
 ///|
 async test "Attachments::file_url retries only the original read and only shares a same-instance cooldown" {
   for (conflict, delay) in [(true, 45), (false, 0), (false, 45)] {
-    let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+    let server = listen_loopback_http()
     let mut attempts = 0
     let url = "file:///example/retry.pdf"
     with_groups(

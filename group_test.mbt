@@ -33,7 +33,7 @@ async fn with_groups(
 ) -> Unit {
   let server = match server {
     Some(server) => server
-    None => @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+    None => listen_loopback_http()
   }
   let requests = []
   @async.with_task_group() <| group => {

@@ -390,7 +390,7 @@ async fn with_fulltext_write_batch(
     identity,
   ) => fulltext_response(conn, "", status=404, identity~),
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let instance = "fulltext-batch-\{server.local_addr().port}"
   let identity = Some(instance)
   let mut dispatched = false
@@ -949,7 +949,7 @@ async test "Z109 overlapping fulltext clients discard preflight evidence after a
 async fn fulltext_write_interleaving(batch~ : Bool) -> Unit {
   let instance = "fulltext-interleaving-fixture"
   let identity = Some(instance)
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let entered = @async.Semaphore(1, initial_value=0)
   let release = @async.Semaphore(1, initial_value=0)
   let mut hold = false
@@ -1309,7 +1309,7 @@ async test "Z109 Fulltext::write_many retains independent items when preview evi
 
 ///|
 async test "Z109 fulltext previews cannot cross clients, libraries or a replaced live instance" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let instance = "fulltext-bound-client"
   let identity = Some(instance)
   let mut replaced = false

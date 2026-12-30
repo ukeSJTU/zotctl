@@ -4,7 +4,9 @@
 ///
 /// ```mbt check
 /// async test {
-///   let service = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+///   // The test helper avoids reusing a loopback port in this test process.
+///   // When running this example on its own, use @http.Server(@socket.Addr::parse("127.0.0.1:0")).
+///   let service = listen_loopback_http()
 ///   @async.with_task_group(group => {
 ///     group.spawn_bg(no_wait=true, () => {
 ///       service.run_forever((request, conn) => {

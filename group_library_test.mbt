@@ -275,7 +275,7 @@ async test "Z013 a foreign instance wins over status and does not publish cooldo
 
 ///|
 async test "Z013 same-instance long backoff blocks another client on the same service" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let base_url = "http://\{server.local_addr()}/api/"
   with_groups(
     (req, conn) => {

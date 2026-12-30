@@ -1,7 +1,6 @@
 ///|
 async test "Z001 long cooldown blocks another client but not a different port" {
-  let busy = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
-  let other = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let busy = listen_loopback_http()
   let mut calls = 0
   @async.with_timeout(5000, () => {
     @async.with_task_group() <| group => {
@@ -11,17 +10,6 @@ async test "Z001 long cooldown blocks another client but not a different port" {
           conn.send_response(503, "Busy", extra_headers={
             "Retry-After": "90",
             "X-Private": "SyntheticSecret",
-          })
-          conn.end_response()
-        })
-      })
-      group.spawn_bg(no_wait=true, () => {
-        other.run_forever((_, conn) => {
-          conn.send_response(200, "OK", extra_headers={
-            "Zotero-Server-ID": "other",
-            "Zotero-API-Version": "3",
-            "Zotero-Schema-Version": "44",
-            "X-Zotero-Version": "10.0.11",
           })
           conn.end_response()
         })
@@ -53,17 +41,35 @@ async test "Z001 long cooldown blocks another client but not a different port" {
         }
       }
       assert_eq(calls, 1)
+    }
+    // The busy listener has stopped, but its SDK cooldown is still active.
+    let other = listen_loopback_http()
+    let paths = []
+    @async.with_task_group() <| group => {
+      group.spawn_bg(no_wait=true, () => {
+        other.run_forever((request, conn) => {
+          paths.push(request.path)
+          conn.send_response(200, "OK", extra_headers={
+            "Zotero-Server-ID": "other",
+            "Zotero-API-Version": "3",
+            "Zotero-Schema-Version": "44",
+            "X-Zotero-Version": "10.0.11",
+          })
+          conn.end_response()
+        })
+      })
       let independent = @zotctl.Client::new(
         base_url="http://\{other.local_addr()}/api/",
       )
       assert_eq(independent.server_info().server_id.0, "other")
+      assert_eq(paths, ["/api/"])
     }
   })
 }
 
 ///|
 async test "Z001 changed identity on a bound root cannot throttle other clients" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let mut calls = 0
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true, () => {

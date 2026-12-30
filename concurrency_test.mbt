@@ -5,10 +5,9 @@ async test "Z001 four reads across addresses hold slots through the response bod
   let mut arrivals = 0
   @async.with_timeout(5000, () => {
     @async.with_task_group() <| group => {
-      let servers = [
-        @http.Server(@socket.Addr::parse("127.0.0.1:0")),
-        @http.Server(@socket.Addr::parse("127.0.0.1:0")),
-      ]
+      let first = listen_loopback_http()
+      errdefer first.close()
+      let servers = [first, listen_loopback_http()]
       for server in servers {
         group.spawn_bg(no_wait=true) <| () => {
           server.run_forever() <| ((_, conn) => {

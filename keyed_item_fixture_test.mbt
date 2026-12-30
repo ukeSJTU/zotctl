@@ -13,7 +13,7 @@ async fn with_keyed_fixture(
 ) -> Unit {
   keyed_fixture_slot.acquire()
   defer keyed_fixture_slot.release()
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let requests = []
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true, () => {

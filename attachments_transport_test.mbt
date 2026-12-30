@@ -6,7 +6,7 @@ async fn with_raw_attachment_service(
   timeout_ms~ : Int32 = 10000,
   root_response? : Bytes,
 ) -> Unit {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   let requests = []
   @async.with_timeout(5000, () => {
@@ -195,7 +195,7 @@ async test "duplicate Location headers are not a single attachment URL" {
 
 ///|
 async test "attachment reads do not follow a Location to another loopback listener" {
-  let target = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let target = listen_loopback_http()
   let location = "http://\{target.local_addr()}/private-marker-target"
   with_groups(
     (_, conn) => conn.send_response(200, "unexpected redirected request"),
@@ -288,7 +288,7 @@ async test "conflicting attachment 302 and 503 take priority without retry, rebi
 async test "same-instance 503 retries the attachment resource or publishes a shared long cooldown" {
   for view in [false, true] {
     for delay in [0, 45] {
-      let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+      let server = listen_loopback_http()
       let mut attempts = 0
       with_groups(
         (req, conn) => {

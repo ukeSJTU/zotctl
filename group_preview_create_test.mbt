@@ -4,7 +4,7 @@ async fn with_group_create_preview(
   run : async (@zotctl.Client, Array[String]) -> Unit,
   root_instance~ : (Int32) -> String = _ => "preview-fixture",
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   defer server.close()
   let paths = []
   @async.with_timeout(5000, () => {

@@ -6,7 +6,7 @@ async fn with_note_update_service(
   secret~ : String = "Secret1234",
   remember~ : Bool = false,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let requests = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {

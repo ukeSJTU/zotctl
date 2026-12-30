@@ -42,7 +42,7 @@ async fn create_service(
     creation_fixture_lock.acquire()
   }
   defer (if !nested { creation_fixture_lock.release() })
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let paths = []
   let tokens = []
   let payloads = []

@@ -4,7 +4,7 @@ async fn with_raw_group_service(
   run : async (@zotctl.Client, Array[String]) -> Unit,
   inspect_detail? : (String) -> Unit raise,
 ) -> Unit {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   let requests = []
   @async.with_timeout(5000, () => {
@@ -486,7 +486,7 @@ async test "Z012 discovery failure retains the root diagnostic and stops before 
 
 ///|
 async test "Z012 same-instance 503 with long Retry-After blocks a new client without requests" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let base_url = "http://\{server.local_addr()}/api/"
   with_groups(
     (req, conn) => {

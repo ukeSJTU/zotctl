@@ -144,7 +144,7 @@ async fn with_upload_server(
   handler : async (@http.RequestHeader, @http.ServerConnection) -> Unit,
   run : async (String) -> Unit,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   @async.with_task_group(group => {
     group.spawn_bg(no_wait=true, () => {
       server.run_forever((req, conn) => handler(req, conn))

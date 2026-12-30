@@ -199,7 +199,7 @@ async test "group Notes::preview_update classifies instance headers before a sta
     ),
   ]
   for (status, instance_header, matches_reason, item_key) in cases {
-    let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+    let server = listen_loopback_tcp()
     defer server.close()
     let mut detail_attempts = 0
     let audited = @async.Semaphore(1, initial_value=0)

@@ -301,7 +301,7 @@ async test "Z046 all children advance by received rows without growing the bound
 
 ///|
 async test "Z046 nonempty, empty and all children pages cannot be conditional list caches" {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let live_path = "\{GROUP_A_ITEMS}/ABCD2345/children?start=2&limit=5&sort=title&direction=asc&since=9007199254740995"
   let empty_path = "\{GROUP_A_ITEMS}/BBBB2345/children\{DEFAULT_ITEM_PAGE}"
   let all_path = "\{GROUP_A_ITEMS}/ABCD2345/children?start=0&limit=100&sort=dateModified&direction=desc"

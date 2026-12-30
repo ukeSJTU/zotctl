@@ -17,7 +17,7 @@ async fn with_note_client(
   run : async (@zotctl.Client, Array[@http.RequestHeader]) -> Unit,
   root? : async (@http.ServerConnection) -> Unit,
 ) -> Unit {
-  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_http()
   let requests = []
   @async.with_task_group() <| group => {
     group.spawn_bg(no_wait=true) <| () => {
@@ -615,7 +615,7 @@ async fn raw_note_root(server : @socket.TcpServer) -> Unit {
 
 ///|
 async test "note update rejects missing instance headers before a stalled body or retry" {
-  let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let server = listen_loopback_tcp()
   defer server.close()
   let mut detail_attempts = 0
   @async.with_task_group() <| group => {
