@@ -1,0 +1,62 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_doi_example_dependencies(
+  source : String,
+  target : String,
+) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let from = source + "/" + name
+    let to = target + "/" + name
+    match @fs.kind(from, follow_symlink=false) {
+      Directory => copy_doi_example_dependencies(from, to)
+      Regular => @fs.write_binary(to, @fs.read_binary(from))
+      _ => fail("unexpected fixture dependency entry")
+    }
+  }
+}
+
+///|
+async test "independent DOI SDK example runs without Zotero or a valid online DOI" {
+  let root = @fs.tmpdir(prefix="zotctl-doi-example-")
+  defer @fs.remove(root, recursive=true)
+  let example = "/examples/doi_resolution"
+  for
+    dir in [
+      "", "/duplicates", "/doi", "/internal/credential", "/internal/httpdate", example,
+    ] {
+    if !dir.is_empty() {
+      @fs.mkdir(root + dir, recursive=true)
+    }
+    for name in @fs.readdir(".." + dir) {
+      if name is ("moon.mod" | "moon.pkg" | "moon.work") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let file = dir + "/" + name
+        @fs.write_binary(root + file, @fs.read_binary(".." + file))
+      }
+    }
+  }
+  copy_doi_example_dependencies("../.mooncakes", root + example + "/.mooncakes")
+  let run = @process.Cmd(
+    "moon",
+    ["run", "--target", "native", "--frozen", "--deny-warn", "."],
+    cwd=root + example,
+  ).run(stdout=Collect, stderr=Collect)
+  assert_eq(run.exit_code, 0, msg=run.stderr_text())
+  assert_eq(
+    run.stdout_text().trim().to_owned(),
+    "0: invalid DOI (no request)\n1: invalid DOI (no request)",
+  )
+}

@@ -1,0 +1,15 @@
+// Generated file, DON'T EDIT IT
+package "ukeSJTU/zotctl/internal/httpdate"
+
+// Values
+pub fn month_lengths(Int32) -> Array[Int32]
+
+pub fn retry_after_seconds(String, Int64) -> Int64?
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

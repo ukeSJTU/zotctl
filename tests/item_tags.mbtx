@@ -32,12 +32,12 @@ async fn copy_tag_deps(source : String, target : String) -> Unit {
 
 ///|
 async fn tag_release(root : String, base : String) -> String {
-  for dir in ["/cmd/zotctl", "/internal/credential", "/reading", "/duplicates"] {
+  for dir in ["/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates"] {
     @fs.mkdir(root + dir, recursive=true)
   }
   for
     dir in [
-      "", "/cmd/zotctl", "/internal/credential", "/reading", "/duplicates",
+      "", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading", "/duplicates",
     ] {
     for name in @fs.readdir(".." + dir) {
       if name

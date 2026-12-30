@@ -39,8 +39,7 @@ async fn sdk_case(body : String) -> Unit {
   defer @fs.remove(temp, recursive=true)
   let root = temp + "/sdk"
   copy_tag_sdk("..", root, false)
-  @fs.mkdir(root + "/internal")
-  copy_tag_sdk("../internal/credential", root + "/internal/credential", true)
+  copy_tag_sdk("../internal", root + "/internal", true)
   let consumer = temp + "/consumer"
   @fs.mkdir(consumer)
   copy_tag_sdk("../.mooncakes", consumer + "/.mooncakes", true)

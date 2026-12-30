@@ -105,7 +105,9 @@ fn Client::observe_cooldown(
     (seconds, now + seconds * 1000)
   } else {
     let utc = stamp / 1000
-    guard http_delay(header, utc) is Some(delay) else { return None }
+    guard @httpdate.retry_after_seconds(header, utc) is Some(delay) else {
+      return None
+    }
     (BigInt::from_int64(delay), BigInt::from_int64(utc + delay) * 1000)
   }
   let id = self.service

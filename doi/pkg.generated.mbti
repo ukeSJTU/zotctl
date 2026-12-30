@@ -1,0 +1,74 @@
+// Generated file, DON'T EDIT IT
+package "ukeSJTU/zotctl/doi"
+
+import {
+  "moonbitlang/core/bigint",
+  "moonbitlang/core/json",
+}
+
+// Values
+
+// Errors
+pub suberror ConfigurationError {
+  InvalidTimeout
+}
+
+// Types and methods
+pub struct Failure {
+  reason : FailureReason
+  source : Source?
+  http_status : Int32?
+  retry_after_seconds : @bigint.BigInt?
+}
+
+pub enum FailureReason {
+  InvalidInput
+  UnsafeDoiPath
+  HttpStatus
+  Cooldown
+  UnsupportedService
+  UntrustedRedirect
+  RedirectLoop
+  RedirectLimit
+  InvalidCsl
+  InvalidRecordDoi
+  DoiConflict
+  InvalidMediaType
+  BodyTooLarge
+  Transport
+  InvalidHttpResponse
+  Timeout
+}
+
+pub enum Outcome {
+  Resolved(Record)
+  Failed(Failure)
+}
+
+pub struct Record {
+  csl : @json.Json
+  source : Source
+}
+
+pub struct Resolution {
+  input_index : Int32
+  duplicate_of : Int32?
+  normalized_doi : String?
+  outcome : Outcome
+}
+
+type Resolver
+pub fn Resolver::new(timeout_ms? : Int32) -> Self raise ConfigurationError
+pub async fn Resolver::resolve(Self, String) -> Resolution
+pub async fn Resolver::resolve_many(Self, ArrayView[String]) -> Array[Resolution]
+
+pub enum Source {
+  DoiOrg
+  Crossref
+  DataCite
+}
+pub fn Source::host(Self) -> String
+
+// Type aliases
+
+// Traits

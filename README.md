@@ -2512,6 +2512,73 @@ cp -R .mooncakes/. examples/library_check/.mooncakes/
 (cd examples/library_check && moon run --frozen --target native --deny-warn .)
 ```
 
+## Resolve DOI metadata with the SDK
+
+Import `ukeSJTU/zotctl/doi` and construct `@doi.Resolver::new()`. Use
+`resolve(doi)` for one input or `resolve_many(inputs)` for a batch. No Zotero
+process, `Client`, library selection, grant, or credential store is needed.
+There is no CLI command for DOI resolution.
+
+Results keep zero-based `input_index` values and the normalized DOI, when
+available. In a batch, equivalent DOI spellings share one resolution and
+retry budget; `duplicate_of` points to the first input with that DOI. Metadata
+is not cached across calls, and editing one result does not change another.
+An invalid input makes no request. A DOI whose entire suffix is `.` or `..`
+is normalized but returns `UnsafeDoiPath` without a request: either spelling
+could be interpreted as a path segment even when percent-encoded.
+
+A valid, safely representable DOI requires network access and a Native runtime
+with working DNS and system TLS trust. The resolver sends the normalized DOI in
+a GET path to `https://doi.org/` with
+`Accept: application/vnd.citationstyles.csl+json` and standard HTTP protocol
+headers. It can follow DOI content negotiation to these exact agency routes:
+
+- Crossref: `https://api.crossref.org/v1/works/{same DOI}/transform`
+- DataCite: `https://data.crosscite.org/{same DOI}`
+
+Each target is validated and rebuilt before a new HTTPS connection, which
+verifies the peer hostname against system trust. Only 301, 302, 303, 307, and
+308 with one unambiguous absolute HTTPS `Location` are eligible. Redirects
+with a different DOI, ambiguous dot segments, a query or
+fragment, a non-default port, or credentials are not followed. Loops and more
+than five hops are rejected. Other agencies, publishers, relative redirects,
+and arbitrary routes are not supported. Nothing from the local Zotero API,
+including headers, library contents, or grants, is sent. The resolver does not
+use proxy settings, pass cookies, or provide a switch to disable TLS checks.
+
+`Resolved` provides the final trusted host (`record.source.host()`) and a
+single unmodified CSL JSON object. Accepted media types are
+`application/vnd.citationstyles.csl+json`, `application/csl+json`, and
+`application/json`. The body must be strict UTF-8 JSON without duplicate keys
+and contain a type and record identifier (a title, an id, or a DOI). Reading
+stops above 4 MiB of decoded data. A missing DOI in a valid record is allowed;
+a malformed or conflicting returned DOI is classified separately for review.
+This API does not map fields to Zotero or check whether a record is ready to
+import.
+
+A resolver allows two simultaneous HTTP attempts, shared by its batches and
+single calls. Each attempt has its own positive `timeout_ms` (default 10 s).
+Interrupted connections, timeouts, and HTTP 429, 502, 503, or 504 get at most
+two extra attempts across the entire redirect chain, after 500 ms and 1 s by
+default. Valid `Retry-After` seconds or HTTP dates (UTC) take precedence and
+pause only the affected service on that resolver. A request does not wait more
+than 30 s for a service cooldown; the failure can report remaining whole
+seconds rounded up. Cancellation stops queued work. Failures report typed
+reasons and known service/status information—not response bodies, raw
+redirect URLs, or underlying exception strings.
+
+The [independent SDK example](examples/doi_resolution/main.mbt) is offline.
+After installing this checkout's dependencies, run it in an isolated workspace
+using those dependencies:
+
+```sh
+moon test tests/doi_resolution.mbtx --deny-warn
+moon test doi --target native --deny-warn
+```
+
+The DOI tests exercise synthetic loopback traffic. They do not contact the
+real DOI foundation or agency services.
+
 ## Check for duplicate bibliographies
 
 ```sh

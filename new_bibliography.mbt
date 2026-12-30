@@ -265,7 +265,7 @@ fn valid_bibliography_date(date : StringView) -> Bool {
     month is (1..<=12) &&
     decimal(date[8:10]) is Some(day) &&
     day > 0 &&
-    day <= month_lengths(year)[month - 1] else {
+    day <= @httpdate.month_lengths(year)[month - 1] else {
     return false
   }
   length == 10 ||

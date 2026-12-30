@@ -15,7 +15,14 @@ let month_names : Array[String] = [
 ]
 
 ///|
-fn month_lengths(year : Int32) -> Array[Int32] {
+/// Gregorian month sizes in calendar order.
+///
+/// ```mbt check
+/// test {
+///   assert_eq(@httpdate.month_lengths(2024)[1], 29)
+/// }
+/// ```
+pub fn month_lengths(year : Int32) -> Array[Int32] {
   [
     31,
     if leap_year(year) {
@@ -105,9 +112,18 @@ fn rolling_year(
 }
 
 ///|
-// Normalize the two obsolete wire forms, then apply the same validation
-// (including weekday and month length) as for IMF-fixdate.
-fn http_delay(s : String, now : Int64) -> Int64? {
+/// Validate a UTC HTTP-date (including both obsolete wire formats) and
+/// return its delay in seconds from the given Unix timestamp, or zero if past.
+///
+/// ```mbt check
+/// test {
+///   assert_eq(
+///     @httpdate.retry_after_seconds("Thu, 01 Jan 2026 00:00:02 GMT", 1767225600L),
+///     Some(2L),
+///   )
+/// }
+/// ```
+pub fn retry_after_seconds(s : String, now : Int64) -> Int64? {
   if s.length() == 29 {
     return fixed_delay(s, now)
   }
@@ -167,4 +183,14 @@ fn fixed_delay(s : String, now : Int64) -> Int64? {
   let stamp = (days - 719162).to_int64() * 86400 +
     (hour * 3600 + minute * 60 + second).to_int64()
   Some(if stamp > now { stamp - now } else { 0L })
+}
+
+///|
+fn decimal(text : StringView) -> Int32? {
+  guard !text.is_empty() && text.iter().all(c => c is ('0'..<='9')) else {
+    return None
+  }
+  Some(@string.parse_int(text, radix=10)) catch {
+    _ => None
+  }
 }

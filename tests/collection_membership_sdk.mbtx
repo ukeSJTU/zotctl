@@ -31,17 +31,13 @@ async test "membership SDK cancellation after a dispatched POST leaves Unknown w
   defer @fs.remove(root, recursive=true)
   let consumer = root + "/examples/collection_membership"
   @fs.mkdir(consumer, recursive=true)
-  @fs.mkdir(root + "/internal")
   for name in @fs.readdir("..") {
     if (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) ||
       name is ("moon.mod" | "moon.pkg") {
       @fs.write_binary(root + "/" + name, @fs.read_binary("../" + name))
     }
   }
-  copy_membership_dependencies(
-    "../internal/credential",
-    root + "/internal/credential",
-  )
+  copy_membership_dependencies("../internal", root + "/internal")
   copy_membership_dependencies("../.mooncakes", consumer + "/.mooncakes")
   for name in ["moon.mod", "moon.pkg", "moon.work"] {
     @fs.write_binary(

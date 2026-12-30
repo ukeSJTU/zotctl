@@ -1,0 +1,24 @@
+import {
+  "ukeSJTU/zotctl/duplicates",
+  "ukeSJTU/zotctl/internal/httpdate",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/io",
+  "moonbitlang/core/async/os_error",
+  "moonbitlang/core/encoding/percent",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/core/buffer",
+}
+
+supported_targets = "+native"
+
+import {
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/compress/gzip",
+} for "wbtest"
+
+options(
+  "allow-experimental-packages": [ "moonbitlang/core/compress/gzip" ],
+)

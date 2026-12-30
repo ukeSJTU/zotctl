@@ -150,11 +150,7 @@ async fn build_upload_example(root : String) -> String {
       @fs.write_binary(root + "/" + name, @fs.read_binary("../" + name))
     }
   }
-  @fs.mkdir(root + "/internal")
-  copy_upload_dependencies(
-    "../internal/credential",
-    root + "/internal/credential",
-  )
+  copy_upload_dependencies("../internal", root + "/internal")
   copy_upload_dependencies("../.mooncakes", example + "/.mooncakes")
   let build = @process.Cmd(
     "moon",
