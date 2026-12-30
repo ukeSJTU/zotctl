@@ -9,8 +9,9 @@ The SDK and CLI can identify a local Zotero service. Use `library list` to
 discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
 library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
-and `search` to read items, [`tag list` and `tag get`](#browse-tags) to read
-tags, `export` to produce BibTeX, or [`import`](#import-zotero-json) to plan
+and `search` to read items, [`trash list`](#browse-the-trash) to inspect the
+trash, [`tag list` and `tag get`](#browse-tags) to read tags, `export` to
+produce BibTeX, or [`import`](#import-zotero-json) to plan
 and safely create bibliographies from editable Zotero JSON.
 Only `auth` and actual writes access the system credential store.
 
@@ -84,7 +85,7 @@ command options, environment, UTF-8 TOML, then defaults. All supplied
 values must be valid, even when overridden. No configuration is needed to
 run the demo. Status and auth use the connection settings without selecting
 a library. `library get`, `item get`, `item list`, `item children`, `search`, `export`,
-`note list/get`, `annotation list/get`, `import`, and `check` accept a group target. Without `--dry-run`, `note create`,
+`note list/get`, `annotation list/get`, `trash list`, `import`, and `check` accept a group target. Without `--dry-run`, `note create`,
 `note update`, `note append`, `item create`, `item update`, and `import` can write to the effective library without
 confirmation, including a shared group selected by the environment or
 configuration file. They do not fall back to the personal library. See the
@@ -1580,6 +1581,50 @@ pass a single page from `items.list(top=true)` to
 `items.list_if_modified(page, top=true)` with the same options and instance.
 The cached library version must be positive. Only a 304 means `NotModified`;
 a 200 returns `Modified(page)`, even for an empty page.
+
+## Browse the trash
+
+```sh
+zotctl trash list --library personal
+zotctl trash list --library "group:$GROUP_ID" --top --json
+zotctl trash list --start 10 --limit 5 --keys
+zotctl trash list --all --refs
+```
+
+A `direct` row has its own deletion marker. An `inherited` row has no such
+marker: a parent or, for an annotation, a supported ancestor brings it into
+the trash. The table's **Source** and JSON's `source_key` name the directly
+deleted item (the same key for a `direct` row). `--top` lists only top-level
+items; it excludes child items even if they were directly deleted. This read
+does not request authorization, and its result does not grant or imply that
+an item can be restored or permanently deleted independently.
+
+All four output modes read and validate the full selected scope first, then
+sort by descending object version and ascending ASCII key for ties. The
+usual start, limit and `--all` options apply; `--sort` and `--direction` are
+not supported. JSON and table output expose only the key, type, version and
+trash provenance for each row, not raw items or their content. `--refs` uses
+the normal selection format with instance, library, and observed personal
+account identity. Invalid ancestry, changes to the library version during
+pagination, or inconsistent service results fail the read without printing
+a partial result.
+
+In the SDK, `Items::list_trash` returns each original `Item` with `Direct` or
+`Inherited(ancestor_key)` evidence. `Items::trash_tags` checks the selected
+trash scope's direct item tags (including tags on inherited rows) against
+the service's `(name, type)` pairs, even when the tag service returns no
+rows. Missing tag arrays or deduplication that loses an evidenced `(name,
+type)` pair therefore fail verification. Tag counts are the service's
+reported counts, not counts in the selected trash scope. There is no CLI
+`trash tags` command.
+
+Run the [standalone SDK example](examples/trash_browse/main.mbt) against
+its own synthetic loopback fixture after preparing local dependencies:
+
+```sh
+(cd examples/trash_browse && moon run . --target native --release --deny-warn)
+moon test tests/trash.mbtx --target native --deny-warn
+```
 
 ## Browse collections
 

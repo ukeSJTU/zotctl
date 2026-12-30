@@ -124,7 +124,7 @@ pub async fn Items::scan_library_check(
         raise invalid
       }
       if reply.headers.get("Link") is Some(link) {
-        check_bibliography_link(link, request_url, page, limit, query.sort)
+        check_item_page_link(link, request_url, page, query.sort)
       }
       anchor = anchor.merge(page.personal_users)
       users = users.merge(page.personal_users)
@@ -244,13 +244,13 @@ fn scan_bibliography_aliases(
 }
 
 ///|
-fn check_bibliography_link(
+fn[T] check_item_page_link(
   header : String,
   request_url : String,
-  page : Page[Item],
-  limit : Int32,
+  page : Page[T],
   sort : String,
   include_trashed~ : Bool = false,
+  strict_relations~ : Bool = false,
   operation~ : String = SCAN_ACTIVE_BIBLIOGRAPHY,
 ) -> Unit raise ClientError {
   let invalid = diagnostic(InvalidResponse, operation~, status=200)
@@ -258,13 +258,16 @@ fn check_bibliography_link(
   let param = StringBuilder()
   let mut in_target = false
   let mut has_target = false
+  let mut has_relation = false
   let mut in_param = false
   let mut quoted = false
   let mut escaped = false
+  let mut param_had_escape = false
   let seen : Set[String] = Set([])
   // Local API clamps start to Total-Results and uses the current request's
   // limit for all relations, including on a short last page or after drift.
   let start = page.start.min(page.total)
+  let limit = page.limit.unwrap_or(page.total)
   let last = if start == 0 && limit >= page.total {
     page.start // Zotero echoes the original search params in this branch.
   } else if start == page.total {
@@ -273,38 +276,61 @@ fn check_bibliography_link(
     (page.total - 1) / limit * limit
   }
   fn check_parameter() -> Unit raise ClientError {
+    let parameter = param.to_string()
     if in_param &&
-      param.to_string()[:].split_once("=") is Some((name, value)) &&
+      parameter[:].split_once("=") is Some((name, value)) &&
       name.trim(chars=" \t").to_owned().to_lower() == "rel" {
       let value = value.trim(chars=" \t")
-      let relations = value
+      let quoted_value = value
         .strip_prefix("\"")
         .bind(inner => inner.strip_suffix("\""))
-        .unwrap_or(value)
+      let relations = quoted_value.unwrap_or(value)
+      if strict_relations {
+        guard !has_relation &&
+          !param_had_escape &&
+          !relations.is_empty() &&
+          relations.trim(chars=" ") == relations &&
+          (quoted_value is Some(_) || !relations.contains(" ")) else {
+          raise invalid
+        }
+      }
+      has_relation = true
       for word in relations.split(" ") {
+        if word.is_empty() {
+          continue
+        }
         let relation = word.to_owned().to_lower()
         let offset = match relation {
           "first" => Some(0)
           "prev" => if start > 0 { Some((start - limit).max(0)) } else { None }
           "last" => Some(last)
           "next" => page.next_start
-          _ => continue
+          "alternate" => continue
+          _ => {
+            guard !strict_relations else { raise invalid }
+            continue
+          }
         }
         guard seen.insert_and_check(relation) &&
           offset is Some(offset) &&
-          valid_bibliography_page_link(
+          valid_item_page_link(
             target.to_string(),
             request_url,
             offset,
-            limit,
+            page.limit,
             sort,
             include_trashed,
           ) else {
           raise invalid
         }
       }
+    } else if strict_relations &&
+      in_param &&
+      parameter.trim(chars=" \t").to_owned().to_lower() == "rel" {
+      raise invalid
     }
     param.reset()
+    param_had_escape = false
   }
   for c in header {
     if in_target {
@@ -321,6 +347,7 @@ fn check_bibliography_link(
         escaped = false
       } else if c == '\\' {
         escaped = true
+        param_had_escape = true
       } else {
         param.write_char(c)
         if c == '"' {
@@ -332,7 +359,9 @@ fn check_bibliography_link(
       check_parameter()
       in_param = c == ';'
       if c == ',' {
+        guard !strict_relations || has_relation else { raise invalid }
         has_target = false
+        has_relation = false
         target.reset()
       }
     } else if in_param {
@@ -347,14 +376,15 @@ fn check_bibliography_link(
   }
   guard has_target && !in_target && !quoted else { raise invalid }
   check_parameter()
+  guard !strict_relations || has_relation else { raise invalid }
 }
 
 ///|
-fn valid_bibliography_page_link(
+fn valid_item_page_link(
   target : String,
   request_url : String,
   offset : Int32,
-  limit : Int32,
+  limit : Int32?,
   sort : String,
   include_trashed : Bool,
 ) -> Bool {
@@ -367,10 +397,11 @@ fn valid_bibliography_page_link(
       link.port == request.port &&
       link.userinfo is None &&
       link.path == request.path &&
-      link.fragment is None &&
-      link.query is Some(query) else {
+      link.fragment is None else {
       return false
     }
+    guard limit is Some(limit) else { return link.query is None && offset == 0 }
+    guard link.query is Some(query) else { return false }
     let names : Set[String] = Set([])
     let mut linked_start = 0
     for pair in @url.decode_query(query) {

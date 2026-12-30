@@ -12,6 +12,8 @@ fn Request::requires_record_instance(self : Request) -> Bool {
   | TAG_DELETE
   | LIST_TAGS
   | LIST_ITEM_TAGS
+  | LIST_TRASH
+  | LIST_TRASH_TAGS
   | SCAN_ACTIVE_BIBLIOGRAPHY
   | SCAN_IMPORT) ||
   is_reading_record_operation(self.operation) ||

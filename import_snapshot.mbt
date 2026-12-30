@@ -145,11 +145,10 @@ async fn Items::scan_import_round(
       versions.clear()
     }
     if reply.headers.get("Link") is Some(link) {
-      check_bibliography_link(
+      check_item_page_link(
         link,
         url,
         page,
-        limit,
         query.sort,
         include_trashed=true,
         operation~,

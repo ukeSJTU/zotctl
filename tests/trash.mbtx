@@ -1,0 +1,461 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/json",
+}
+----
+
+///|
+fn main {
+
+}
+
+///|
+async fn copy_trash_deps(source : String, target : String) -> Unit {
+  @fs.mkdir(target)
+  for name in @fs.readdir(source) {
+    let input = source + "/" + name
+    let output = target + "/" + name
+    match @fs.kind(input, follow_symlink=false) {
+      Directory => copy_trash_deps(input, output)
+      Regular => @fs.write_binary(output, @fs.read_binary(input))
+      _ => fail("unexpected dependency entry")
+    }
+  }
+}
+
+///|
+async fn with_trash_cli(run : async (String, String) -> Unit) -> Unit {
+  let root = @fs.tmpdir(prefix="zotctl-trash-release-")
+  defer @fs.remove(root, recursive=true)
+  for
+    dir in [
+      "", "/cmd/zotctl", "/internal/credential", "/internal/httpdate", "/reading",
+      "/duplicates", "/doi", "/import",
+    ] {
+    if !dir.is_empty() {
+      @fs.mkdir(root + dir, recursive=true)
+    }
+    for name in @fs.readdir(".." + dir) {
+      if name
+        is ("moon.pkg"
+        | "moon.mod"
+        | "stage.c"
+        | "note_file.c"
+        | "attachment_file.c") ||
+        (name.has_suffix(".mbt") && !name.has_suffix("test.mbt")) {
+        let path = dir + "/" + name
+        @fs.write_binary(root + path, @fs.read_binary(".." + path))
+      }
+    }
+  }
+  @fs.write_binary(
+    root + "/cmd/zotctl/credentials.c",
+    @fs.read_binary("credential_fixture.c"),
+  )
+  copy_trash_deps("../.mooncakes", root + "/.mooncakes")
+  ignore(
+    @process.Cmd(
+      "moon",
+      ["build", "--target", "native", "--frozen", "--release", "--deny-warn"],
+      cwd=root,
+    ).run(),
+  )
+  let home = @fs.tmpdir(prefix="zotctl-trash-home-")
+  defer @fs.remove(home, recursive=true)
+  let config = home + "/zotctl.toml"
+  @fs.write_text(config, "library = \"group:7\"\nlimit = 10\n")
+  run(root + "/_build/native/release/build/cmd/zotctl/zotctl.exe", home)
+}
+
+///|
+async fn trash_cli(
+  executable : String,
+  home : String,
+  args : Array[String],
+  rows : Array[Json],
+  status~ : Int32 = 200,
+) -> (@process.ProcessResult, Array[String]) {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let paths = []
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": "",
+    "FIXTURE_LOAD": "A",
+    "FIXTURE_TERMINALS": "both",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let mut result = None
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever((req, conn) => {
+        paths.push(req.path)
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        for
+          header in [
+            "Authorization", "Zotero-API-Key", "Zotero-Write-Token", "Cookie",
+          ] {
+          assert_eq(req.headers.get(header), None)
+        }
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "trash-fixture",
+        }
+        if req.path == "/api/" {
+          conn.send_response(200, "Synthetic", extra_headers=headers)
+        } else {
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("trash-fixture"))
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          headers["Last-Modified-Version"] = "10"
+          headers["Total-Results"] = rows.length().to_string()
+          conn.send_response(status, "Synthetic", extra_headers=headers)
+          conn.text.write(Json::array(rows).stringify())
+        }
+        conn.end_response()
+      })
+    })
+    result = Some(
+      @process.Cmd(
+        executable,
+        [
+          "--config",
+          home + "/zotctl.toml",
+          "trash",
+          "list",
+          ..args,
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+        ],
+        cwd=home,
+        inherit_env=false,
+        extra_env=env,
+        accepted_exit_code=_ => true,
+      ).run(stdin=Empty, stdout=Collect, stderr=Collect),
+    )
+  })
+  let markers = @fs.readdir(home)
+  for marker in ["reads", "writes", "clears"] {
+    assert_false(markers.contains(marker))
+  }
+  (result.unwrap(), paths)
+}
+
+///|
+fn cli_trash_row(key : String, data : Json, version~ : Int32 = 7) -> Json {
+  {
+    "key": key,
+    "version": version,
+    "library": { "type": "group", "id": 7 },
+    "data": data,
+  }
+}
+
+///|
+const CLI_GROUP_TRASH = "/api/groups/7/items/trash?start=0&limit=100&sort=dateModified&direction=desc"
+
+///|
+async test "trash list displays direct and inherited provenance without credential access" {
+  with_trash_cli((executable, home) => {
+    let rows = [
+      cli_trash_row("BAAK2345", { "itemType": "book", "deleted": true }),
+      cli_trash_row("NATE2345", { "itemType": "note", "parentItem": "BAAK2345" }),
+    ]
+    let (result, paths) = trash_cli(executable, home, [], rows)
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let table = result.stdout_text()
+    assert_true(table.contains("BAAK2345") && table.contains("direct"))
+    assert_true(table.contains("NATE2345") && table.contains("inherited"))
+    assert_eq(result.stderr_binary(), b"")
+    assert_eq(paths, ["/api/", CLI_GROUP_TRASH])
+  })
+}
+
+///|
+async test "trash list table, JSON, keys and refs share the same sorted tied page" {
+  with_trash_cli((executable, home) => {
+    let rows = [
+      cli_trash_row("NATE2345", { "itemType": "note", "parentItem": "BAAK2345" }),
+      cli_trash_row(
+        "BAAK2345",
+        { "itemType": "book", "deleted": true },
+        version=8,
+      ),
+      cli_trash_row("FILE2345", {
+        "itemType": "attachment",
+        "parentItem": "BAAK2345",
+      }),
+    ]
+    let page = ["--start", "1", "--limit", "1"]
+    let (table, _) = trash_cli(executable, home, page, rows)
+    assert_eq(table.exit_code, 0, msg=table.stderr_text())
+    assert_true(table.stdout_text().contains("FILE2345"))
+    assert_false(table.stdout_text().contains("NATE2345"))
+    let (json, _) = trash_cli(executable, home, [..page, "--json"], rows)
+    assert_eq(json.exit_code, 0, msg=json.stderr_text())
+    assert_true(
+      @json.parse(json.stdout_text())
+      is {
+        "data": [
+          {
+            "key": "FILE2345",
+            "trash": "inherited",
+            "source_key": "BAAK2345",
+            ..
+          },
+        ],
+        "meta": {
+          "total": 3,
+          "start": 1,
+          "next_start": 2,
+          "library": "group:7",
+          ..
+        },
+        ..
+      },
+    )
+    let (keys, _) = trash_cli(executable, home, [..page, "--keys"], rows)
+    assert_eq(keys.exit_code, 0, msg=keys.stderr_text())
+    assert_eq(keys.stdout_text(), "FILE2345\n")
+    let (refs, _) = trash_cli(executable, home, [..page, "--refs"], rows)
+    assert_eq(refs.exit_code, 0, msg=refs.stderr_text())
+    assert_true(
+      @json.parse(refs.stdout_text())
+      is {
+        "data": ["FILE2345"],
+        "meta": {
+          "library": "group:7",
+          "server_id": "trash-fixture",
+          "schema_version": 1,
+          ..
+        },
+        ..
+      },
+    )
+  })
+}
+
+///|
+fn private_trash_rows() -> Array[Json] {
+  [
+    cli_trash_row("NATE2345", {
+      "itemType": "note",
+      "deleted": true,
+      "note": "<p>NOTE_SECRET</p>",
+      "title": "NOTE_SECRET",
+    }),
+    cli_trash_row("FILE2345", {
+      "itemType": "attachment",
+      "deleted": true,
+      "linkMode": "imported_file",
+      "contentType": "application/pdf",
+      "path": "/synthetic/PATH_SECRET",
+      "filename": "PATH_SECRET",
+    }),
+    cli_trash_row("MARK2345", {
+      "itemType": "annotation",
+      "parentItem": "FILE2345",
+      "annotationText": "MARK_SECRET",
+      "annotationComment": "MARK_SECRET",
+    }),
+    cli_trash_row("CTRL2345", {
+      "itemType": "future\u001b[32m\u009b\n\u202e\u2067\u2069kind",
+      "deleted": true,
+    }),
+  ]
+}
+
+///|
+async test "trash list table does not expose note HTML, attachment paths, annotation text or terminal controls" {
+  with_trash_cli((executable, home) => {
+    let (result, _) = trash_cli(executable, home, [], private_trash_rows())
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let table = result.stdout_text()
+    for key in ["NATE2345", "FILE2345", "MARK2345", "CTRL2345"] {
+      assert_true(table.contains(key))
+    }
+    for
+      text in [
+        "NOTE_SECRET", "PATH_SECRET", "MARK_SECRET", "\u001b", "\u009b", "\u202e",
+        "\u2067", "\u2069",
+      ] {
+      assert_false(table.contains(text))
+    }
+  })
+}
+
+///|
+async test "trash list JSON does not expose note HTML, attachment paths, annotation text or terminal controls" {
+  with_trash_cli((executable, home) => {
+    let (result, _) = trash_cli(
+      executable,
+      home,
+      ["--json"],
+      private_trash_rows(),
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let text = result.stdout_text()
+    for secret in ["NOTE_SECRET", "PATH_SECRET", "MARK_SECRET"] {
+      assert_false(text.contains(secret))
+    }
+    assert_true(
+      @json.parse(text)
+      is {
+        "data": [
+          { "key": "CTRL2345", "item_type": "future [32m     kind", .. },
+          { "key": "FILE2345", .. },
+          { "key": "MARK2345", .. },
+          { "key": "NATE2345", .. },
+        ],
+        ..
+      },
+    )
+  })
+}
+
+///|
+async test "trash list help is offline and explains top and inherited trash" {
+  with_trash_cli((executable, home) => {
+    let (result, paths) = trash_cli(executable, home, ["--help"], [])
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let help = result.stdout_text()
+    for
+      term in [
+        "--top", "child items are excluded", "no deletion marker of its own", "directly deleted parent or supported ancestor",
+        "--json", "--keys", "--refs",
+      ] {
+      assert_true(help.contains(term), msg=help)
+    }
+    for term in ["--sort", "--direction"] {
+      assert_false(help.contains(term), msg=help)
+    }
+    assert_true(paths.is_empty())
+  })
+}
+
+///|
+async test "trash list top displays an empty successful table or pipe result" {
+  with_trash_cli((executable, home) => {
+    let (table, paths) = trash_cli(executable, home, ["--top"], [])
+    assert_eq(table.exit_code, 0, msg=table.stderr_text())
+    assert_true(table.stdout_text().contains("Source"))
+    assert_eq(table.stderr_binary(), b"")
+    assert_eq(paths, [
+      "/api/", "/api/groups/7/items/trash/top?start=0&limit=100&sort=dateModified&direction=desc",
+    ])
+    let (keys, _) = trash_cli(executable, home, ["--top", "--keys"], [])
+    assert_eq(keys.exit_code, 0, msg=keys.stderr_text())
+    assert_eq(keys.stdout_binary(), b"")
+  })
+}
+
+///|
+async test "trash list fails without partial stdout when a later row lacks trash evidence" {
+  with_trash_cli((executable, home) => {
+    let rows = [
+      cli_trash_row("BAAK2345", { "itemType": "book", "deleted": true }),
+      cli_trash_row("NATE2345", {
+        "itemType": "note",
+        "note": "UNTRUSTED_ERROR_BODY",
+      }),
+    ]
+    let (result, _) = trash_cli(
+      executable,
+      home,
+      ["--json", "--limit", "1"],
+      rows,
+    )
+    assert_eq(result.exit_code, 1, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_false(result.stderr_text().contains("UNTRUSTED_ERROR_BODY"))
+    assert_true(
+      @json.parse(result.stderr_text())
+      is { "error": { "code": "INVALID_RESPONSE", "http_status": 200, .. }, .. },
+    )
+  })
+}
+
+///|
+async test "trash list rejects conflicting output modes and page arguments offline" {
+  with_trash_cli((executable, home) => {
+    for
+      pair in [
+        ["--keys", "--refs"],
+        ["--refs", "--json"],
+        ["--keys", "--json"],
+        ["--all", "--limit", "1"],
+        ["--sort", "title"],
+        ["--direction", "asc"],
+      ] {
+      let (result, paths) = trash_cli(executable, home, pair, [])
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_binary(), b"")
+      assert_true(paths.is_empty())
+    }
+  })
+}
+
+///|
+async test "trash list --refs preserves observed personal account identity" {
+  with_trash_cli((executable, home) => {
+    let row : Json = {
+      "key": "BAAK2345",
+      "version": 7,
+      "library": { "type": "user", "id": 42 },
+      "data": { "itemType": "book", "deleted": true },
+    }
+    let (result, paths) = trash_cli(
+      executable,
+      home,
+      ["--library", "personal", "--refs"],
+      [row],
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": ["BAAK2345"],
+        "meta": { "library": "personal", "user_id": 42, .. },
+        ..
+      },
+    )
+    assert_eq(paths, [
+      "/api/", "/api/users/0/items/trash?start=0&limit=100&sort=dateModified&direction=desc",
+    ])
+  })
+}
+
+///|
+async test "trash list maps a service failure to read-only exit and stderr diagnostics" {
+  with_trash_cli((executable, home) => {
+    let (result, paths) = trash_cli(
+      executable,
+      home,
+      ["--json"],
+      [],
+      status=501,
+    )
+    assert_eq(result.exit_code, 1, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is {
+        "error": { "code": "UNSUPPORTED_VERSION", "http_status": 501, .. },
+        ..
+      },
+    )
+    assert_eq(paths, ["/api/", CLI_GROUP_TRASH])
+  })
+}

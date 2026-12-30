@@ -777,6 +777,7 @@ pub async fn Items::get_if_modified(Self, ItemKey, Item) -> ConditionalRead[Item
 pub async fn Items::get_many(Self, Array[String]) -> LookupReport
 pub async fn Items::list(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> Page[Item]
 pub async fn Items::list_if_modified(Self, Page[Item], start? : Int32, limit? : Int32, top? : Bool, keyword? : String, sort? : String, direction? : String, since? : Int64) -> ConditionalRead[Page[Item]]
+pub async fn Items::list_trash(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool) -> Page[TrashEntry]
 pub async fn Items::patch_or_create(Self, ItemKey, ItemCreationConsent, ItemPatch, item_type? : String) -> KeyedItemPreview
 pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePreview
@@ -787,6 +788,7 @@ pub async fn Items::scan_import(Self, with_schema? : Bool, track_records? : Bool
 pub async fn Items::scan_library_check(Self, files? : Bool, doi? : Bool, item_type? : String) -> LibraryCheckSnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
+pub async fn Items::trash_tags(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool) -> Page[Tag]
 
 type KeyedItemOperation
 pub fn KeyedItemOperation::report(Self) -> KeyedItemReport
@@ -1129,6 +1131,16 @@ pub async fn Tags::delete(Self, Array[String]) -> TagDeletePreview
 pub async fn Tags::get(Self, String) -> Tag
 pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 pub async fn Tags::remove_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
+
+pub struct TrashEntry {
+  item : Item
+  source : TrashSource
+}
+
+pub enum TrashSource {
+  Direct
+  Inherited(ItemKey)
+}
 
 pub struct UnconfirmedAnnotationWrite {
   server_id : ServerId

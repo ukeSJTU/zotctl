@@ -54,6 +54,7 @@ fn command() -> @clap.Command {
   .subcommand(library_command())
   .subcommand(collection_command())
   .subcommand(tag_command())
+  .subcommand(trash_command())
   .subcommand(note_command())
   .subcommand(annotation_command())
   .subcommand(attachment_command())
@@ -571,6 +572,7 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
+    Some(("trash", trash)) => run_trash_list(trash.subcommand().unwrap().1)
     Some(("tag", tag)) => {
       let (action, options) = tag.subcommand().unwrap()
       match action {
