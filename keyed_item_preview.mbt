@@ -433,6 +433,37 @@ async fn Items::keyed_item_version_table(
   actual : Int64?,
   expected : ObjectVersion?,
 ) -> (Int64, (ItemKey, Int64)?) {
+  let (version, versions) = self.read_write_item_versions(
+    actual,
+    KEYED_ITEM,
+    item_key=key,
+  )
+  guard versions.get(key.0) == expected.map(v => v.0) else {
+    raise diagnostic(
+      VersionConflict,
+      operation=KEYED_ITEM,
+      status=200,
+      item_key=key,
+    )
+  }
+  let witness = for name, version in versions {
+    if name != key.0 {
+      break Some((ItemKey(name), version))
+    }
+  } nobreak {
+    None
+  }
+  (version, witness)
+}
+
+///|
+async fn Items::read_write_item_versions(
+  self : Items,
+  actual : Int64?,
+  operation : String,
+  item_key? : ItemKey,
+  catalog_version? : Int32,
+) -> (Int64, Map[String, Int64]) {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
   let path = self.library.target_id().collection_api_path(actual)
@@ -440,58 +471,46 @@ async fn Items::keyed_item_version_table(
     {
       url: client.url + path + "/items?includeTrashed=1&format=versions",
       headers,
-      operation: KEYED_ITEM,
+      operation,
       require_instance_on_success: true,
     },
     strict_instance=true,
+    catalog_version?,
   )
   let status = reply.status
-  let invalid = diagnostic(
-    InvalidResponse,
-    operation=KEYED_ITEM,
-    status~,
-    item_key=key,
-  )
+  let invalid = diagnostic(InvalidResponse, operation~, status~, item_key?)
   guard reply.headers.get("Zotero-Server-ID") == Some(server_id.0) else {
     raise invalid
   }
   guard status == 200 else {
     let reason : Reason = match status {
+      400 if operation == TRASH_WRITE &&
+        self.library.target_id() is Personal &&
+        actual.unwrap_or(0L) > 0L => LibraryMismatch
       401 => AuthRequired
       403 => ReadOnly
       404 => NotFound
       _ => HttpError
     }
-    raise diagnostic(reason, operation=KEYED_ITEM, status~, item_key=key)
+    raise diagnostic(reason, operation~, status~, item_key?)
   }
-  let version = collection_version(reply, KEYED_ITEM)
+  let version = collection_version(reply, operation)
   let body = parse_creation_report(reply.body) catch { _ => raise invalid }
   guard body is Object(versions) &&
     reply.headers.get("Total-Results") is Some(total) &&
     decimal(total) == Some(versions.length()) else {
     raise invalid
   }
-  let mut witness = None
-  let mut observed = None
+  let parsed : Map[String, Int64] = Map([])
   for name, value in versions {
-    let row_key = ItemKey::parse(name) catch { _ => raise invalid }
+    ignore(ItemKey::parse(name)) catch {
+      _ => raise invalid
+    }
     let row_version = nonnegative(value) catch { _ => raise invalid }
     guard row_version > 0L && row_version <= version else { raise invalid }
-    if name == key.0 {
-      observed = Some(row_version)
-    } else if witness is None {
-      witness = Some((row_key, row_version))
-    }
+    parsed[name] = row_version
   }
-  guard observed == expected.map(v => v.0) else {
-    raise diagnostic(
-      VersionConflict,
-      operation=KEYED_ITEM,
-      status~,
-      item_key=key,
-    )
-  }
-  (version, witness)
+  (version, parsed)
 }
 
 ///|

@@ -783,11 +783,15 @@ pub async fn Items::preview_create(Self, NewItem) -> CreatePreview
 pub async fn Items::preview_update(Self, ItemKey, ItemPatch) -> ItemUpdatePreview
 pub async fn Items::preview_update_many(Self, Array[ItemKey], ItemPatch, personal_user_id? : Int64) -> ItemUpdatePreview
 pub async fn Items::put_or_create(Self, ItemKey, ItemReplacementConsent, NewItem) -> KeyedItemPreview
+pub async fn Items::restore(Self, ItemKey) -> TrashWritePreview
+pub async fn Items::restore_many(Self, Array[ItemKey], personal_user_id? : Int64) -> TrashWritePreview
 pub async fn Items::scan_active_bibliography(Self) -> BibliographySnapshot
 pub async fn Items::scan_import(Self, with_schema? : Bool, track_records? : Bool) -> ImportSnapshot
 pub async fn Items::scan_library_check(Self, files? : Bool, doi? : Bool, item_type? : String) -> LibraryCheckSnapshot
 pub async fn Items::search(Self, ItemQuery, start? : Int32, limit? : Int32, all? : Bool) -> Page[Item]
 pub async fn Items::tags(Self, top? : Bool, query? : String, starts_with? : Bool, item_query? : String, item_query_mode? : String, item_tags? : Array[String], item_type? : String, item_keys? : Array[ItemKey], start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
+pub async fn Items::trash(Self, ItemKey) -> TrashWritePreview
+pub async fn Items::trash_many(Self, Array[ItemKey], personal_user_id? : Int64) -> TrashWritePreview
 pub async fn Items::trash_tags(Self, start? : Int32, limit? : Int32, all? : Bool, top? : Bool) -> Page[Tag]
 
 type KeyedItemOperation
@@ -1132,6 +1136,12 @@ pub async fn Tags::get(Self, String) -> Tag
 pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 pub async fn Tags::remove_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
 
+pub enum TrashDisposition {
+  ChangeDirectFlag
+  InheritedOnly
+  AlreadySatisfied
+}
+
 pub struct TrashEntry {
   item : Item
   source : TrashSource
@@ -1140,6 +1150,49 @@ pub struct TrashEntry {
 pub enum TrashSource {
   Direct
   Inherited(ItemKey)
+}
+
+pub struct TrashWriteEntry {
+  index : Int32
+  key : ItemKey
+  original_version : ObjectVersion
+  item_type : String
+  was_deleted : Bool
+  will_be_deleted : Bool
+  parent_key : ItemKey?
+  parent_was_deleted : Bool
+  parent_will_be_deleted : Bool?
+  native_group_attachment_last_read_possible : Bool
+  disposition : TrashDisposition
+}
+
+type TrashWriteOperation
+pub fn TrashWriteOperation::report(Self) -> TrashWriteReport
+pub fn TrashWriteOperation::report_redactions(Self) -> ItemUpdateRedactions?
+pub async fn TrashWriteOperation::submit(Self, grant? : Authorization, authorize? : async () -> Authorization) -> TrashWriteReport
+
+pub struct TrashWritePreview {
+  server_id : ServerId
+  library : LibraryId
+  library_version : LibraryVersion
+  entries : ReadOnlyArray[TrashWriteEntry]
+  // private fields
+}
+pub fn TrashWritePreview::operation(Self) -> TrashWriteOperation
+
+pub struct TrashWriteReport {
+  server_id : ServerId
+  library : LibraryId
+  dispatched : Bool
+  has_batch_results : Bool
+  stopped : Failure?
+  entries : ReadOnlyArray[TrashWriteResult]
+}
+
+pub struct TrashWriteResult {
+  entry : TrashWriteEntry
+  outcome : ItemUpdateOutcome
+  check : ItemUpdateCheck
 }
 
 pub struct UnconfirmedAnnotationWrite {

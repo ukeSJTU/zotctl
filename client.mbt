@@ -73,6 +73,11 @@ fn Request::rejects_malformed_headers(self : Request) -> Bool {
 }
 
 ///|
+fn schema_response_version(headers : @http.Headers) -> Int32? {
+  headers.get("Zotero-Schema-Version").bind(value => decimal(value))
+}
+
+///|
 async fn get(
   req : Request,
   timeout : Int32,
@@ -87,8 +92,19 @@ async fn get(
     status = Some(header.code)
     let instance = header.headers.get("Zotero-Server-ID")
     if header.code == 200 && catalog_version is Some(expected) {
-      guard header.headers.get("Zotero-Schema-Version") is Some(value) &&
-        decimal(value) == Some(expected) else {
+      let observed = schema_response_version(header.headers)
+      if observed != Some(expected) {
+        if req.operation == TRASH_WRITE &&
+          req.headers.get("Zotero-Server-ID") is Some(bound) &&
+          instance is Some(actual) &&
+          valid_record_instance(actual) {
+          if actual != bound {
+            raise diagnostic(InstanceChanged, status?, operation=req.operation)
+          }
+          if observed is Some(_) {
+            raise diagnostic(VersionConflict, status?, operation=req.operation)
+          }
+        }
         raise diagnostic(InvalidResponse, status?, operation=req.operation)
       }
     }
@@ -383,7 +399,10 @@ async fn Client::read(
         if @async.is_being_cancelled() {
           raise e
         }
-        if e is ClientError({ reason: InstanceChanged | HttpError, .. }) ||
+        if e
+          is ClientError(
+            { reason: InstanceChanged | VersionConflict | HttpError, .. },
+          ) ||
           (
             (req.require_instance_on_success || req.rejects_malformed_headers()) &&
             e is ClientError({ reason: InvalidResponse, .. })

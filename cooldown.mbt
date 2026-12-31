@@ -6,6 +6,32 @@ let deadlines : Map[String, BigInt] = Map([])
 let private_cooldown_deadlines : Map[String, BigInt] = Map([])
 
 ///|
+// Authorization callbacks may discover the service through another client.
+// Scope the privacy rule to the service and callback lifetime, not its instance.
+let authorization_cooldown_scopes : Map[String, Int32] = Map([])
+
+///|
+async fn[T] Client::with_private_authorization_cooldown(
+  self : Client,
+  acquire : async () -> T,
+) -> T {
+  let service = self.service
+  authorization_cooldown_scopes[service] = authorization_cooldown_scopes
+    .get(service)
+    .unwrap_or(0) +
+    1
+  defer {
+    let count = authorization_cooldown_scopes[service]
+    if count == 1 {
+      authorization_cooldown_scopes.remove(service)
+    } else {
+      authorization_cooldown_scopes[service] = count - 1
+    }
+  }
+  acquire()
+}
+
+///|
 fn Client::with_cooldown_privacy(
   self : Client,
   hide : (BigInt) -> Bool,
@@ -24,7 +50,9 @@ fn Client::hides_cooldown(
   seconds : BigInt,
   extra : ((BigInt) -> Bool)?,
 ) -> Bool {
-  (self.cooldown_privacy)(seconds) || (extra is Some(hide) && hide(seconds))
+  authorization_cooldown_scopes.contains(self.service) ||
+  (self.cooldown_privacy)(seconds) ||
+  (extra is Some(hide) && hide(seconds))
 }
 
 ///|

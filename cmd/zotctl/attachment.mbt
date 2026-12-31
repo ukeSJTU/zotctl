@@ -7,7 +7,7 @@ fn attachment_usage(args : Array[String]) -> String? {
       arg if arg.has_prefix("-") => continue i + 1
       "attachment" =>
         break Some(
-          "Usage: zotctl attachment <list|get|path|open|create|link|update> [OPTIONS]\n",
+          "Usage: zotctl attachment <list|get|path|open|create|link|update|trash> [OPTIONS]\n",
         )
       "open" =>
         break Some("Usage: zotctl open PARENT [--attachment KEY] [OPTIONS]\n")
@@ -23,6 +23,7 @@ fn attachment_command() -> @clap.Command {
   @clap.Command::new("attachment")
   .about("Inspect and manage local Zotero attachment records")
   .subcommand_required(true)
+  .subcommand(trash_write_command(false, "attachments"))
   .subcommand(
     local_options(
       @clap.Command::new("create")
@@ -216,6 +217,9 @@ async fn run_attachment(command : @clap.ArgMatches) -> Unit {
   }
   if action == "update" {
     return run_attachment_update(options)
+  }
+  if action == "trash" {
+    return run_trash_write(options, false, Some("attachment"))
   }
   if action == "list" {
     return run_attachment_list(options)

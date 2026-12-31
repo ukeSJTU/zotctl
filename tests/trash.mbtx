@@ -459,3 +459,925 @@ async test "trash list maps a service failure to read-only exit and stderr diagn
     assert_eq(paths, ["/api/", CLI_GROUP_TRASH])
   })
 }
+
+///|
+async fn trash_write_cli(
+  executable : String,
+  home : String,
+  args : Array[String],
+  respond : async (
+    @http.RequestHeader,
+    @http.ServerConnection,
+    Map[@http.CaseInsensitiveString, String],
+  ) -> Json?,
+  input~ : String = "",
+  instance~ : String = "trash-fixture",
+  root_schema~ : () -> String = () => "44",
+) -> @process.ProcessResult {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": "",
+    "FIXTURE_LOAD": "A",
+    "FIXTURE_TERMINALS": "both",
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let mut result = None
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever((req, conn) => {
+        let headers : Map[@http.CaseInsensitiveString, String] = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": instance,
+        }
+        let body = if req.meth is Get && req.path == "/api/" {
+          headers["Zotero-Schema-Version"] = root_schema()
+          None
+        } else {
+          respond(req, conn, headers)
+        }
+        conn.send_response(200, "Synthetic", extra_headers=headers)
+        if body is Some(value) {
+          conn.text.write(value.stringify())
+        }
+        conn.end_response()
+      })
+    })
+    @fs.write_text(home + "/input", input)
+    result = Some(
+      @process.Cmd(
+        executable,
+        [
+          "--config",
+          home + "/zotctl.toml",
+          ..args,
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+        ],
+        cwd=home,
+        inherit_env=false,
+        extra_env=env,
+        accepted_exit_code=_ => true,
+      ).run(stdin=FromFile(home + "/input"), stdout=Collect, stderr=Collect),
+    )
+  })
+  result.unwrap()
+}
+
+///|
+async test "note trash dry-run projects only direct flag and no credentials in a real process" {
+  with_trash_cli((executable, home) => {
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["note", "trash", "NATE2345", "--dry-run", "--json"],
+      (req, conn, headers) => {
+        assert_true(req.meth is Get)
+        assert_eq(conn.read_all(), b"")
+        assert_eq(req.headers.get("Zotero-API-Key"), None)
+        match req.path {
+          "/api/groups/7/items/NATE2345" => {
+            headers["Last-Modified-Version"] = "7"
+            Some(
+              cli_trash_row("NATE2345", {
+                "itemType": "note",
+                "note": "<p>private fixture</p>",
+                "tags": [],
+                "collections": [],
+                "relations": {},
+              }),
+            )
+          }
+          "/api/groups/7/items?includeTrashed=1&format=versions" => {
+            headers["Last-Modified-Version"] = "9"
+            headers["Total-Results"] = "1"
+            Some({ "NATE2345": 7 })
+          }
+          _ => fail("unexpected CLI preview request: \{req.path}")
+        }
+      },
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "key": "NATE2345",
+          "was_deleted": False,
+          "will_be_deleted": True,
+          ..
+        },
+        "meta": { "dry_run": True, .. },
+        ..
+      },
+    )
+    assert_false(result.stdout_text().contains("private fixture"))
+    for marker in ["reads", "writes", "clears"] {
+      assert_false(@fs.readdir(home).contains(marker))
+    }
+  })
+}
+
+///|
+async test "all four trash write help pages disclose direct flags and native side effects offline" {
+  with_trash_cli((executable, home) => {
+    for
+      (command, action) in [
+        ("item", "trash"),
+        ("note", "trash"),
+        ("attachment", "trash"),
+        ("trash", "restore"),
+      ] {
+      let result = trash_write_cli(
+        executable,
+        home,
+        [command, action, "--help"],
+        (_, _, _) => fail("help used network"),
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      let help = result.stdout_text()
+      for
+        word in [
+          "--stdin", "--dry-run", "--json", "direct", "inherited", "stored files",
+          "merge-tracking", "lastRead", "not exhaustive", "not atomic",
+        ] {
+        assert_true(
+          help.contains(word),
+          msg="\{command} \{action} help missing \{word}",
+        )
+      }
+    }
+  })
+}
+
+///|
+async test "true process trash and restore use one keyed POST each and leave the note body unchanged" {
+  with_trash_cli((executable, home) => {
+    let version = Ref(7)
+    let deleted = Ref(false)
+    let writes = Ref(0)
+    fn row() -> Json {
+      let data : Map[String, Json] = {
+        "itemType": "note",
+        "note": "<p>private body</p>",
+        "tags": Json::array([]),
+        "collections": Json::array([]),
+        "relations": Json::object(Map([])),
+      }
+      if deleted.val {
+        data["deleted"] = Json::boolean(true)
+      }
+      cli_trash_row("NATE2345", Json::object(data), version=version.val)
+    }
+    async fn respond(
+      req : @http.RequestHeader,
+      conn : @http.ServerConnection,
+      headers : Map[@http.CaseInsensitiveString, String],
+    ) -> Json? {
+      match (req.meth, req.path) {
+        (Get, "/api/groups/7/items/NATE2345") => {
+          headers["Last-Modified-Version"] = version.val.to_string()
+          Some(row())
+        }
+        (Get, "/api/groups/7/items?includeTrashed=1&format=versions") => {
+          headers["Last-Modified-Version"] = version.val.to_string()
+          headers["Total-Results"] = "1"
+          Some({ "NATE2345": version.val })
+        }
+        (Post, "/api/local/authorize") => {
+          ignore(conn.read_all())
+          Some({ "key": "SyntheticTrashGrant", "remember": false })
+        }
+        (Post, "/api/groups/7/items") => {
+          assert_eq(
+            req.headers.get("If-Unmodified-Since-Version"),
+            Some(version.val.to_string()),
+          )
+          assert_eq(req.headers.get("Zotero-Server-ID"), Some("trash-fixture"))
+          assert_eq(
+            req.headers.get("Zotero-API-Key"),
+            Some("SyntheticTrashGrant"),
+          )
+          assert_eq(req.headers.get("Zotero-API-Version"), Some("3"))
+          assert_eq(@json.parse(conn.text.read_all()), [
+            {
+              "key": "NATE2345",
+              "version": version.val,
+              "deleted": !deleted.val,
+            },
+          ])
+          writes.val += 1
+          version.val += 1
+          deleted.val = !deleted.val
+          headers["Last-Modified-Version"] = version.val.to_string()
+          Some({
+            "successful": { "0": row() },
+            "success": { "0": "NATE2345" },
+            "unchanged": {},
+            "failed": {},
+          })
+        }
+        _ => fail("unexpected trash write request: \{req.path}")
+      }
+    }
+    for
+      (commands, will_be_deleted) in [
+        (["item", "trash"], true),
+        (["trash", "restore"], false),
+      ] {
+      let result = trash_write_cli(
+        executable,
+        home,
+        [..commands, "NATE2345", "--json"],
+        respond,
+      )
+      assert_eq(result.exit_code, 0, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stdout_text())
+        is {
+          "data": { "status": String(status), "will_be_deleted": flag, .. },
+          ..
+        } &&
+        status ==
+        (if will_be_deleted { "trashed" } else { "restored_direct_flag" }) &&
+        flag == Json::boolean(will_be_deleted),
+      )
+      assert_false(
+        result.stdout_text().contains("private body") ||
+        result.stdout_text().contains("SyntheticTrashGrant"),
+      )
+      let readback = trash_write_cli(
+        executable,
+        home,
+        ["note", "get", "NATE2345", "--json"],
+        respond,
+      )
+      assert_eq(readback.exit_code, 0, msg=readback.stderr_text())
+      assert_true(readback.stdout_text().contains("private body"))
+      assert_true(deleted.val == will_be_deleted)
+    }
+    assert_eq(writes.val, 2)
+  })
+}
+
+///|
+async test "trash stdin rejects non-ref and other-library selections before target lookup" {
+  with_trash_cli((executable, home) => {
+    for
+      input in [
+        "NATE2345\n", "{\"data\":[\"NATE2345\"]", "{\"data\":[\"NATE2345\"],\"meta\":{\"schema_version\":1,\"server_id\":\"trash-fixture\",\"library\":\"group:8\"}}",
+      ] {
+      let result = trash_write_cli(
+        executable,
+        home,
+        ["item", "trash", "--stdin", "--json"],
+        (_, _, _) => fail("invalid selection must precede target lookup"),
+        input~,
+      )
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_binary(), b"")
+    }
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async fn cli_trash_note_fixture(
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  headers : Map[@http.CaseInsensitiveString, String],
+  deleted~ : Bool = false,
+) -> Json? {
+  assert_true(req.meth is Get)
+  assert_eq(conn.read_all(), b"")
+  match req.path {
+    "/api/groups/7/items/NATE2345" => {
+      headers["Last-Modified-Version"] = "7"
+      Some(
+        cli_trash_row("NATE2345", {
+          "itemType": "note",
+          "deleted": deleted,
+          "note": "<p>private body</p>",
+          "tags": [],
+          "collections": [],
+          "relations": {},
+        }),
+      )
+    }
+    "/api/groups/7/items?includeTrashed=1&format=versions" => {
+      headers["Last-Modified-Version"] = "7"
+      headers["Total-Results"] = "1"
+      Some({ "NATE2345": 7 })
+    }
+    _ => fail("unexpected note write preflight request: \{req.path}")
+  }
+}
+
+///|
+async test "trash stdin with valid refs does not prompt when permission is missing" {
+  with_trash_cli((executable, home) => {
+    let input = "{\"data\":[\"NATE2345\"],\"meta\":{\"schema_version\":1,\"server_id\":\"trash-fixture\",\"library\":\"group:7\"}}"
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["item", "trash", "--stdin", "--json"],
+      (req, conn, headers) => cli_trash_note_fixture(req, conn, headers),
+      input~,
+    )
+    assert_eq(result.exit_code, 3, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is { "error": { "code": "AUTH_REQUIRED", .. }, .. },
+    )
+  })
+}
+
+///|
+async test "restore text preview shows the inherited parent and its separately planned flag" {
+  with_trash_cli((executable, home) => {
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["trash", "restore", "NATE2345", "BAAK2345", "--dry-run"],
+      (req, _, headers) => {
+        assert_true(req.meth is Get)
+        headers["Last-Modified-Version"] = "7"
+        match req.path {
+          "/api/groups/7/items/NATE2345" =>
+            Some(
+              cli_trash_row("NATE2345", {
+                "itemType": "note",
+                "parentItem": "BAAK2345",
+                "note": "<p>private note</p>",
+              }),
+            )
+          "/api/groups/7/items/BAAK2345" =>
+            Some(
+              cli_trash_row("BAAK2345", {
+                "itemType": "book",
+                "deleted": true,
+                "creators": [],
+                "collections": [],
+                "tags": [],
+                "relations": {},
+              }),
+            )
+          "/api/schema" =>
+            Some({
+              "version": 44,
+              "itemTypes": [
+                { "itemType": "book", "fields": [], "creatorTypes": [] },
+              ],
+            })
+          "/api/groups/7/items?includeTrashed=1&format=versions" => {
+            headers["Total-Results"] = "2"
+            Some({ "NATE2345": 7, "BAAK2345": 7 })
+          }
+          _ => fail("unexpected planned parent request")
+        }
+      },
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let stdout = result.stdout_text()
+    assert_true(stdout.contains("inherited_only"))
+    assert_true(
+      stdout.contains("parent BAAK2345: marked at preview; planned unmarked"),
+    )
+    assert_false(stdout.contains("private note"))
+  })
+}
+
+///|
+async test "attachment trash discloses possible native group setting changes without exposing file metadata" {
+  with_trash_cli((executable, home) => {
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["attachment", "trash", "FILE2345", "--dry-run", "--json"],
+      (req, _, headers) => {
+        assert_true(req.meth is Get)
+        headers["Last-Modified-Version"] = "7"
+        match req.path {
+          "/api/groups/7/items/FILE2345" =>
+            Some(
+              cli_trash_row("FILE2345", {
+                "itemType": "attachment",
+                "linkMode": "imported_url",
+                "filename": "NonpublicFixture.pdf",
+                "contentType": "application/pdf",
+                "charset": "",
+                "tags": [],
+                "collections": [],
+                "relations": {},
+              }),
+            )
+          "/api/groups/7/items?includeTrashed=1&format=versions" => {
+            headers["Total-Results"] = "1"
+            Some({ "FILE2345": 7 })
+          }
+          _ => fail("preview should not access an attachment or setting")
+        }
+      },
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "native_group_attachment_last_read_possible": True, .. },
+        "meta": { "limitations": String(limits), .. },
+        ..
+      } &&
+      limits.contains("lastRead"),
+    )
+    assert_false(result.stdout_text().contains("NonpublicFixture.pdf"))
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "empty trash refs never display an unsafe instance identifier" {
+  with_trash_cli((executable, home) => {
+    let instance = "fixture/private-path"
+    let input = "{\"data\":[],\"meta\":{\"schema_version\":1,\"server_id\":\"\{instance}\",\"library\":\"group:7\"}}"
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["trash", "restore", "--stdin", "--json"],
+      (_, _, _) => fail("no target reads"),
+      input~,
+      instance~,
+    )
+    assert_eq(result.exit_code, 1, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_false(result.stderr_text().contains(instance))
+  })
+}
+
+///|
+async test "attachment trash rejects a note even if its direct flag needs no change" {
+  with_trash_cli((executable, home) => {
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["attachment", "trash", "NATE2345", "--json"],
+      (req, conn, headers) => {
+        cli_trash_note_fixture(req, conn, headers, deleted=true)
+      },
+    )
+    assert_eq(result.exit_code, 2, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is { "error": { "code": "INVALID_INPUT", .. }, .. },
+    )
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "CLI schema drift exits four with a saved grant and zero POST" {
+  with_trash_cli((executable, home) => {
+    for at_discovery in [true, false] {
+      let versions = Ref(0)
+      let result = trash_write_cli(
+        executable,
+        home,
+        ["--non-interactive", "note", "trash", "NATE2345", "--json"],
+        instance="A:1", // credential_fixture.c supplies a remembered substitute, not a prompt.
+        root_schema=() => {
+          if at_discovery && versions.val >= 2 {
+            "45"
+          } else {
+            "44"
+          }
+        },
+        (req, conn, headers) => {
+          assert_true(
+            req.meth is Get,
+            msg="schema conflict must not send authorization or write POST",
+          )
+          if req.path == "/api/groups/7/items?includeTrashed=1&format=versions" {
+            versions.val += 1
+            if (at_discovery && versions.val >= 3) || versions.val >= 4 {
+              headers["Zotero-Schema-Version"] = "45"
+            }
+          }
+          cli_trash_note_fixture(req, conn, headers)
+        },
+      )
+      assert_eq(result.exit_code, 4, msg=result.stderr_text())
+      assert_true(
+        @json.parse(result.stderr_text())
+        is { "error": { "code": "VERSION_CONFLICT", .. }, .. },
+      )
+      assert_eq(result.stdout_binary(), b"")
+      assert_eq(versions.val, if at_discovery { 2 } else { 4 })
+    }
+  })
+}
+
+///|
+async test "CLI actual no-change submission skips credentials and every POST" {
+  with_trash_cli((executable, home) => {
+    let reads = Ref(0)
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["note", "trash", "NATE2345", "--json"],
+      (req, conn, headers) => {
+        if req.path == "/api/groups/7/items/NATE2345" {
+          reads.val += 1
+        }
+        cli_trash_note_fixture(req, conn, headers, deleted=true)
+      },
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(result.stderr_binary(), b"")
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": { "status": "unchanged", .. },
+        "meta": { "dispatched": False, "dry_run": False, .. },
+        ..
+      },
+    )
+    assert_eq(reads.val, 2)
+    for marker in ["reads", "writes", "clears"] {
+      assert_false(@fs.readdir(home).contains(marker))
+    }
+  })
+}
+
+///|
+async test "single-key CLI conflict keeps the safe readback on stderr with exit four" {
+  with_trash_cli((executable, home) => {
+    let posted = Ref(false)
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["note", "trash", "NATE2345", "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Post, "/api/local/authorize") => {
+            ignore(conn.read_all())
+            Some({ "key": "SyntheticTrashGrant", "remember": false })
+          }
+          (Post, "/api/groups/7/items") => {
+            assert_false(posted.val)
+            posted.val = true
+            ignore(conn.read_all())
+            headers["Last-Modified-Version"] = "8"
+            Some({
+              "successful": {},
+              "success": {},
+              "unchanged": {},
+              "failed": {
+                "0": {
+                  "key": "NATE2345",
+                  "code": 412,
+                  "message": "secret fixture body",
+                },
+              },
+            })
+          }
+          _ => cli_trash_note_fixture(req, conn, headers)
+        }
+      },
+    )
+    assert_eq(result.exit_code, 4, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is {
+        "error": {
+          "code": "VERSION_CONFLICT",
+          "details": {
+            "check": {
+              "version": 7,
+              "matches_intent": False,
+              "matches_retained": True,
+              ..
+            },
+            ..
+          },
+          ..
+        },
+        ..
+      },
+    )
+    assert_false(result.stderr_text().contains("secret fixture body"))
+  })
+}
+
+///|
+async test "CLI withholds numeric grants echoed by any receipt or check version" {
+  with_trash_cli((executable, home) => {
+    for conflict in [false, true] {
+      let posted = Ref(false)
+      let result = trash_write_cli(
+        executable,
+        home,
+        ["note", "trash", "NATE2345", "--json"],
+        (req, conn, headers) => {
+          match (req.meth, req.path) {
+            (Post, "/api/local/authorize") => {
+              ignore(conn.read_all())
+              Some({ "key": "888", "remember": false })
+            }
+            (Post, "/api/groups/7/items") => {
+              assert_false(posted.val)
+              posted.val = true
+              ignore(conn.read_all())
+              headers["Last-Modified-Version"] = "888"
+              if conflict {
+                Some({
+                  "successful": {},
+                  "success": {},
+                  "unchanged": {},
+                  "failed": {
+                    "0": {
+                      "key": "NATE2345",
+                      "code": 412,
+                      "message": "private fixture",
+                    },
+                  },
+                })
+              } else {
+                let row = cli_trash_row(
+                  "NATE2345",
+                  {
+                    "itemType": "note",
+                    "deleted": true,
+                    "note": "<p>private body</p>",
+                    "tags": [],
+                    "collections": [],
+                    "relations": {},
+                  },
+                  version=888,
+                )
+                Some({
+                  "successful": { "0": row },
+                  "success": { "0": "NATE2345" },
+                  "unchanged": {},
+                  "failed": {},
+                })
+              }
+            }
+            (Get, "/api/groups/7/items/NATE2345") if posted.val && conflict => {
+              headers["Last-Modified-Version"] = "888"
+              Some(
+                cli_trash_row(
+                  "NATE2345",
+                  {
+                    "itemType": "note",
+                    "tags": [],
+                    "collections": [],
+                    "relations": {},
+                  },
+                  version=888,
+                ),
+              )
+            }
+            _ => cli_trash_note_fixture(req, conn, headers)
+          }
+        },
+      )
+      assert_eq(
+        result.exit_code,
+        if conflict {
+          4
+        } else {
+          0
+        },
+        msg=result.stderr_text(),
+      )
+      assert_false(
+        (result.stdout_text() + result.stderr_text()).contains("888"),
+      )
+      if conflict {
+        assert_true(
+          @json.parse(result.stderr_text())
+          is {
+            "error": {
+              "code": "VERSION_CONFLICT",
+              "details": {
+                "check": {
+                  "matches_intent": False,
+                  "matches_retained": False,
+                  "version"? : None,
+                  ..
+                },
+                ..
+              },
+              ..
+            },
+            ..
+          },
+        )
+      } else {
+        assert_true(
+          @json.parse(result.stdout_text())
+          is { "data": { "status": "trashed", .. }, .. },
+        )
+      }
+    }
+  })
+}
+
+///|
+async test "later grant collision keeps earlier CLI receipt versions masked" {
+  with_trash_cli((executable, home) => {
+    let keys = [ for i in 0..<51 => "FILL23\{2 + i / 8}\{2 + i % 8}" ]
+    let library_version = Ref(7)
+    let changed = Set([])
+    let writes = Ref(0)
+    let prompts = Ref(0)
+    fn item(key : String) -> Json {
+      let moved = changed.contains(key)
+      cli_trash_row(
+        key,
+        {
+          "itemType": "note",
+          "deleted": moved,
+          "tags": [],
+          "collections": [],
+          "relations": {},
+        },
+        version=if moved { 888 } else { 7 },
+      )
+    }
+    let result = trash_write_cli(
+      executable,
+      home,
+      ["item", "trash", ..keys, "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Get, "/api/groups/7/items?includeTrashed=1&format=versions") => {
+            headers["Last-Modified-Version"] = library_version.val.to_string()
+            headers["Total-Results"] = keys.length().to_string()
+            Some(
+              Json::object(
+                Map::from_array(
+                  keys.map(key => {
+                    (
+                      key,
+                      Json::number(
+                        if changed.contains(key) {
+                          888.0
+                        } else {
+                          7.0
+                        },
+                      ),
+                    )
+                  }),
+                ),
+              ),
+            )
+          }
+          (Get, [.. "/api/groups/7/items/", .. key]) => {
+            let key = key.to_owned()
+            headers["Last-Modified-Version"] = if changed.contains(key) {
+              "888"
+            } else {
+              "7"
+            }
+            Some(item(key))
+          }
+          (Post, "/api/local/authorize") => {
+            ignore(conn.read_all())
+            prompts.val += 1
+            Some({ "key": "888", "remember": false })
+          }
+          (Post, "/api/groups/7/items") => {
+            writes.val += 1
+            let success : Map[String, Json] = Map([])
+            let successful : Map[String, Json] = Map([])
+            guard @json.parse(conn.text.read_all()) is Array(data) else {
+              fail("expected rows")
+            }
+            for index, row in data {
+              guard row is { "key": String(key), .. } else {
+                fail("expected key")
+              }
+              changed.insert(key)
+              success[index.to_string()] = Json::string(key)
+              successful[index.to_string()] = item(key)
+            }
+            library_version.val = 888
+            headers["Last-Modified-Version"] = "888"
+            Some({
+              "successful": Json::object(successful),
+              "success": Json::object(success),
+              "unchanged": {},
+              "failed": {},
+            })
+          }
+          _ => fail("unexpected trash write request")
+        }
+      },
+    )
+    assert_eq(result.exit_code, 5, msg=result.stderr_text())
+    assert_eq(writes.val, 1)
+    assert_eq(prompts.val, 2)
+    assert_false((result.stdout_text() + result.stderr_text()).contains("888"))
+  })
+}
+
+///|
+async test "CLI post-save 400 exits five with safe readback evidence and no retry" {
+  with_trash_cli((executable, home) => {
+    for json in [true, false] {
+      let saved = Ref(false)
+      let checks = Ref(0)
+      let result = trash_write_cli(
+        executable,
+        home,
+        if json {
+          ["note", "trash", "NATE2345", "--json"]
+        } else {
+          ["note", "trash", "NATE2345"]
+        },
+        (req, conn, headers) => {
+          match (req.meth, req.path) {
+            (Post, "/api/local/authorize") => {
+              ignore(conn.read_all())
+              Some({ "key": "SyntheticTrashGrant", "remember": false })
+            }
+            (Post, "/api/groups/7/items") => {
+              assert_false(saved.val)
+              assert_eq(@json.parse(conn.text.read_all()), [
+                { "key": "NATE2345", "version": 7, "deleted": true },
+              ])
+              saved.val = true
+              headers["Last-Modified-Version"] = "8"
+              Some({
+                "successful": {},
+                "success": {},
+                "unchanged": {},
+                "failed": {
+                  "0": {
+                    "key": "NATE2345",
+                    "code": 400,
+                    "message": "private server body",
+                  },
+                },
+              })
+            }
+            (Get, "/api/groups/7/items/NATE2345") if saved.val => {
+              checks.val += 1
+              headers["Last-Modified-Version"] = "8"
+              Some(
+                cli_trash_row(
+                  "NATE2345",
+                  {
+                    "itemType": "note",
+                    "deleted": true,
+                    "note": "<p>private body</p>",
+                    "tags": [],
+                    "collections": [],
+                    "relations": {},
+                  },
+                  version=8,
+                ),
+              )
+            }
+            _ => cli_trash_note_fixture(req, conn, headers)
+          }
+        },
+      )
+      assert_eq(result.exit_code, 5, msg=result.stderr_text())
+      assert_eq(checks.val, 1)
+      if json {
+        assert_true(
+          @json.parse(result.stdout_text())
+          is {
+            "data": {
+              "status": "unknown",
+              "check": { "matches_intent": True, "matches_retained": True, .. },
+              ..
+            },
+            ..
+          },
+        )
+        assert_true(
+          @json.parse(result.stderr_text())
+          is { "error": { "code": "WRITE_UNKNOWN", .. }, .. },
+        )
+      } else {
+        assert_true(result.stdout_text().contains("; check: "))
+        assert_true(result.stdout_text().contains("matches_retained"))
+      }
+      assert_false(
+        (result.stdout_text() + result.stderr_text()).contains("private"),
+      )
+    }
+  })
+}

@@ -643,6 +643,7 @@ async fn print_item_update_rows(
   batch : Bool,
   json : Bool,
   meta : Json,
+  show_check~ : Bool = false,
 ) -> Unit {
   if json {
     let doc : Json = {
@@ -711,7 +712,8 @@ async fn print_item_update_rows(
       }
       let prefix = if batch { index.stringify() + " " } else { "" }
       let check = match (meta, row) {
-        ({ "kind": "tag_membership", .. }, { "check": check, .. }) =>
+        (_, { "check": check, .. }) if show_check ||
+          meta is { "kind": "tag_membership", .. } =>
           "; check: " + terminal_json(check, escape_bidi=true)
         _ => ""
       }

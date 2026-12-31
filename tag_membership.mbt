@@ -490,31 +490,6 @@ fn ItemUpdateOperation::check_tag_grant(
 }
 
 ///|
-fn tag_library_conflicts(
-  raw : Json,
-  key : ItemKey,
-  library : LibraryId,
-  actual_library : Int64?,
-) -> Bool {
-  guard raw is { "key": String(outer), "library": Object(identity), .. } &&
-    outer == key.0 else {
-    return false
-  }
-  let expected_kind = if library is Personal { "user" } else { "group" }
-  if identity.get("type") is Some(String(kind)) &&
-    kind is ("user" | "group") &&
-    kind != expected_kind {
-    return true
-  }
-  guard identity.get("id") is Some(raw_id) else { return false }
-  let id = nonnegative(raw_id) catch { _ => return false }
-  match library {
-    Personal => actual_library is Some(expected) && id != expected
-    Group(group) => id != group.0
-  }
-}
-
-///|
 fn tag_receipt_library_conflicts(
   successful : Map[String, Json],
   pending : Array[(Int32, ItemUpdateRow)],
@@ -526,9 +501,8 @@ fn tag_receipt_library_conflicts(
   for raw in successful.values() {
     if raw is { "key": String(key), .. } &&
       selected.get(key) is Some(item) &&
-      tag_library_conflicts(
+      item_write_library_conflicts(
         raw,
-        item.key,
         item.library,
         Some(keyed_item_library(item)),
       ) {

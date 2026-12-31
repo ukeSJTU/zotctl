@@ -105,6 +105,7 @@ fn command() -> @clap.Command {
     .subcommand_required(true)
     .subcommand(item_create_command())
     .subcommand(item_update_command())
+    .subcommand(trash_write_command(false, "items"))
     .subcommand(list_command())
     .subcommand(children_command())
     .subcommand(
@@ -538,6 +539,8 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
         Some(("create", options)) => run_note_create(options)
         Some(("update", options)) => run_note_edit(options, Update)
         Some(("append", options)) => run_note_edit(options, Append)
+        Some(("trash", options)) =>
+          run_trash_write(options, false, Some("note"))
         _ =>
           @stdio.stdout.text.write(
             cli.find_subcommand("note").unwrap().render_help(false),
@@ -572,7 +575,14 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       run_status(options, if name == "clear" { Clear } else { Saved })
     }
     Some(("config", options)) => run_config(options)
-    Some(("trash", trash)) => run_trash_list(trash.subcommand().unwrap().1)
+    Some(("trash", trash)) => {
+      let (action, options) = trash.subcommand().unwrap()
+      if action == "restore" {
+        run_trash_write(options, true, None)
+      } else {
+        run_trash_list(options)
+      }
+    }
     Some(("tag", tag)) => {
       let (action, options) = tag.subcommand().unwrap()
       match action {
@@ -616,6 +626,9 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
       }
       if action == "update" {
         return run_item_update(options)
+      }
+      if action == "trash" {
+        return run_trash_write(options, false, None)
       }
       if action == "list" {
         return run_list(options)

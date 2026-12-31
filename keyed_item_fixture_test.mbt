@@ -10,6 +10,8 @@ async fn with_keyed_fixture(
   respond : async (@http.RequestHeader, @http.ServerConnection, @http.Headers) -> Unit,
   test_case : async (@zotctl.Client, Array[(@http.RequestMethod, String)]) -> Unit,
   leading_zero_port~ : Bool = false,
+  observe_url? : (String) -> Unit,
+  root_retry_after? : () -> String?,
 ) -> Unit {
   keyed_fixture_slot.acquire()
   defer keyed_fixture_slot.release()
@@ -19,16 +21,22 @@ async fn with_keyed_fixture(
     group.spawn_bg(no_wait=true, () => {
       server.run_forever((req, conn) => {
         requests.push((req.meth, req.path))
-        let headers : @http.Headers = { "Zotero-Server-ID": "keyed-fixture" }
+        let headers : @http.Headers = {
+          "Zotero-Server-ID": "keyed-fixture",
+          "Zotero-Schema-Version": "44",
+        }
         match (req.meth, req.path) {
+          (Get, "/api/") if root_retry_after is Some(delay) &&
+            delay() is Some(value) => {
+            headers["Retry-After"] = value
+            conn.send_response(429, "Rate limited", extra_headers=headers)
+          }
           (Get, "/api/") => {
             headers["X-Zotero-Version"] = "10.0.11"
             headers["Zotero-API-Version"] = "3"
-            headers["Zotero-Schema-Version"] = "44"
             conn.send_response(200, "Fixture", extra_headers=headers)
           }
           (Get, "/api/schema") => {
-            headers["Zotero-Schema-Version"] = "44"
             conn.send_response(200, "Schema", extra_headers=headers)
             let schema =
               #|{"version":44,"itemTypes":[{"itemType":"journalArticle","fields":[{"field":"title"},{"field":"DOI"}],"creatorTypes":[{"creatorType":"author","primary":true}]}]}
@@ -52,7 +60,11 @@ async fn with_keyed_fixture(
     } else {
       address
     }
-    test_case(@zotctl.Client::new(base_url="http://\{address}/api/"), requests)
+    let base_url = "http://\{address}/api/"
+    if observe_url is Some(observe) {
+      observe(base_url)
+    }
+    test_case(@zotctl.Client::new(base_url~), requests)
   })
 }
 

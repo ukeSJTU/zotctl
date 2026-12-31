@@ -715,7 +715,10 @@ fn ItemUpdateOperation::decode_bibliography_batch(
   } else {
     Set([])
   }
-  let disputed = disputed_bibliography_receipts(maps, pending)
+  let disputed = disputed_item_write_receipts(
+    maps,
+    pending.map(pair => pair.1.item.key.0),
+  )
   for ordinal, pair in pending {
     let (position, row) = pair
     let i = ordinal.to_string()
@@ -808,16 +811,14 @@ fn ItemUpdateOperation::decode_bibliography_batch(
 }
 
 ///|
-fn disputed_bibliography_receipts(
+fn disputed_item_write_receipts(
   maps : CreationReportMaps,
-  pending : Array[(Int32, ItemUpdateRow)],
+  expected_keys : Array[String],
 ) -> Set[String] {
   let disputed : Set[String] = Set([])
   for partition in [maps.successful, maps.success, maps.unchanged, maps.failed] {
     for ordinal, claim in partition {
-      let expected = decimal(ordinal)
-        .bind(index => pending.get(index))
-        .map(pair => pair.1.item.key.0)
+      let expected = decimal(ordinal).bind(index => expected_keys.get(index))
       let claimed = match claim {
         String(key) | { "key": String(key), .. } => Some(key)
         _ => None

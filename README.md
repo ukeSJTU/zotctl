@@ -1626,6 +1626,68 @@ its own synthetic loopback fixture after preparing local dependencies:
 moon test tests/trash.mbtx --target native --deny-warn
 ```
 
+## Move items to the trash or restore them
+
+```sh
+zotctl item trash ABCD2345 EFGH2345 --dry-run --json
+zotctl note trash NATE2345
+zotctl attachment trash FILE2345 --library group:7 --dry-run
+zotctl trash restore ABCD2345 --library personal
+zotctl trash list --all --refs | zotctl trash restore --stdin --dry-run
+```
+
+These commands change only the selected items' **direct** deletion flags.
+`item trash` and `trash restore` accept bibliographies, notes and ordinary
+attachments; `note trash` and `attachment trash` reject any other item type.
+Annotations and embedded images are not supported. Pass keys or an entire
+`--refs` document via `--stdin`, not both. The source must match the chosen
+instance, library and observable personal account. `--stdin` never prompts;
+noninteractive writes need an existing grant. Dry runs and no-ops do not
+request authorization.
+
+Restoring an inherited-only child is a skip, not a restore: there is no direct
+flag to clear. After clearing its own flag, a child may still inherit a deleted
+parent. Restoring a parent can make some children visible without modifying
+their flags; it never clears a child's own flag. A child explicitly moved to
+the trash stays directly marked after its parent is restored. The preview
+separates the parent's observed state from a selected parent's proposed flag;
+neither predicts final visibility.
+
+Zotctl never sends file paths or contents and does not read or upload files.
+The Zotero service can inspect files or migrate old attachment paths even when
+reading a bibliography. Supported attachments include linked URLs, imported
+files and snapshots with a safe leaf filename, and legal linked files in a
+personal library. Zotero may reconstruct a `storage:` path from the filename
+or convert a linked path using its preferences; a filename alone does not
+prove the old path is stable. If a linked path changes and Zotctl cannot
+verify the configured base directory, the result is `WRITE_UNKNOWN`, even
+if the filenames match. Restoring can also remove `dc:replaces` merge tracking
+on other items that Zotero saves automatically. Group saves can
+update audit metadata; group stored-attachment saves may also update or clear
+its `lastRead` setting in the personal library. Zotctl does not write those
+records or settings itself and cannot enumerate all such effects in advance.
+
+Writes send at most 50 keyed items per batch, each with its original positive
+object version and a Boolean deletion flag. They neither create missing items
+nor permanently delete anything. Checks and writes are not atomic; a parent
+can change after the last read. An unconfirmed result or conflict stops later
+batches. `WRITE_UNKNOWN` means the request might have saved an item, even if
+it returned a per-item error. Readback is evidence of current state only; never
+retry blindly. Invalid options exit 2, missing authorization exits 3, an
+overall conflict exits 4, and partial or unknown results exit 5.
+
+SDK consumers use `Items::trash` / `Items::restore` or `trash_many` /
+`restore_many`, then bind a one-shot operation with `preview.operation()`.
+Pass a grant or an explicit authorization callback to `submit`; `report()`
+returns the latest local evidence without issuing a request. The
+[standalone SDK example](examples/trash_write/main.mbt) uses only synthetic
+loopback data and a substitute grant:
+
+```sh
+(cd examples/trash_write && moon run . --target native --release --deny-warn)
+moon test tests/trash.mbtx --target native --deny-warn
+```
+
 ## Browse collections
 
 Collection browsing is read-only and does not load credentials. Use `--library

@@ -187,6 +187,28 @@ async fn ItemUpdatePreview::read_update_target(
 }
 
 ///|
+// The library identity can contradict the route even if the item key is untrusted.
+fn item_write_library_conflicts(
+  raw : Json,
+  library : LibraryId,
+  actual_library : Int64?,
+) -> Bool {
+  guard raw is { "library": Object(identity), .. } else { return false }
+  let expected_kind = if library is Personal { "user" } else { "group" }
+  if identity.get("type") is Some(String(kind)) &&
+    kind is ("user" | "group") &&
+    kind != expected_kind {
+    return true
+  }
+  guard identity.get("id") is Some(raw_id) else { return false }
+  let id = nonnegative(raw_id) catch { _ => return false }
+  match library {
+    Personal => actual_library is Some(expected) && id != expected
+    Group(group) => id != group.0
+  }
+}
+
+///|
 async fn Items::read_bibliography_target(
   self : Items,
   key : ItemKey,
@@ -194,11 +216,19 @@ async fn Items::read_bibliography_target(
   operation~ : String = ITEM_UPDATE,
   strict_instance~ : Bool = false,
   catalog_version? : Int32,
+  check_bound_anonymous_identity~ : Bool = false,
 ) -> Item {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
   let library = self.library.target_id()
   let path = library.collection_api_path(actual_library)
+  // Read the same-instance body on a bound anonymous route so a bad Schema
+  // header cannot hide an account conflict and permit another anonymous GET.
+  let transport_schema = if check_bound_anonymous_identity {
+    None
+  } else {
+    catalog_version
+  }
   let reply = client.read(
     {
       url: client.url + path + "/items/" + key.0,
@@ -207,7 +237,7 @@ async fn Items::read_bibliography_target(
       require_instance_on_success: true,
     },
     strict_instance~,
-    catalog_version?,
+    catalog_version?=transport_schema,
   )
   let status = reply.status
   let invalid = diagnostic(InvalidResponse, operation~, status~)
@@ -233,9 +263,26 @@ async fn Items::read_bibliography_target(
     200..<300 | 304 => raise invalid
     _ => raise diagnostic(HttpError, operation~, status~)
   }
-  let raw = parse_creation_report(reply.body) catch { _ => raise invalid }
+  let parsed = Some(parse_creation_report(reply.body)) catch { _ => None }
+  if check_bound_anonymous_identity {
+    if parsed is Some(raw) &&
+      item_write_library_conflicts(raw, library, actual_library) {
+      raise diagnostic(LibraryMismatch, operation~, status~)
+    }
+    if catalog_version is Some(expected) {
+      guard schema_response_version(reply.headers) is Some(observed) else {
+        raise invalid
+      }
+      guard observed == expected else {
+        raise diagnostic(VersionConflict, operation~, status~)
+      }
+    }
+  }
+  guard parsed is Some(raw) else { raise invalid }
   if operation == TAG_MEMBERSHIP &&
-    tag_library_conflicts(raw, key, library, actual_library) {
+    raw is { "key": String(outer), .. } &&
+    outer == key.0 &&
+    item_write_library_conflicts(raw, library, actual_library) {
     raise diagnostic(LibraryMismatch, operation~, status~)
   }
   guard raw
