@@ -217,6 +217,7 @@ async fn Items::read_bibliography_target(
   strict_instance~ : Bool = false,
   catalog_version? : Int32,
   check_bound_anonymous_identity~ : Bool = false,
+  hide_delay? : (BigInt) -> Bool,
 ) -> Item {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
@@ -238,6 +239,7 @@ async fn Items::read_bibliography_target(
     },
     strict_instance~,
     catalog_version?=transport_schema,
+    hide_delay?,
   )
   let status = reply.status
   let invalid = diagnostic(InvalidResponse, operation~, status~)

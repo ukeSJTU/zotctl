@@ -1381,3 +1381,574 @@ async test "CLI post-save 400 exits five with safe readback evidence and no retr
     }
   })
 }
+
+///|
+async fn trash_delete_cli(
+  executable : String,
+  home : String,
+  args : Array[String],
+  respond : async (@http.RequestHeader, @http.ServerConnection, @http.Headers) -> Unit,
+  terminals~ : String = "neither",
+) -> @process.ProcessResult {
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  let env = {
+    "HOME": home,
+    "USERPROFILE": home,
+    "XDG_CONFIG_HOME": home,
+    "APPDATA": home,
+    "PATH": "",
+    "FIXTURE_LOAD": "absent",
+    "FIXTURE_TERMINALS": terminals,
+  }
+  if @env.get_env_var("SystemRoot") is Some(root) {
+    env["SystemRoot"] = root
+  }
+  let mut result = None
+  @async.with_task_group(group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever((req, conn) => {
+        let headers : @http.Headers = {
+          "X-Zotero-Version": "10.0.11",
+          "Zotero-API-Version": "3",
+          "Zotero-Schema-Version": "44",
+          "Zotero-Server-ID": "trash-delete-fixture",
+        }
+        respond(req, conn, headers)
+        conn.end_response()
+      })
+    })
+    result = Some(
+      @process.Cmd(
+        executable,
+        [
+          "--config",
+          home + "/zotctl.toml",
+          "trash",
+          "delete",
+          ..args,
+          "--base-url",
+          "http://\{server.local_addr()}/api/",
+        ],
+        cwd=home,
+        inherit_env=false,
+        extra_env=env,
+        accepted_exit_code=_ => true,
+      ).run(stdin=Empty, stdout=Collect, stderr=Collect),
+    )
+  })
+  result.unwrap()
+}
+
+///|
+async test "trash delete requires explicit cascade acceptance before credentials or network" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(executable, home, ["NATE2345", "--json"], (
+      req,
+      _,
+      _,
+    ) => fail("unexpected request: \{req.path}"))
+    assert_eq(result.exit_code, 2, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      result.stderr_text().contains("--accept-cascade"),
+      msg=result.stderr_text(),
+    )
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "trash delete previews visible impact without credentials or private payload" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "--dry-run", "--json"],
+      cli_trash_delete_note,
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(result.stderr_binary(), b"")
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": {
+          "impact": [
+            {
+              "key": "NATE2345",
+              "item_type": "note",
+              "directly_deleted": True,
+              "root": "NATE2345",
+              ..
+            },
+          ],
+          ..
+        },
+        "meta": {
+          "dry_run": True,
+          "incomplete": True,
+          "warning": String(_),
+          ..
+        },
+        ..
+      },
+    )
+    assert_false(result.stdout_text().contains("PRIVATE_NOTE"))
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async fn cli_trash_delete_note(
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  headers : @http.Headers,
+) -> Unit {
+  assert_true(req.meth is Get)
+  assert_eq(req.headers.get("Zotero-API-Key"), None)
+  let row = cli_trash_row("NATE2345", {
+    "itemType": "note",
+    "deleted": true,
+    "note": "PRIVATE_NOTE\u001b",
+  })
+  let body : Json? = match req.path {
+    "/api/" => None
+    "/api/groups/7/items/NATE2345" => {
+      headers["Last-Modified-Version"] = "7"
+      Some(row)
+    }
+    "/api/groups/7/items?includeTrashed=1&format=versions" => {
+      headers["Last-Modified-Version"] = "9"
+      headers["Total-Results"] = "1"
+      Some({ "NATE2345": 7 })
+    }
+    "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1" => {
+      headers["Last-Modified-Version"] = "9"
+      headers["Total-Results"] = "1"
+      Some([row])
+    }
+    _ => fail("unexpected request: \{req.path}")
+  }
+  conn.send_response(200, "Synthetic", extra_headers=headers)
+  if body is Some(value) {
+    conn.text.write(value.stringify())
+  }
+}
+
+///|
+async test "trash delete interactive batch authorizes once and 204 confirms no individual keys" {
+  with_trash_cli((executable, home) => {
+    let authorized = Ref(0)
+    let erased = Ref(0)
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "NATE2345", "--accept-cascade", "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Post, "/api/local/authorize") => {
+            authorized.val += 1
+            cli_trash_delete_grant(conn, headers)
+          }
+          (Delete, "/api/groups/7/items?itemKey=NATE2345") => {
+            erased.val += 1
+            assert_eq(authorized.val, 1)
+            assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("9"))
+            assert_eq(
+              req.headers.get("Zotero-API-Key"),
+              Some("FixtureDeleteGrant"),
+            )
+            assert_eq(conn.read_all(), b"")
+            headers["Last-Modified-Version"] = "9"
+            conn.send_response(204, "No Content", extra_headers=headers)
+          }
+          _ if erased.val == 0 => cli_trash_delete_note(req, conn, headers)
+          _ => fail("unexpected request: \{req.path}")
+        }
+      },
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    assert_eq(authorized.val, 1)
+    assert_eq(erased.val, 1)
+    assert_eq(result.stderr_binary(), b"")
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": [],
+        "meta": {
+          "request_completed": True,
+          "warning": String(_),
+          "entries": [
+            { "index": 0, "independently_targeted": True, .. },
+            {
+              "index": 1,
+              "duplicate_of": 0,
+              "independently_targeted": False,
+              ..
+            },
+          ],
+          ..
+        },
+        ..
+      },
+    )
+    assert_false(result.stdout_text().contains("FixtureDeleteGrant"))
+  })
+}
+
+///|
+async test "trash delete batch Unknown emits per-index readback on stdout and WRITE_UNKNOWN on stderr" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "NATE2345", "--accept-cascade", "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Post, "/api/local/authorize") =>
+            cli_trash_delete_grant(conn, headers)
+          (Delete, "/api/groups/7/items?itemKey=NATE2345") => {
+            conn.send_response(500, "Interrupted", extra_headers=headers)
+            conn.text.write("PRIVATE_ERROR\u001b")
+          }
+          _ => cli_trash_delete_note(req, conn, headers)
+        }
+      },
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 5, msg=result.stderr_text())
+    assert_true(
+      @json.parse(result.stdout_text())
+      is {
+        "data": [
+          {
+            "index": 0,
+            "key": "NATE2345",
+            "root": "NATE2345",
+            "status": "unknown",
+            "check": { "state": "present", "version": 7, .. },
+            "independently_targeted": True,
+            ..
+          },
+          {
+            "index": 1,
+            "key": "NATE2345",
+            "root": "NATE2345",
+            "status": "unknown",
+            "check": { "state": "present", "version": 7, .. },
+            "duplicate_of": 0,
+            "independently_targeted": False,
+            ..
+          },
+        ],
+        "meta": { "warning": String(_), .. },
+        ..
+      },
+    )
+    assert_true(
+      @json.parse(result.stderr_text())
+      is { "error": { "code": "WRITE_UNKNOWN", .. }, .. },
+    )
+    let output = result.stdout_text() + result.stderr_text()
+    for
+      secret in [
+        "PRIVATE_ERROR", "PRIVATE_NOTE", "FixtureDeleteGrant", "\u001b",
+      ] {
+      assert_false(output.contains(secret))
+    }
+  })
+}
+
+///|
+async test "trash delete single Unknown keeps stdout empty and shows readback on stderr" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "--accept-cascade", "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Post, "/api/local/authorize") =>
+            cli_trash_delete_grant(conn, headers)
+          (Delete, "/api/groups/7/items/NATE2345") => {
+            assert_eq(req.headers.get("If-Unmodified-Since-Version"), Some("7"))
+            conn.send_response(500, "Interrupted", extra_headers=headers)
+          }
+          _ => cli_trash_delete_note(req, conn, headers)
+        }
+      },
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 5, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is {
+        "error": {
+          "code": "WRITE_UNKNOWN",
+          "details": {
+            "key": "NATE2345",
+            "root": "NATE2345",
+            "check": { "state": "present", "version": 7, .. },
+            "warning": String(_),
+            ..
+          },
+          ..
+        },
+        ..
+      },
+    )
+  })
+}
+
+///|
+async test "trash delete non-interactive execution with no stored grant does not authorize or DELETE" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "--accept-cascade", "--non-interactive", "--json"],
+      cli_trash_delete_note,
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 3, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is { "error": { "code": "AUTH_REQUIRED", .. }, .. },
+    )
+    assert_false(@fs.readdir(home).contains("writes"))
+  })
+}
+
+///|
+async test "trash delete help explains permanent effects and consent offline" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(executable, home, ["--help"], (req, _, _) => {
+      fail("unexpected request: \{req.path}")
+    })
+    assert_eq(result.exit_code, 0, msg=result.stderr_text())
+    let help = result.stdout_text()
+    for
+      hint in [
+        "--accept-cascade", "--dry-run", "irreversible", "incomplete", "not atomic",
+        "embedded images", "reading settings",
+      ] {
+      assert_true(help.contains(hint), msg=help)
+    }
+    assert_false(help.contains("--stdin"))
+    assert_false(@fs.readdir(home).contains("reads"))
+  })
+}
+
+///|
+async test "trash delete rejects empty stdin invalid and oversized selections before I/O" {
+  with_trash_cli((executable, home) => {
+    for args in [[], ["--stdin"], ["INVALID!"], Array::make(51, "NATE2345")] {
+      let result = trash_delete_cli(
+        executable,
+        home,
+        [..args, "--accept-cascade", "--json"],
+        (req, _, _) => fail("unexpected request: \{req.path}"),
+      )
+      assert_eq(result.exit_code, 2, msg=result.stderr_text())
+      assert_eq(result.stdout_binary(), b"")
+      assert_false(@fs.readdir(home).contains("reads"))
+    }
+  })
+}
+
+///|
+async test "trash delete execution retains risk and conflict exit on a refused DELETE" {
+  with_trash_cli((executable, home) => {
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "--accept-cascade", "--json"],
+      (req, conn, headers) => {
+        match (req.meth, req.path) {
+          (Post, "/api/local/authorize") =>
+            cli_trash_delete_grant(conn, headers)
+          (Delete, "/api/groups/7/items/NATE2345") => {
+            conn.send_response(412, "Refused", extra_headers=headers)
+            conn.text.write("PRIVATE_ERROR")
+          }
+          _ => cli_trash_delete_note(req, conn, headers)
+        }
+      },
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 4, msg=result.stderr_text())
+    assert_eq(result.stdout_binary(), b"")
+    assert_true(
+      @json.parse(result.stderr_text())
+      is {
+        "error": {
+          "code": "VERSION_CONFLICT",
+          "details": { "warning": String(_), .. },
+          ..
+        },
+        ..
+      },
+    )
+    assert_false(result.stderr_text().contains("PRIVATE_ERROR"))
+  })
+}
+
+///|
+async test "trash delete batch Unknown table retains version and both non-dispatch reasons" {
+  with_trash_cli((executable, home) => {
+    let sent = Ref(false)
+    let book = cli_trash_row(
+      "BAAK2345",
+      { "itemType": "book", "deleted": true },
+      version=17,
+    )
+    fn note(version : Int32) -> Json {
+      cli_trash_row(
+        "NATE2345",
+        { "itemType": "note", "deleted": true, "parentItem": "BAAK2345" },
+        version~,
+      )
+    }
+    let result = trash_delete_cli(
+      executable,
+      home,
+      ["NATE2345", "BAAK2345", "NATE2345", "--accept-cascade"],
+      (req, conn, headers) => {
+        let body : Json? = match (req.meth, req.path) {
+          (Post, "/api/local/authorize") => {
+            cli_trash_delete_grant(conn, headers)
+            return
+          }
+          (Delete, "/api/groups/7/items?itemKey=BAAK2345") => {
+            assert_false(sent.val)
+            sent.val = true
+            conn.send_response(500, "Interrupted", extra_headers=headers)
+            return
+          }
+          (Get, "/api/") => None
+          (Get, "/api/groups/7/items/NATE2345") => {
+            let v = if sent.val { 26 } else { 16 }
+            headers["Last-Modified-Version"] = v.to_string()
+            Some(note(v))
+          }
+          (Get, "/api/groups/7/items/BAAK2345") => {
+            headers["Last-Modified-Version"] = "17"
+            Some(book)
+          }
+          (Get, "/api/groups/7/items?includeTrashed=1&format=versions") if !sent.val => {
+            headers["Last-Modified-Version"] = "19"
+            headers["Total-Results"] = "2"
+            Some({ "BAAK2345": 17, "NATE2345": 16 })
+          }
+          (
+            Get,
+            "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1",
+          ) if !sent.val => {
+            headers["Last-Modified-Version"] = "19"
+            headers["Total-Results"] = "2"
+            Some([book, note(16)])
+          }
+          _ => fail("unexpected request: \{req.path}")
+        }
+        conn.send_response(200, "Synthetic", extra_headers=headers)
+        if body is Some(value) {
+          conn.text.write(value.stringify())
+        }
+      },
+      terminals="both",
+    )
+    assert_eq(result.exit_code, 5, msg=result.stderr_text())
+    let output = result.stdout_text()
+    let row = output
+      .split("\n")
+      .find_first(line => line.contains("duplicate of input 0"))
+      .unwrap_or("")
+      .to_owned()
+    for
+      field in [
+        "NATE2345", "BAAK2345", "16", "covered by ancestor", "unknown", "26",
+      ] {
+      assert_true(row.contains(field), msg=output)
+    }
+    assert_true(result.stderr_text().contains("WRITE_UNKNOWN"))
+  })
+}
+
+///|
+async test "trash delete revalidation conflict preserves risk in JSON and text diagnostics" {
+  with_trash_cli((executable, home) => {
+    for json in [true, false] {
+      let authorized = Ref(false)
+      let active = cli_trash_row("NATE2345", {
+        "itemType": "note",
+        "deleted": false,
+      })
+      let mode = if json { ["--json"] } else { [] }
+      let result = trash_delete_cli(
+        executable,
+        home,
+        ["NATE2345", "--accept-cascade", ..mode],
+        (req, conn, headers) => {
+          match (req.meth, req.path) {
+            (Post, "/api/local/authorize") => {
+              authorized.val = true
+              cli_trash_delete_grant(conn, headers)
+            }
+            (Get, "/api/groups/7/items/NATE2345") if authorized.val => {
+              headers["Last-Modified-Version"] = "7"
+              conn.send_response(200, "Restored", extra_headers=headers)
+              conn.text.write(active.stringify())
+            }
+            (
+              Get,
+              "/api/groups/7/items?start=0&limit=100&sort=dateModified&direction=desc&includeTrashed=1",
+            ) if authorized.val => {
+              headers["Last-Modified-Version"] = "9"
+              headers["Total-Results"] = "1"
+              conn.send_response(200, "Restored", extra_headers=headers)
+              conn.text.write(Json::array([active]).stringify())
+            }
+            _ => cli_trash_delete_note(req, conn, headers)
+          }
+        },
+        terminals="both",
+      )
+      assert_true(authorized.val)
+      assert_eq(result.exit_code, 4, msg=result.stderr_text())
+      assert_eq(result.stdout_binary(), b"")
+      if json {
+        assert_true(
+          @json.parse(result.stderr_text())
+          is {
+            "error": {
+              "code": "VERSION_CONFLICT",
+              "details": { "warning": String(warning), .. },
+              ..
+            },
+            ..
+          } &&
+          warning.contains("irreversible"),
+          msg=result.stderr_text(),
+        )
+      } else {
+        assert_true(
+          result.stderr_text().contains("Zotero version changed") &&
+          result.stderr_text().contains("irreversible"),
+          msg=result.stderr_text(),
+        )
+      }
+    }
+  })
+}
+
+///|
+async fn cli_trash_delete_grant(
+  conn : @http.ServerConnection,
+  headers : @http.Headers,
+) -> Unit {
+  ignore(conn.read_all())
+  conn.send_response(200, "Grant", extra_headers=headers)
+  conn.text.write("{\"key\":\"FixtureDeleteGrant\",\"remember\":false}")
+}

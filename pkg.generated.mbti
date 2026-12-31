@@ -770,6 +770,8 @@ pub async fn Items::children(Self, ItemKey, start? : Int32, limit? : Int32, all?
 pub fn Items::create(Self, NewItem) -> CreateOperation
 pub fn Items::create_batch(Self, Array[NewItem]) -> CreateBatchOperation raise ClientError
 pub fn Items::create_many(Self, Array[NewItem]) -> CreateManyOperation
+pub async fn Items::delete(Self, ItemKey) -> TrashDeletePreview
+pub async fn Items::delete_many(Self, Array[ItemKey]) -> TrashDeletePreview
 pub async fn Items::export_items(Self, Array[ItemKey], ExportFormat) -> String
 pub async fn Items::export_keys(Self, Array[String], ExportFormat) -> String
 pub async fn Items::get(Self, ItemKey) -> Item
@@ -1135,6 +1137,72 @@ pub async fn Tags::delete(Self, Array[String]) -> TagDeletePreview
 pub async fn Tags::get(Self, String) -> Tag
 pub async fn Tags::list(Self, query? : String, starts_with? : Bool, active_only? : Bool, start? : Int32, limit? : Int32, all? : Bool) -> Page[Tag]
 pub async fn Tags::remove_items(Self, String, Array[ItemKey], personal_user_id? : Int64) -> ItemUpdatePreview
+
+pub(all) enum TrashCascadeConsent {
+  AcceptPermanentCascade
+}
+
+pub enum TrashDeleteCheck {
+  ItemNotVerified
+  ItemPresent(ObjectVersion)
+  ItemAbsent
+}
+
+pub struct TrashDeleteEntry {
+  index : Int32
+  key : ItemKey
+  version : ObjectVersion
+  root : ItemKey
+  duplicate_of : Int32?
+}
+
+pub struct TrashDeleteImpact {
+  key : ItemKey
+  item_type : String
+  directly_deleted : Bool
+  root : ItemKey
+}
+
+type TrashDeleteOperation
+pub fn TrashDeleteOperation::report(Self) -> TrashDeleteReport?
+pub async fn TrashDeleteOperation::submit(Self, accept~ : TrashCascadeConsent, authorize~ : async () -> Authorization) -> TrashDeleteReport
+
+pub enum TrashDeleteOutcome {
+  ItemDeleted
+  ItemBatchCompleted
+  ItemDeleteRejected(Failure)
+  Unknown(Failure)
+}
+
+pub struct TrashDeletePreview {
+  server_id : ServerId
+  library : LibraryId
+  personal_user_id : Int64?
+  library_version : LibraryVersion
+  batch : Bool
+  entries : ReadOnlyArray[TrashDeleteEntry]
+  roots : ReadOnlyArray[ItemKey]
+  impact : ReadOnlyArray[TrashDeleteImpact]
+  // private fields
+}
+pub fn TrashDeletePreview::operation(Self) -> TrashDeleteOperation
+
+pub struct TrashDeleteReport {
+  outcome : TrashDeleteOutcome
+  server_id : ServerId
+  library : LibraryId
+  personal_user_id : Int64?
+  before_library_version : LibraryVersion
+  library_version : LibraryVersion?
+  batch : Bool
+  entries : ReadOnlyArray[TrashDeleteEntry]
+  unknown_entries : ReadOnlyArray[TrashDeleteUnknownEntry]
+}
+
+pub struct TrashDeleteUnknownEntry {
+  before : TrashDeleteEntry
+  check : TrashDeleteCheck
+}
 
 pub enum TrashDisposition {
   ChangeDirectFlag

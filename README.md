@@ -10,7 +10,8 @@ discover local library targets and `library get` to inspect one without reading
 its contents. The offline demo does not require Zotero. In a personal or group
 library, use `item get`, `item list`, [`item children`](#read-direct-item-children)
 and `search` to read items, [`trash list`](#browse-the-trash) to inspect the
-trash, [`tag list` and `tag get`](#browse-tags) to read tags, `export` to
+trash, [`trash delete`](#permanently-delete-trashed-items) to erase selected
+trashed items, [`tag list` and `tag get`](#browse-tags) to read tags, `export` to
 produce BibTeX, or [`import`](#import-zotero-json) to plan
 and safely create bibliographies from editable Zotero JSON.
 Only `auth` and actual writes access the system credential store.
@@ -1685,6 +1686,59 @@ loopback data and a substitute grant:
 
 ```sh
 (cd examples/trash_write && moon run . --target native --release --deny-warn)
+moon test tests/trash.mbtx --target native --deny-warn
+```
+
+## Permanently delete trashed items
+
+```sh
+zotctl trash delete BAAK2345 --library personal --dry-run
+zotctl trash delete BAAK2345 NATE2345 --library group:7 --dry-run --json
+# Only after checking the preview and accepting the consequences:
+zotctl trash delete BAAK2345 --library personal --accept-cascade
+```
+
+Select 1–50 explicit item keys (before deduplication). There is no `--stdin`
+or clear-all mode. Every selected item must carry its own trash flag and be a
+bibliographic item, note or ordinary attachment. An active or inherited-only
+item, annotation or embedded image is not a valid explicit target, even when
+its ancestor is also selected. Duplicate inputs and explicitly selected
+children covered by a selected ancestor remain in the original input mapping,
+but only the topmost selected roots are sent. Anonymous personal libraries
+can only preview; a positive personal account is pinned to its numeric route.
+
+The dry run lists visible affected keys, types, direct trash flags and roots,
+without reading credentials or asking for permission. **Deletion is permanent
+and visible impact is not exhaustive.** Zotero can erase unmarked child notes,
+attachments, annotations and embedded images, storage directories and related
+caches, reading settings and collection memberships. Zotero may remove incoming
+relations on other items and save those source items. A group file attachment
+can also clear synced personal reading settings. Zotctl does not itself read
+or write attachment files, remote paths or settings. Neither rollback nor
+successful removal from disk is guaranteed.
+
+Execution requires `--accept-cascade`, independently of write authorization.
+The last validation and DELETE are not atomic. A single DELETE checks only
+the original object's version, not descendants; a batch checks the library
+version only at the start. Another client can restore an item or add a child
+that still gets erased, and a batch may partially apply. A single confirmed
+204 identifies the deleted target; a matching batch 204 confirms only request
+completion (`data: []` and `meta.request_completed: true` in JSON). Batch
+`WRITE_UNKNOWN` sends per-input evidence to stdout, plus a diagnostic on
+stderr. Single `WRITE_UNKNOWN` only uses stderr. Readback shows current state,
+not what this DELETE accomplished; do not retry blindly. Invalid input exits 2,
+missing authorization 3, an overall conflict 4 and an unknown outcome 5.
+
+SDK callers use `Items::delete` for a single target or `Items::delete_many`
+for one physical batch even if it compresses to one root. Call
+`preview.operation().submit(accept=AcceptPermanentCascade, authorize=...)`
+when ready to write. This operation cannot be replayed, and `report()` reads
+local evidence without any request, including after cancellation. The
+[standalone SDK example](examples/trash_delete/main.mbt) uses only a synthetic
+loopback service and a substitute grant:
+
+```sh
+(cd examples/trash_delete && moon run . --target native --release --deny-warn)
 moon test tests/trash.mbtx --target native --deny-warn
 ```
 

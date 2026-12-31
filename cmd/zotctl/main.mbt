@@ -577,10 +577,10 @@ async fn dispatch(cli : @clap.Command, matches : @clap.ArgMatches) -> Unit {
     Some(("config", options)) => run_config(options)
     Some(("trash", trash)) => {
       let (action, options) = trash.subcommand().unwrap()
-      if action == "restore" {
-        run_trash_write(options, true, None)
-      } else {
-        run_trash_list(options)
+      match action {
+        "restore" => run_trash_write(options, true, None)
+        "delete" => run_trash_delete(options)
+        _ => run_trash_list(options)
       }
     }
     Some(("tag", tag)) => {

@@ -463,6 +463,7 @@ async fn Items::read_write_item_versions(
   operation : String,
   item_key? : ItemKey,
   catalog_version? : Int32,
+  hide_delay? : (BigInt) -> Bool,
 ) -> (Int64, Map[String, Int64]) {
   let client = self.library.client
   let (server_id, headers) = client.bound_headers(strict_instance=true)
@@ -476,6 +477,7 @@ async fn Items::read_write_item_versions(
     },
     strict_instance=true,
     catalog_version?,
+    hide_delay?,
   )
   let status = reply.status
   let invalid = diagnostic(InvalidResponse, operation~, status~, item_key?)
@@ -484,7 +486,7 @@ async fn Items::read_write_item_versions(
   }
   guard status == 200 else {
     let reason : Reason = match status {
-      400 if operation == TRASH_WRITE &&
+      400 if operation is (TRASH_WRITE | TRASH_DELETE) &&
         self.library.target_id() is Personal &&
         actual.unwrap_or(0L) > 0L => LibraryMismatch
       401 => AuthRequired

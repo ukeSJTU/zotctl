@@ -1,9 +1,10 @@
 ///|
 fn trash_command() -> @clap.Command {
   @clap.Command::new("trash")
-  .about("Browse the Zotero trash or clear an item's direct trash flag")
+  .about("Browse, restore or permanently delete selected Zotero trash items")
   .subcommand_required(true)
   .subcommand(trash_write_command(true, "items"))
+  .subcommand(trash_delete_command())
   .subcommand(
     selection_options(
       @clap.Command::new("list").about(
